@@ -1,5 +1,9 @@
 # Kingdom Stack Server
 
+## Documentation
+
+- [Kingdom Stack architecture](docs/architecture/kingdom-stack-architecture.md): decisions, system overview, repositories, data ownership and key flows for KS Studio, KS Explorer, the ASP.NET API and Nakama.
+
 ## Technical Decisions
 
 ### Azure blob storage

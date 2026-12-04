@@ -94,18 +94,27 @@ flowchart LR
 | 5 | Measurement readout, published to the dev site | 0.5 day | Readout visible. Results can be copied as text. |
 | 6 | Device runs and write-up | 0.5 day + your testing | Results table filled in (section 8), decision recorded |
 
-## 8. Results (to fill in)
+## 8. Results
+
+Measured by eye from the on-screen readout on the tester's phone, December 2026. The exact phone model and the full readouts weren't captured. Blank cells weren't measured.
 
 | Device | Browser | Tiles | Chunks | Avg FPS | 1% low | Draw calls | Triangles | GPU MB (est.) | Load s | Stable 5 min |
 |---|---|---|---|---|---|---|---|---|---|---|
-| Desktop | Edge | A | 1 | | | | | | | |
-| Desktop | Edge | B | 3 | | | | | | | |
-| iPhone … | Safari | A | 1 | | | | | | | |
-| iPhone … | Safari | B | 3 | | | | | | | |
-| Android … | Chrome | A | 1 | | | | | | | |
-| Android … | Chrome | B | 3 | | | | | | | |
+| Tester's phone | Mobile browser | A | 3 | ~20 | | ~179 | ~17 M in scene | | | |
+| Tester's phone | Mobile browser | B | 3 | ~60 | | ~25 | ~40 k in scene, ~10 k drawn | 12 | | |
+| Desktop, headless Chrome (software GPU) | Chrome | B | 3 | not meaningful | | 23–26 | ~40 k in scene, ~10 k drawn | 12 | 0.9–2.6 | |
 
-**Decision:** *(A / B / B with detailed close-ups / reduce scope)*, with the reason.
+Load size for both options: 3.33 MB (tile bundle and character).
+
+**Decision: B, light tiles.** B holds about 60 FPS on the phone, well above the 30 FPS target. A falls to about 20 FPS, because it draws about 300 times as many triangles (roughly 17 million for 3 chunks). Textures for A would not help, because they add cost. Detailed models stay an option for a few special tiles or close-ups.
+
+**Look changes made during testing, kept as the Explorer's starting point:**
+- **Camera tilt:** the camera pitches 20° down at the player, so block tops show. The flat side view stays available.
+- **Cube tops:** the tile bundle has no top images, so tops use a stretched copy of the top strip of the front image. That gives grass blocks a green top. Follow-up: have the asset pipeline (`ks-content-scripts`) export a real top image per tile.
+- **Background relief:** a solid background wall reads as flat, because only front faces show. The background now has openings and a stepped skyline, so tops, sides and undersides show there too. Follow-up: the real C# generator should give the background layer the same kind of relief.
+- **Movement:** walk at 2.5 tiles/s, run at 5 tiles/s. RUN is a tap-to-toggle button on touch screens.
+
+**Not yet measured:** a second, lower-end phone; iPhone vs Android; the 5-minute stability run; load time on 4G. These matter before launch but don't change the A vs B decision.
 
 ## 9. Before starting
 

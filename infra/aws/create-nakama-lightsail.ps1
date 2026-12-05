@@ -6,7 +6,8 @@
 param(
     [string]$Profile = "careflow",
     [string]$Region = "us-east-1",
-    [string]$InstanceName = "ks-nakama",
+    # Lightsail names must be unique across resource types, so the instance and key pair differ.
+    [string]$InstanceName = "ks-nakama-server",
     [string]$Bundle = "small_3_0",
     [string]$Blueprint = "ubuntu_24_04",
     [string]$KeyPairName = "ks-nakama"
@@ -39,6 +40,7 @@ if (-not $existingInstance) {
         --blueprint-id $Blueprint --bundle-id $Bundle --key-pair-name $KeyPairName --user-data $userData `
         --tags key=project,value=kingdom-stack key=role,value=nakama --query "operations[0].status" --output text |
         ForEach-Object { Write-Host "Creating instance $InstanceName ($_)" }
+    if ($LASTEXITCODE -ne 0) { throw "Creating the instance failed; see the error above." }
 }
 
 for ($i = 0; $i -lt 60; $i++) {

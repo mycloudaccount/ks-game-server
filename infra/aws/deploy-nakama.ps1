@@ -4,7 +4,7 @@
 param(
     [string]$Profile = "careflow",
     [string]$Region = "us-east-1",
-    [string]$InstanceName = "ks-nakama",
+    [string]$InstanceName = "ks-nakama-server",
     [string]$Domain = "ws.kingdomstack.org",
     [string]$KeyPath = (Join-Path $HOME ".ssh\ks-nakama.pem"),
     [string]$HostAddress

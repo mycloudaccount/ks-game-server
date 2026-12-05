@@ -17,7 +17,9 @@ $ErrorActionPreference = "Stop"
 
 function New-Secret([int]$Bytes = 32) {
     $buffer = [byte[]]::new($Bytes)
-    [System.Security.Cryptography.RandomNumberGenerator]::Fill($buffer)
+    # RandomNumberGenerator.Create() works in both Windows PowerShell 5.1 and PowerShell 7.
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($buffer) } finally { $rng.Dispose() }
     # URL- and shell-safe characters only.
     return ([Convert]::ToBase64String($buffer)).TrimEnd("=").Replace("+", "-").Replace("/", "_")
 }

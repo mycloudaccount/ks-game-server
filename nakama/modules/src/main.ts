@@ -145,12 +145,57 @@ function rpcFindMatch(
     }
     label = world + "/" + scene;
   }
-  const matches = nk.matchList(1, true, label, 0, MAX_PLAYERS - 1);
-  const matchId =
-    matches.length > 0 ? matches[0].matchId : nk.matchCreate(MATCH_MODULE, { label: label });
-  return JSON.stringify({ matchId });
+  return JSON.stringify({ matchId: roomMatch(nk, label) });
 }
 
+/** Storage collection mapping a room label ("world/scene") to its running match. Server-only. */
+const ROOMS_COLLECTION = "rooms";
+/** Storage records owned by the server use the system user. */
+const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * The running match for a room, creating one if needed. Nakama lists a new match only after a short
+ * delay, so two players entering an empty scene at the same moment could each create one. The room's
+ * match ID is therefore also stored, with a conditional write: only the first creator's write
+ * succeeds, and everyone else joins that match. A spare match closes itself once it's been empty for
+ * a minute (EMPTY_TICKS_BEFORE_CLOSE).
+ */
+function roomMatch(nk: nkruntime.Nakama, label: string): string {
+  const listed = nk.matchList(1, true, label, 0, MAX_PLAYERS - 1);
+  if (listed.length > 0) {
+    return listed[0].matchId;
+  }
+  const readRoom = () => {
+    const records = nk.storageRead([{ collection: ROOMS_COLLECTION, key: label, userId: SYSTEM_USER_ID }]);
+    const record = records.length > 0 ? records[0] : undefined;
+    const matchId = record && record.value && typeof record.value.matchId === "string" ? (record.value.matchId as string) : "";
+    return { record, matchId: matchId && nk.matchGet(matchId) ? matchId : "" };
+  };
+  const existing = readRoom();
+  if (existing.matchId) {
+    return existing.matchId;
+  }
+  const created = nk.matchCreate(MATCH_MODULE, { label: label });
+  try {
+    nk.storageWrite([
+      {
+        collection: ROOMS_COLLECTION,
+        key: label,
+        userId: SYSTEM_USER_ID,
+        value: { matchId: created },
+        // "*" writes only if no record exists; otherwise only if nobody changed it since we read it.
+        version: existing.record ? existing.record.version : "*",
+        permissionRead: 0,
+        permissionWrite: 0,
+      },
+    ]);
+    return created;
+  } catch (_error) {
+    // Someone else registered a match for this room first: use theirs.
+    const winner = readRoom();
+    return winner.matchId || created;
+  }
+}
 function rejectClientAuthentication(
   ctx: nkruntime.Context,
   logger: nkruntime.Logger,

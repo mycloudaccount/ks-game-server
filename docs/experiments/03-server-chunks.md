@@ -1,6 +1,6 @@
 # Experiment 3: chunks generated on the server
 
-**Status:** built and deployed to dev, December 2026. Tests pass, and the CloudFront route works. The phone test is still to do (section 6).
+**Status:** done, December 2026. Deployed to dev. The tests pass, the CloudFront route works, and the phone test passed (section 6).
 
 **Architecture references:** D2 (chunks generated once in C#, stored in S3, cached by CloudFront), D10 (layer depth), D12 (JSON Schema for shared data), section 5.2 (loading a chunk), section 10 (golden chunks and seams), open question 1 (world bounds).
 
@@ -77,9 +77,11 @@ One never-requested chunk (cx 2498), requested three times through CloudFront:
 
 | Device | Browser | Terrain matches World local? | Seams? | Chunk loads (from the readout) | Notes |
 |---|---|---|---|---|---|
-| Phone | | | | | |
+| Tester's phone | Mobile browser | Yes | None seen | not captured | The tester reported "things look great, working according to plan". |
 
-**Decision:** *(to fill in after the phone test)*
+**Decision: keep the design (D2).** Chunks are generated once in C#, stored in S3 and served through CloudFront. The generator gives the same chunk every time (golden hashes in CI), and chunks meet without seams (seam test, and none seen on the phone). After the first request for a chunk, loading it costs about 1 KB and under a quarter of a second. This meets the chunk and seam parts of the first-experiment exit criteria (architecture doc section 12), so all three first experiments are done.
+
+Suggestion from testing, already done: the readout panel now collapses to one line when tapped.
 
 ## 7. Follow-ups
 

@@ -196,7 +196,7 @@ sequenceDiagram
 
 ### 5.2 Loading a chunk
 
-Built and tested in Experiment 3 (`docs/experiments/03-server-chunks.md`). The experiment's URL has no scene ID yet; it's added when scenes are built (Experiment 4).
+Built in Experiment 3 (`docs/experiments/03-server-chunks.md`). Experiment 4 added the scene ID to the URL and chunk format 2 (`schemas/chunk.v2.schema.json`).
 
 ```mermaid
 sequenceDiagram
@@ -489,7 +489,7 @@ Covers the world and scene definitions, stamps and stamp rules, the chunk format
 flowchart LR
     A["Experiment 1<br/>2.5D on phones<br/>(done)"] --> B["Experiment 2<br/>Nakama sign-in<br/>and shared positions<br/>(done)"]
     B --> C["Experiment 3<br/>C# chunks via<br/>S3 + CloudFront<br/>(done)"]
-    C --> D["Experiment 4<br/>scenes, stamp rules,<br/>soft edges<br/>(planned)"]
+    C --> D["Experiment 4<br/>scenes, stamp rules,<br/>soft edges<br/>(built, phone test next)"]
 ```
 
 | Experiment | Result | Write-up |
@@ -497,7 +497,7 @@ flowchart LR
 | 1. Phone rendering | Light tiles hold about 60 FPS on a phone; detailed tiles about 20. | `docs/experiments/01-phone-rendering.md` |
 | 2. Nakama sign-in | Sign-in through ASP.NET works; direct Nakama sign-in is blocked; desktop and phone see each other at about 35 ms ping. | `docs/experiments/02-nakama-sign-in.md` |
 | 3. Server chunks | The C# generator matches the TypeScript terrain exactly; no seams; about 1 KB per chunk over the wire after the first request. | `docs/experiments/03-server-chunks.md` |
-| 4. Scenes, stamps and soft edges | Planned. | `docs/experiments/04-scenes-stamps-edges.md` |
+| 4. Scenes, stamps and soft edges | Built and deployed to dev: two scenes, three test stamps placed by rules, fog past the intended area, a reappearing portal. 34 tests pass, including spacing over 2,000 chunks. Phone test next. | `docs/experiments/04-scenes-stamps-edges.md` |
 
 **Exit criteria for the first experiments, all met:**
 - The same seed gives the same chunk hashes on every run.

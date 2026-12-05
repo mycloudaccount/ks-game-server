@@ -2,18 +2,17 @@ using KingdomStack.World;
 
 namespace KingdomStack.World.Tests;
 
+/// <summary>Pass 1 (terrain). Unchanged since Experiment 3, and pinned to the TypeScript terrain.</summary>
 public class ForestGeneratorTests
 {
-    private static readonly WorldDefinition World = Worlds.ForgottenKingdom;
+    private const int Seed = 1337;
 
     /// <summary>
-    /// Golden chunks (architecture section 10). The values were produced by the TypeScript terrain in
-    /// ks-game-editor (chunk.ts, seed 1337), so passing also shows the C# port matches it exactly.
-    /// If one of these changes, the generator's output changed:
-    /// bump ForestGenerator.Version (which changes the world version hash and every chunk URL), then
-    /// update the values here.
+    /// Golden terrain hashes (architecture section 11). The values were produced by the TypeScript terrain
+    /// in ks-game-editor (chunk.ts, seed 1337), so passing also shows the C# port matches it exactly.
+    /// If one of these changes, the terrain pass changed: bump the generator version, then update them.
     /// </summary>
-    public static TheoryData<int, string> GoldenChunks => new()
+    public static TheoryData<int, string> GoldenTerrain => new()
     {
         { -1000, "a9866bd99b31fd553c9f030bcc391c8192dcefa8571ef1a53df90804b5e9f102" },
         { -2, "419df16a8c796ae5f022d812689c027f97f1705f5e1261a1b8f0551137ead1df" },
@@ -25,37 +24,19 @@ public class ForestGeneratorTests
     };
 
     [Theory]
-    [MemberData(nameof(GoldenChunks))]
-    public void Golden_chunk_hashes_do_not_change(int cx, string expectedHash)
+    [MemberData(nameof(GoldenTerrain))]
+    public void Golden_terrain_hashes_do_not_change(int cx, string expectedHash)
     {
-        Assert.Equal(expectedHash, ForestGenerator.Generate(World, cx).Hash);
+        Assert.Equal(expectedHash, Chunk.TerrainHash(ForestGenerator.Palette, ForestGenerator.GenerateTerrain(Seed, cx)));
     }
 
     [Fact]
-    public void World_version_hash_does_not_change()
+    public void Hash_matches_the_typescript_terrain()
     {
-        // Part of every chunk URL; changing it moves the world to new URLs.
-        Assert.Equal("bc8abe186f637602", World.VersionHash);
-    }
-
-    [Theory]
-    [InlineData(-37)]
-    [InlineData(0)]
-    [InlineData(5)]
-    public void Generating_twice_gives_identical_chunks_and_json(int cx)
-    {
-        var first = ForestGenerator.Generate(World, cx);
-        var second = ForestGenerator.Generate(World, cx);
-        Assert.Equal(first.Hash, second.Hash);
-        Assert.Equal(ChunkJson.Serialize(first, World), ChunkJson.Serialize(second, World));
-    }
-
-    [Fact]
-    public void Different_seeds_give_different_chunks()
-    {
-        var other = World with { Seed = World.Seed + 1 };
-        Assert.NotEqual(ForestGenerator.Generate(World, 0).Hash, ForestGenerator.Generate(other, 0).Hash);
-        Assert.NotEqual(World.VersionHash, other.VersionHash);
+        // Spot values of the shared integer hash, computed with the TypeScript version (Math.imul and >>>) in Node.
+        Assert.Equal("0.4380264144856483", ForestGenerator.Hash(1337, 0).ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal("0.6745803547091782", ForestGenerator.Hash(1337, -5, 9).ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal("0.5786672385875136", ForestGenerator.Hash(1637, 123456).ToString("R", System.Globalization.CultureInfo.InvariantCulture));
     }
 
     [Theory]
@@ -65,12 +46,9 @@ public class ForestGeneratorTests
     [InlineData(4)]
     public void Neighbouring_chunks_meet_without_a_seam(int cx)
     {
-        // The surface across the boundary between cx and cx + 1 steps no more than the surface does
-        // between any two neighbouring columns inside those chunks.
-        var left = ForestGenerator.Generate(World, cx);
-        var right = ForestGenerator.Generate(World, cx + 1);
-        var heights = Enumerable.Range(0, ChunkLayout.Width).Select(x => SurfaceHeight(left, x))
-            .Concat(Enumerable.Range(0, ChunkLayout.Width).Select(x => SurfaceHeight(right, x)))
+        // The surface across the boundary steps no more than it does between any two columns inside.
+        var heights = Enumerable.Range(0, ChunkLayout.Width * 2)
+            .Select(i => SurfaceHeight(ForestGenerator.GenerateTerrain(Seed, cx + i / ChunkLayout.Width)["main"], i % ChunkLayout.Width))
             .ToArray();
         var steps = heights.Zip(heights.Skip(1), (a, b) => Math.Abs(a - b)).ToArray();
         var boundaryStep = steps[ChunkLayout.Width - 1];
@@ -79,61 +57,28 @@ public class ForestGeneratorTests
     }
 
     [Fact]
-    public void Chunk_matches_the_global_surface_function()
+    public void Terrain_matches_the_global_surface_function()
     {
-        // The main layer's top solid-or-water cell sits right under MainSurfaceHeight, so chunks are
-        // samples of one global terrain rather than separately generated pieces.
         foreach (var cx in new[] { -2, 0, 3 })
         {
-            var chunk = ForestGenerator.Generate(World, cx);
+            var main = ForestGenerator.GenerateTerrain(Seed, cx)["main"];
             for (var x = 0; x < ChunkLayout.Width; x++)
             {
-                var gx = cx * ChunkLayout.Width + x;
-                var h = ForestGenerator.MainSurfaceHeight(World.Seed, gx);
-                Assert.NotNull(chunk.TileAt("main", x, h - 1));
-                if (h >= 44)
+                var h = ForestGenerator.MainSurfaceHeight(Seed, cx * ChunkLayout.Width + x);
+                Assert.NotEqual(0, main[ChunkLayout.Index(x, h - 1)]);
+                if (h >= ForestGenerator.WaterLevel)
                 {
-                    Assert.Null(chunk.TileAt("main", x, h));
+                    Assert.Equal(0, main[ChunkLayout.Index(x, h)]);
                 }
             }
         }
     }
 
-    [Fact]
-    public void Json_round_trips_and_follows_the_format()
-    {
-        var chunk = ForestGenerator.Generate(World, 2);
-        var document = ChunkJson.Deserialize(ChunkJson.Serialize(chunk, World));
-        Assert.NotNull(document);
-        Assert.Equal(1, document.Format);
-        Assert.Equal(World.VersionHash, document.WorldVersion);
-        Assert.Equal(2, document.Cx);
-        Assert.Equal(chunk.Hash, document.Hash);
-        Assert.Equal(ChunkLayout.Layers.Select(layer => layer.Name), document.Layers.Select(layer => layer.Name));
-        foreach (var layer in document.Layers)
-        {
-            var cells = Convert.FromBase64String(layer.Tiles);
-            Assert.Equal(ChunkLayout.Width * ChunkLayout.Height, cells.Length);
-            Assert.All(cells, cell => Assert.InRange(cell, 0, document.Palette.Count));
-            Assert.Equal(chunk.Layers[layer.Name], cells);
-        }
-    }
-
-    [Fact]
-    public void Hash_matches_the_typescript_terrain()
-    {
-        // Spot values of the shared integer hash, computed with the TypeScript version
-        // (Math.imul and >>>) in Node. If these fail, the port no longer matches the test page.
-        Assert.Equal("0.4380264144856483", ForestGenerator.Hash(1337, 0).ToString("R", System.Globalization.CultureInfo.InvariantCulture));
-        Assert.Equal("0.6745803547091782", ForestGenerator.Hash(1337, -5, 9).ToString("R", System.Globalization.CultureInfo.InvariantCulture));
-        Assert.Equal("0.5786672385875136", ForestGenerator.Hash(1637, 123456).ToString("R", System.Globalization.CultureInfo.InvariantCulture));
-    }
-
-    private static int SurfaceHeight(Chunk chunk, int x)
+    private static int SurfaceHeight(byte[] main, int x)
     {
         for (var y = ChunkLayout.Height - 1; y >= 0; y--)
         {
-            if (chunk.TileAt("main", x, y) is not null)
+            if (main[ChunkLayout.Index(x, y)] != 0)
             {
                 return y + 1;
             }

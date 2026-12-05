@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kingdomstack.org/schemas/scene.v1.schema.json",
+  "title": "Kingdom Stack scene definition, version 1",
+  "description": "One area of a world (architecture D14-D16), as part of a world definition. C# type: KingdomStack.World.SceneDefinition. Scenes are endless horizontally with a fixed height; the intended area is optional.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "seed", "biome", "rules", "handPlaced"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z0-9-]{1,40}$" },
+    "name": { "type": "string" },
+    "seed": { "type": "integer" },
+    "biome": { "type": "string", "description": "e.g. forest." },
+    "intendedArea": {
+      "type": ["object", "null"],
+      "description": "Omit or null for a fully open scene. Past either side, the edge value rises from 0 to 1 over fadeWidth tiles.",
+      "additionalProperties": false,
+      "required": ["startX", "endX", "fadeWidth"],
+      "properties": {
+        "startX": { "type": "integer", "description": "First tile column inside the area." },
+        "endX": { "type": "integer", "description": "First tile column past the area." },
+        "fadeWidth": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "rules": {
+      "type": "array",
+      "description": "Pass 2: generated stamps (architecture section 6.3).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stamp", "biomes", "fit", "sameStampSpacing", "anyStampSpacing", "chance"],
+        "properties": {
+          "stamp": { "type": "string" },
+          "biomes": { "type": "array", "items": { "type": "string" } },
+          "fit": { "enum": ["Gap", "FlatBackground", "FlatMain"], "description": "What the terrain must look like where the stamp goes." },
+          "sameStampSpacing": { "type": "integer", "minimum": 0, "description": "Minimum tiles to the same stamp, anchor to anchor." },
+          "anyStampSpacing": { "type": "integer", "minimum": 0, "description": "Minimum tiles to any other stamp." },
+          "chance": { "type": "number", "minimum": 0, "maximum": 1 },
+          "edgeMin": { "type": "number", "minimum": 0, "maximum": 1, "default": 0 },
+          "edgeMax": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 },
+          "required": { "type": "boolean", "default": false, "description": "Always placed once inside the intended area (portals)." },
+          "repeatPastEdge": { "type": "integer", "minimum": 0, "default": 0, "description": "If above 0, the stamp reappears every this many tiles past the intended area, on both sides." }
+        }
+      }
+    },
+    "handPlaced": {
+      "type": "array",
+      "description": "Pass 3: stamps placed in the Scene Editor at exact positions. Generated stamps keep clear of them.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stamp", "x"],
+        "properties": {
+          "stamp": { "type": "string" },
+          "x": { "type": "integer" }
+        }
+      }
+    }
+  }
+}

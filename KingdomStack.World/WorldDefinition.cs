@@ -1,44 +1,91 @@
 using System.Security.Cryptography;
-using System.Text;
+using System.Text.Json;
 
 namespace KingdomStack.World;
 
 /// <summary>
-/// The inputs that fully decide a world's terrain (architecture D2). Chunks are a pure function of
-/// these plus the chunk coordinate, so <see cref="VersionHash"/> goes into chunk URLs: changing any
-/// input gives new URLs, and a cached chunk is never stale.
+/// A published world (architecture D14): a set of scenes plus the versions that decide their terrain.
+/// Chunks are a pure function of the definition and the chunk coordinate (D2), so
+/// <see cref="VersionHash"/> goes into chunk URLs: changing anything gives new URLs, and a cached chunk
+/// is never stale.
 /// </summary>
 public sealed record WorldDefinition(
     string Id,
     string Name,
+    string GeneratorVersion,
+    string ManifestVersion,
+    string StartingScene,
+    IReadOnlyList<SceneDefinition> Scenes)
+{
+    private static readonly JsonSerializerOptions CanonicalJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
+    /// <summary>
+    /// First 16 hex characters of SHA-256 over the definition as JSON. System.Text.Json writes record
+    /// properties in declaration order and lists in order, so the same definition always gives the
+    /// same bytes.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string VersionHash => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this, CanonicalJson)))[..16];
+
+    public SceneDefinition? FindScene(string sceneId) =>
+        Scenes.FirstOrDefault(scene => string.Equals(scene.Id, sceneId, StringComparison.Ordinal));
+}
+
+/// <summary>
+/// One area of a world, like an overworld (D14). Endless horizontally with a fixed height (D15).
+/// </summary>
+public sealed record SceneDefinition(
+    string Id,
+    string Name,
     int Seed,
     string Biome,
-    string GeneratorVersion,
-    string ManifestVersion)
-{
-    /// <summary>First 16 hex characters of SHA-256 over the inputs, one per line.</summary>
-    public string VersionHash
-    {
-        get
-        {
-            var canonical = string.Join('\n', Id, Seed.ToString(System.Globalization.CultureInfo.InvariantCulture), Biome, GeneratorVersion, ManifestVersion);
-            var digest = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
-            return Convert.ToHexStringLower(digest)[..16];
-        }
-    }
-}
+    IntendedArea? IntendedArea,
+    IReadOnlyList<StampRule> Rules,
+    IReadOnlyList<HandPlacedStamp> HandPlaced);
+
+/// <summary>
+/// The part of a scene the creator intends players to stay in (D15). Global tile x from StartX
+/// (inclusive) to EndX (exclusive). Past either side the edge value rises from 0 to 1 over FadeWidth
+/// tiles. Scenes without one are fully open.
+/// </summary>
+public sealed record IntendedArea(int StartX, int EndX, int FadeWidth);
+
+/// <summary>A stamp placed by hand in the Scene Editor (pass 3): exact position, no rules.</summary>
+public sealed record HandPlacedStamp(string Stamp, int X);
 
 /// <summary>Worlds the server knows about. A world registry (architecture section 4) replaces this later.</summary>
 public static class Worlds
 {
-    /// <summary>The experiment world. Seed 1337 matches the phone-rendering test page's local terrain.</summary>
+    /// <summary>
+    /// The experiment world. The overworld uses seed 1337, which matches the phone-rendering page's
+    /// local terrain; the valley tests an intended area with soft edges and a reappearing portal.
+    /// </summary>
     public static readonly WorldDefinition ForgottenKingdom = new(
         Id: "forgotten-kingdom",
         Name: "Forgotten Kingdom",
-        Seed: 1337,
-        Biome: "forest",
-        GeneratorVersion: ForestGenerator.Version,
-        ManifestVersion: "experiment-1");
+        GeneratorVersion: SceneGenerator.Version,
+        ManifestVersion: "experiment-1",
+        StartingScene: "overworld",
+        Scenes:
+        [
+            new SceneDefinition(
+                Id: "overworld",
+                Name: "Overworld",
+                Seed: 1337,
+                Biome: "forest",
+                IntendedArea: null,
+                Rules: [TestStamps.BridgeRule, TestStamps.TreeRule],
+                HandPlaced: []),
+            new SceneDefinition(
+                Id: "valley",
+                Name: "Misty Valley",
+                Seed: 2024,
+                Biome: "forest",
+                // 8 chunks wide around the start; fog fully in 4 chunks past either side.
+                IntendedArea: new IntendedArea(StartX: -4 * ChunkLayout.Width, EndX: 4 * ChunkLayout.Width, FadeWidth: 4 * ChunkLayout.Width),
+                Rules: [TestStamps.BridgeRule, TestStamps.TreeRule, TestStamps.PortalRule],
+                HandPlaced: [new HandPlacedStamp(TestStamps.TreeId, 40)]),
+        ]);
 
     public static IReadOnlyList<WorldDefinition> All { get; } = [ForgottenKingdom];
 

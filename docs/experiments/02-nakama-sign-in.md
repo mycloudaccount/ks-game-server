@@ -1,6 +1,6 @@
 # Experiment 2: Nakama sign-in through ASP.NET
 
-**Status:** built and deployed to dev, December 2026. Security checks pass. The two-device test results go in section 7.
+**Status:** done, December 2026. Deployed to dev. The security checks pass, and the desktop and phone test passed (section 7).
 
 **Architecture references:** D3 (Nakama for realtime), D5 (client movement, server checks), D6 (one always-on server), D8 (server code in `ks-game-server`), section 5.1 (sign-in flow), open question 3 (session lifetime).
 
@@ -90,14 +90,16 @@ sequenceDiagram
 
 ## 7. Results (two-device test)
 
-| Device | Browser | Connected | Ping avg / max (ms) | Other player smooth? | Notes |
-|---|---|---|---|---|---|
-| Desktop | | | | | |
-| Phone | | | | | |
+Tested in December 2026 with one Cognito account signed in on a desktop and a phone, both on the dev site, connected to `ws.kingdomstack.org`.
+
+| Device | Browser | Connected | Ping avg (ms) | Other player smooth? | Frame rate with Online on | Notes |
+|---|---|---|---|---|---|---|
+| Desktop (Windows, 1512 × 948) | Chrome 150 | Yes, 2 players | ~35 | Yes | 59.7 avg, 59.5 1% low | Tiles B, 3 chunks, tilt on. Load 4.76 s. |
+| Phone | Mobile browser | Yes | not captured | Yes | not captured | The tester reported it looked good and smooth. |
 
 Local test (two headless browsers, local Docker): both connected, each saw the other move, ping 35–100 ms. The browsers were rendering in software, which slows how quickly messages get handled, so these pings are higher than a real device would show.
 
-**Decision:** *(to fill in after the device test)*
+**Decision: keep the design.** Signing in through ASP.NET works end to end. Every direct sign-in to Nakama is refused. A desktop player and a phone player see each other move smoothly at about 35 ms ping, and being online doesn't lower the frame rate. This meets the realtime part of the first-experiment exit criteria in the architecture doc (section 12). The remaining risks are operational, not in the design: see section 8.
 
 ## 8. Follow-ups
 

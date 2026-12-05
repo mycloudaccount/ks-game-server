@@ -76,7 +76,7 @@ flowchart LR
 | ASP.NET API (Lambda) | Sign-in (Cognito), assets and manifests, world registry and definitions, chunk generation, saves and preferences, issuing Nakama sessions. |
 | Nakama (Lightsail) | Real-time sessions, presence, authoritative matches, chat, player changes to worlds. |
 | Postgres | Nakama's database: accounts, storage (including world changes), chat history. |
-| Cloudflare | DNS for the domain, plus TLS and WebSocket proxying for `ws.kingdomstack.org`. |
+| Cloudflare | DNS for the domain. `ws.kingdomstack.org` is DNS only; Caddy on the Nakama server handles TLS (Experiment 2). The proxy can be turned on later for DDoS protection. |
 
 ---
 
@@ -332,7 +332,7 @@ Covers the world definition, stamp, chunk format, asset manifest, the Nakama mes
 | Chunks, assets, data | S3 (versioned buckets) | API and pipeline uploads | Cents |
 | Nakama + Postgres | **Lightsail 2 GB instance**, Docker Compose | GitHub Actions in `ks-game-server` (pull image, restart) | About $12 |
 | Backups | Lightsail snapshots (nightly) | Automatic | About $1–2 |
-| TLS + WebSockets for `ws.kingdomstack.org` | Cloudflare proxy | DNS record | Free |
+| TLS + WebSockets for `ws.kingdomstack.org` | Caddy (Let's Encrypt) on the Nakama instance; Cloudflare DNS only | Part of the Docker Compose stack | Free |
 | **Total new fixed cost** | | | **About $15 a month** |
 
 - **Growth path:** move Postgres to RDS (`db.t4g.micro`, about $15 more) if the database needs it, or move to a larger instance. Both stay under the $50 budget.

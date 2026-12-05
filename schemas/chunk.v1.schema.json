@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kingdomstack.org/schemas/chunk.v1.schema.json",
+  "title": "Kingdom Stack chunk, format 1",
+  "description": "One generated chunk (architecture D2, D12). Served at /chunks/{worldVersion}/{cx}.json and never changes. C# type: KingdomStack.World.ChunkDocument. TypeScript type: ks-game-editor src/experiments/phone-rendering/serverWorld.ts (hand-written for now; generated from this schema later).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "world", "worldVersion", "generator", "cx", "width", "height", "palette", "layers", "hash"],
+  "properties": {
+    "format": { "const": 1 },
+    "world": { "type": "string", "description": "World ID, e.g. forgotten-kingdom." },
+    "worldVersion": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "Hash of the world definition, generator version and asset manifest version." },
+    "generator": { "type": "string", "description": "Generator version, e.g. forest-1." },
+    "cx": { "type": "integer", "description": "Chunk x coordinate. Chunk cx covers global tile columns cx * width to cx * width + width - 1." },
+    "width": { "const": 64 },
+    "height": { "const": 128 },
+    "palette": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 255,
+      "description": "Tile asset IDs used in this chunk. Cell value n means palette[n - 1]."
+    },
+    "layers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "depth", "tiles"],
+        "properties": {
+          "name": { "enum": ["background", "main", "foreground"] },
+          "depth": { "type": "integer", "description": "Layer depth in tile units (architecture D10)." },
+          "tiles": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "width * height bytes, row by row from the bottom (y = 0), left to right. 0 = empty, n = palette[n - 1]."
+          }
+        }
+      }
+    },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 over the palette and cells, for golden-chunk checks." }
+  }
+}

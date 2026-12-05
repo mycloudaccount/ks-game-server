@@ -37,6 +37,8 @@ jobs:
 
       - name: Build API
         run: dotnet build KingdomStackServer.Api/KingdomStackServer.Api.csproj -c Release
+      - name: World tests (golden chunks, determinism, seams)
+        run: dotnet test KingdomStack.World.Tests/KingdomStack.World.Tests.csproj -c Release
 
       - name: Publish for Lambda (linux-arm64)
         shell: pwsh

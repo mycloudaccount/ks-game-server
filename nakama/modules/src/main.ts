@@ -1,0 +1,375 @@
+// Kingdom Stack Nakama modules (architecture doc section 5.1, Experiment 2).
+//
+// Sign-in: clients never authenticate with Nakama directly. ASP.NET calls the server-only RPC
+// `issue_session` with Nakama's runtime http_key and passes the resulting token to the browser.
+// Every client authenticate call is rejected by a before-hook, so a Cognito sign-in is the only way in.
+//
+// Realtime: one shared authoritative match, `ks_positions`, that relays player positions.
+// Movement runs on the client (D5); the match only rejects impossible moves.
+//
+// Nakama's JavaScript runtime finds InitModule and every registered handler by name in the script
+// source, so they must all be top-level `function` declarations (no arrow functions, `let`, or
+// object-literal methods).
+
+const SESSION_SECONDS = 60 * 60;
+const MATCH_MODULE = "ks_positions";
+const MATCH_LABEL = "experiment-2";
+const TICK_RATE = 15;
+const MAX_PLAYERS = 16;
+const EMPTY_TICKS_BEFORE_CLOSE = TICK_RATE * 60;
+// Run speed is 5 tiles/s in the client; allow headroom for jumps, falls and network bunching.
+const MAX_TILES_PER_SECOND = 40;
+
+/** Client -> server: { x, y, f, s } position, facing and animation state. */
+const OP_STATE = 1;
+/** Server -> clients: { players: [{ id, name, x, y, f, s }] }, where id is the player's session ID. */
+const OP_SNAPSHOT = 2;
+/** Client -> server: any payload, echoed back to the sender only. */
+const OP_PING = 3;
+/** Server -> client: the Ping payload. */
+const OP_PONG = 4;
+
+const CUSTOM_ID_PATTERN = /^[A-Za-z0-9_-]{6,128}$/;
+const CHARACTER_STATES = ["idle", "walk", "run", "jump"];
+
+type PlayerState = {
+  presence: nkruntime.Presence;
+  name: string;
+  x: number;
+  y: number;
+  f: number;
+  s: string;
+  lastUpdateMs: number;
+  hasPosition: boolean;
+};
+
+type PositionsState = {
+  // Keyed by session, so one account signed in on two devices shows up as two players.
+  players: { [sessionId: string]: PlayerState };
+  emptyTicks: number;
+  dirty: boolean;
+  rejectedMoves: number;
+};
+
+/** Thrown from an RPC, this becomes the matching HTTP status (403, 400, ...) instead of a 500. */
+function rpcError(message: string, code: nkruntime.Codes): nkruntime.Error {
+  return { message, code };
+}
+
+/** Server-only: called by ASP.NET with the runtime http_key. Payload: { sub, displayName? }. */
+function rpcIssueSession(
+  ctx: nkruntime.Context,
+  logger: nkruntime.Logger,
+  nk: nkruntime.Nakama,
+  payload: string,
+): string {
+  // Calls made with the http_key carry no user. A signed-in client calling this would have one.
+  if (ctx.userId) {
+    throw rpcError(
+      "issue_session is server-to-server only",
+      nkruntime.Codes.PERMISSION_DENIED,
+    );
+  }
+  let request: { sub?: unknown; displayName?: unknown };
+  try {
+    request = JSON.parse(payload || "{}");
+  } catch (_error) {
+    throw rpcError("payload must be JSON", nkruntime.Codes.INVALID_ARGUMENT);
+  }
+  const sub = typeof request.sub === "string" ? request.sub : "";
+  if (!CUSTOM_ID_PATTERN.test(sub)) {
+    throw rpcError(
+      "sub is missing or invalid",
+      nkruntime.Codes.INVALID_ARGUMENT,
+    );
+  }
+  const displayName =
+    typeof request.displayName === "string"
+      ? request.displayName.slice(0, 64)
+      : "";
+
+  const account = nk.authenticateCustom(sub, undefined, true);
+  if (displayName) {
+    nk.accountUpdateId(account.userId, null, displayName);
+  }
+  const exp = Math.floor(Date.now() / 1000) + SESSION_SECONDS;
+  const generated = nk.authenticateTokenGenerate(
+    account.userId,
+    account.username,
+    exp,
+  );
+  if (account.created) {
+    logger.info(
+      "Created Nakama account %s for a new Cognito user",
+      account.userId,
+    );
+  }
+  return JSON.stringify({
+    token: generated.token,
+    exp: generated.exp,
+    userId: account.userId,
+  });
+}
+
+/** Client RPC: returns the shared experiment match, creating it if none is running. */
+function rpcFindMatch(
+  ctx: nkruntime.Context,
+  _logger: nkruntime.Logger,
+  nk: nkruntime.Nakama,
+  _payload: string,
+): string {
+  if (!ctx.userId) {
+    throw rpcError(
+      "find_match needs a signed-in session",
+      nkruntime.Codes.PERMISSION_DENIED,
+    );
+  }
+  const matches = nk.matchList(1, true, MATCH_LABEL, 0, MAX_PLAYERS - 1);
+  const matchId =
+    matches.length > 0 ? matches[0].matchId : nk.matchCreate(MATCH_MODULE, {});
+  return JSON.stringify({ matchId });
+}
+
+function rejectClientAuthentication(
+  ctx: nkruntime.Context,
+  logger: nkruntime.Logger,
+  _nk: nkruntime.Nakama,
+  _data: unknown,
+): any {
+  logger.warn(
+    "Rejected a direct client sign-in attempt from %s",
+    ctx.clientIp || "unknown",
+  );
+  return null;
+}
+
+function matchInit(
+  _ctx: nkruntime.Context,
+  _logger: nkruntime.Logger,
+  _nk: nkruntime.Nakama,
+  _params: { [key: string]: string },
+): { state: PositionsState; tickRate: number; label: string } {
+  return {
+    state: { players: {}, emptyTicks: 0, dirty: false, rejectedMoves: 0 },
+    tickRate: TICK_RATE,
+    label: MATCH_LABEL,
+  };
+}
+
+function matchJoinAttempt(
+  _ctx: nkruntime.Context,
+  _logger: nkruntime.Logger,
+  _nk: nkruntime.Nakama,
+  _dispatcher: nkruntime.MatchDispatcher,
+  _tick: number,
+  state: PositionsState,
+  _presence: nkruntime.Presence,
+  _metadata: { [key: string]: any },
+): { state: PositionsState; accept: boolean; rejectMessage?: string } {
+  const full = Object.keys(state.players).length >= MAX_PLAYERS;
+  return {
+    state,
+    accept: !full,
+    rejectMessage: full ? "match is full" : undefined,
+  };
+}
+
+function matchJoin(
+  _ctx: nkruntime.Context,
+  _logger: nkruntime.Logger,
+  nk: nkruntime.Nakama,
+  _dispatcher: nkruntime.MatchDispatcher,
+  _tick: number,
+  state: PositionsState,
+  presences: nkruntime.Presence[],
+): { state: PositionsState } {
+  const users = nk.usersGetId(presences.map((presence) => presence.userId));
+  for (const presence of presences) {
+    const user = users.find(
+      (candidate) => candidate.userId === presence.userId,
+    );
+    state.players[presence.sessionId] = {
+      presence,
+      name: (user && user.displayName) || presence.username,
+      x: 0,
+      y: 0,
+      f: 1,
+      s: "idle",
+      lastUpdateMs: 0,
+      hasPosition: false,
+    };
+  }
+  state.dirty = true;
+  return { state };
+}
+
+function matchLeave(
+  _ctx: nkruntime.Context,
+  _logger: nkruntime.Logger,
+  _nk: nkruntime.Nakama,
+  _dispatcher: nkruntime.MatchDispatcher,
+  _tick: number,
+  state: PositionsState,
+  presences: nkruntime.Presence[],
+): { state: PositionsState } {
+  for (const presence of presences) {
+    delete state.players[presence.sessionId];
+  }
+  state.dirty = true;
+  return { state };
+}
+
+function matchLoop(
+  _ctx: nkruntime.Context,
+  logger: nkruntime.Logger,
+  nk: nkruntime.Nakama,
+  dispatcher: nkruntime.MatchDispatcher,
+  _tick: number,
+  state: PositionsState,
+  messages: nkruntime.MatchMessage[],
+): { state: PositionsState } | null {
+  const now = Date.now();
+  for (const message of messages) {
+    const player = state.players[message.sender.sessionId];
+    if (!player) {
+      continue;
+    }
+    if (message.opCode === OP_PING) {
+      dispatcher.broadcastMessage(OP_PONG, message.data, [message.sender]);
+      continue;
+    }
+    if (message.opCode !== OP_STATE) {
+      continue;
+    }
+    let update: { x?: unknown; y?: unknown; f?: unknown; s?: unknown };
+    try {
+      update = JSON.parse(nk.binaryToString(message.data));
+    } catch (_error) {
+      continue;
+    }
+    const x = Number(update.x);
+    const y = Number(update.y);
+    if (!isFinite(x) || !isFinite(y)) {
+      continue;
+    }
+    // Sanity check (D5): reject teleports. The first position after joining is accepted as-is.
+    if (player.hasPosition) {
+      const seconds = Math.max(
+        (now - player.lastUpdateMs) / 1000,
+        1 / TICK_RATE,
+      );
+      const dx = x - player.x;
+      const dy = y - player.y;
+      if (Math.sqrt(dx * dx + dy * dy) > MAX_TILES_PER_SECOND * seconds + 1) {
+        state.rejectedMoves += 1;
+        if (state.rejectedMoves % 20 === 1) {
+          logger.warn(
+            "Rejected an impossible move by %s (%d so far)",
+            player.presence.userId,
+            state.rejectedMoves,
+          );
+        }
+        continue;
+      }
+    }
+    player.x = x;
+    player.y = y;
+    player.f = update.f === -1 ? -1 : 1;
+    player.s =
+      CHARACTER_STATES.indexOf(String(update.s)) >= 0
+        ? String(update.s)
+        : "idle";
+    player.lastUpdateMs = now;
+    player.hasPosition = true;
+    state.dirty = true;
+  }
+
+  const ids = Object.keys(state.players);
+  if (ids.length === 0) {
+    state.emptyTicks += 1;
+    return state.emptyTicks > EMPTY_TICKS_BEFORE_CLOSE ? null : { state };
+  }
+  state.emptyTicks = 0;
+
+  if (state.dirty) {
+    const players = ids
+      .map((id) => state.players[id])
+      .filter((player) => player.hasPosition)
+      .map((player) => ({
+        id: player.presence.sessionId,
+        name: player.name,
+        x: player.x,
+        y: player.y,
+        f: player.f,
+        s: player.s,
+      }));
+    dispatcher.broadcastMessage(
+      OP_SNAPSHOT,
+      JSON.stringify({ players }),
+      null,
+      null,
+      false,
+    );
+    state.dirty = false;
+  }
+  return { state };
+}
+
+function matchTerminate(
+  _ctx: nkruntime.Context,
+  _logger: nkruntime.Logger,
+  _nk: nkruntime.Nakama,
+  _dispatcher: nkruntime.MatchDispatcher,
+  _tick: number,
+  state: PositionsState,
+  _graceSeconds: number,
+): { state: PositionsState } {
+  return { state };
+}
+
+function matchSignal(
+  _ctx: nkruntime.Context,
+  _logger: nkruntime.Logger,
+  _nk: nkruntime.Nakama,
+  _dispatcher: nkruntime.MatchDispatcher,
+  _tick: number,
+  state: PositionsState,
+  data: string,
+): { state: PositionsState; data?: string } {
+  return { state, data };
+}
+
+function InitModule(
+  _ctx: nkruntime.Context,
+  logger: nkruntime.Logger,
+  _nk: nkruntime.Nakama,
+  initializer: nkruntime.Initializer,
+): void {
+  initializer.registerRpc("issue_session", rpcIssueSession);
+  initializer.registerRpc("find_match", rpcFindMatch);
+  initializer.registerMatch<PositionsState>(MATCH_MODULE, {
+    matchInit: matchInit,
+    matchJoinAttempt: matchJoinAttempt,
+    matchJoin: matchJoin,
+    matchLeave: matchLeave,
+    matchLoop: matchLoop,
+    matchTerminate: matchTerminate,
+    matchSignal: matchSignal,
+  });
+
+  // Block every client sign-in route; sessions only come from issue_session.
+  initializer.registerBeforeAuthenticateCustom(rejectClientAuthentication);
+  initializer.registerBeforeAuthenticateDevice(rejectClientAuthentication);
+  initializer.registerBeforeAuthenticateEmail(rejectClientAuthentication);
+  initializer.registerBeforeAuthenticateApple(rejectClientAuthentication);
+  initializer.registerBeforeAuthenticateFacebook(rejectClientAuthentication);
+  initializer.registerBeforeAuthenticateFacebookInstantGame(
+    rejectClientAuthentication,
+  );
+  initializer.registerBeforeAuthenticateGameCenter(rejectClientAuthentication);
+  initializer.registerBeforeAuthenticateGoogle(rejectClientAuthentication);
+  initializer.registerBeforeAuthenticateSteam(rejectClientAuthentication);
+  // nakama-common also declares registerBeforeAuthenticateProvider, but Nakama 3.42 doesn't have it yet.
+
+  logger.info("Kingdom Stack modules loaded");
+}

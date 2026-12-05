@@ -90,6 +90,17 @@ export class KingdomStackApiStack extends cdk.Stack {
 
     bucket.grantReadWrite(fn);
 
+    // --- Generated chunks (architecture D2, section 5.2). Chunks never change once written (their URL
+    // holds the world version hash), so the bucket only grows; old world versions can be removed by
+    // prefix. Within the always-free tiers at experiment scale (a chunk is about 33 KB).
+    const chunksBucket = new s3.Bucket(this, "Chunks", {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+    });
+    chunksBucket.grantPut(fn, "chunks/*");
+    fn.addEnvironment("Chunks__BucketName", chunksBucket.bucketName);
+
     // Settings and secrets (Cognito client secret) loaded at startup.
     fn.addToRolePolicy(
       new iam.PolicyStatement({
@@ -144,6 +155,10 @@ function handler(event) {
       `${configPath}/OriginVerify/Secret`,
     );
 
+    const apiOrigin = new origins.FunctionUrlOrigin(functionUrl, {
+      customHeaders: { "X-Ks-Origin-Verify": originSecret },
+    });
+
     const distribution = new cloudfront.Distribution(this, "Site", {
       comment: `Kingdom Stack ${props.stage}`,
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
@@ -170,10 +185,23 @@ function handler(event) {
         ],
       },
       additionalBehaviors: {
-        "/api/*": {
-          origin: new origins.FunctionUrlOrigin(functionUrl, {
-            customHeaders: { "X-Ks-Origin-Verify": originSecret },
+        // Stored chunks come straight from S3. A missing chunk makes S3 answer 403 (CloudFront's access
+        // can't list the bucket), and the origin group then asks the API, which generates and stores it.
+        // Responses are cached by CloudFront using the chunk's immutable Cache-Control header.
+        "/chunks/*": {
+          origin: new origins.OriginGroup({
+            primaryOrigin:
+              origins.S3BucketOrigin.withOriginAccessControl(chunksBucket),
+            fallbackOrigin: apiOrigin,
+            fallbackStatusCodes: [403, 404],
           }),
+          viewerProtocolPolicy:
+            cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+          allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+          cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+        },
+        "/api/*": {
+          origin: apiOrigin,
           viewerProtocolPolicy:
             cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
           allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
@@ -193,5 +221,8 @@ function handler(event) {
       value: distribution.distributionId,
     });
     new cdk.CfnOutput(this, "WebBucketName", { value: webBucket.bucketName });
+    new cdk.CfnOutput(this, "ChunksBucketName", {
+      value: chunksBucket.bucketName,
+    });
   }
 }

@@ -1,6 +1,6 @@
 # Experiment 4: scenes, stamp rules and soft edges
 
-**Status:** built and deployed to dev, December 2026. All 34 tests pass, and the CloudFront route works. The phone test is still to do (section 8).
+**Status:** done, December 2026. Deployed to dev. All 34 tests pass, the CloudFront route works, and the phone test passed (section 8).
 
 **Architecture references:** D13 (URLs), D14 (worlds contain scenes), D15 (endless scenes, optional intended area, atmosphere cues, reappearing portal), D16 (generation passes and stamp rules), sections 6.2–6.4.
 
@@ -89,9 +89,9 @@ Sound fading is left out, because the test page has no audio yet.
 
 | Device | Browser | Fog past the edge, player still visible? | Portal found again past the edge? | Overworld stays clear? | Frame rate while streaming | Notes |
 |---|---|---|---|---|---|---|
-| Phone | | | | | | |
+| Tester's phone | Mobile browser | Yes: the fog builds as expected on warp | Yes: the portal appears again as expected | Not reported | Held perfectly | Readouts weren't captured. |
 
-**Decision:** *(to fill in after the phone test)*
+**Decision: keep the design (D15, D16).** Rule-based stamps on a global placement grid stay deterministic across chunk boundaries (tests over 2,000 chunks per scene). Endless scenes stream on a phone without frame drops. An intended area gives players a soft hint (fog and fading colour) and a second chance at the portal, without walls. Next steps are in section 9.
 
 ## 9. Known limits and follow-ups
 

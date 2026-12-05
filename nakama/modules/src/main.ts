@@ -13,7 +13,10 @@
 
 const SESSION_SECONDS = 60 * 60;
 const MATCH_MODULE = "ks_positions";
-const MATCH_LABEL = "experiment-2";
+/** Label for clients that don't name a world and scene (the Experiment 2 test page). */
+const DEFAULT_MATCH_LABEL = "experiment-2";
+/** World and scene IDs: lowercase letters, digits and hyphens, as in world definitions. */
+const ROOM_ID_PATTERN = /^[a-z0-9-]{1,64}$/;
 const TICK_RATE = 15;
 const MAX_PLAYERS = 16;
 const EMPTY_TICKS_BEFORE_CLOSE = TICK_RATE * 60;
@@ -111,12 +114,15 @@ function rpcIssueSession(
   });
 }
 
-/** Client RPC: returns the shared experiment match, creating it if none is running. */
+/**
+ * Client RPC: returns the match for a world and scene (architecture D6: one match per active scene),
+ * creating it if none is running. Payload: { world, scene }.
+ */
 function rpcFindMatch(
   ctx: nkruntime.Context,
   _logger: nkruntime.Logger,
   nk: nkruntime.Nakama,
-  _payload: string,
+  payload: string,
 ): string {
   if (!ctx.userId) {
     throw rpcError(
@@ -124,9 +130,24 @@ function rpcFindMatch(
       nkruntime.Codes.PERMISSION_DENIED,
     );
   }
-  const matches = nk.matchList(1, true, MATCH_LABEL, 0, MAX_PLAYERS - 1);
+  let request: { world?: unknown; scene?: unknown } = {};
+  try {
+    request = JSON.parse(payload || "{}");
+  } catch (_error) {
+    throw rpcError("payload must be JSON", nkruntime.Codes.INVALID_ARGUMENT);
+  }
+  let label = DEFAULT_MATCH_LABEL;
+  if (request.world !== undefined || request.scene !== undefined) {
+    const world = typeof request.world === "string" ? request.world : "";
+    const scene = typeof request.scene === "string" ? request.scene : "";
+    if (!ROOM_ID_PATTERN.test(world) || !ROOM_ID_PATTERN.test(scene)) {
+      throw rpcError("world and scene must be IDs", nkruntime.Codes.INVALID_ARGUMENT);
+    }
+    label = world + "/" + scene;
+  }
+  const matches = nk.matchList(1, true, label, 0, MAX_PLAYERS - 1);
   const matchId =
-    matches.length > 0 ? matches[0].matchId : nk.matchCreate(MATCH_MODULE, {});
+    matches.length > 0 ? matches[0].matchId : nk.matchCreate(MATCH_MODULE, { label: label });
   return JSON.stringify({ matchId });
 }
 
@@ -147,12 +168,12 @@ function matchInit(
   _ctx: nkruntime.Context,
   _logger: nkruntime.Logger,
   _nk: nkruntime.Nakama,
-  _params: { [key: string]: string },
+  params: { [key: string]: string },
 ): { state: PositionsState; tickRate: number; label: string } {
   return {
     state: { players: {}, emptyTicks: 0, dirty: false, rejectedMoves: 0 },
     tickRate: TICK_RATE,
-    label: MATCH_LABEL,
+    label: typeof params.label === "string" ? params.label : DEFAULT_MATCH_LABEL,
   };
 }
 

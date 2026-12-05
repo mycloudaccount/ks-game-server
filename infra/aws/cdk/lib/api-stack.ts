@@ -134,16 +134,23 @@ export class KingdomStackApiStack extends cdk.Stack {
       enforceSSL: true,
     });
 
-    // Same behavior as the old staticwebapp.config.json navigationFallback: paths without a file
-    // extension get index.html. Runs only on the editor behavior, never on /api/*.
+    // App routing (architecture D13). Paths without a file extension are app pages:
+    //   /studio and /studio/...  -> Studio  (/studio/index.html)
+    //   everything else          -> Explorer (/index.html): the world browser at / and /world/*
+    // Files (paths with an extension) are served as they are. Runs only on the site behavior, never
+    // on /api/* or /chunks/*.
     const spaFallback = new cloudfront.Function(this, "SpaFallback", {
       runtime: cloudfront.FunctionRuntime.JS_2_0,
       code: cloudfront.FunctionCode.fromInline(`
 function handler(event) {
   var request = event.request;
-  var lastSegment = request.uri.substring(request.uri.lastIndexOf('/') + 1);
+  var uri = request.uri;
+  if (uri === '/studio') {
+    return { statusCode: 301, statusDescription: 'Moved Permanently', headers: { location: { value: '/studio/' } } };
+  }
+  var lastSegment = uri.substring(uri.lastIndexOf('/') + 1);
   if (lastSegment.indexOf('.') === -1) {
-    request.uri = '/index.html';
+    request.uri = uri.indexOf('/studio/') === 0 ? '/studio/index.html' : '/index.html';
   }
   return request;
 }`),

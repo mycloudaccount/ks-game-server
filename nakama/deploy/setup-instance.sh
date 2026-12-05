@@ -1,6 +1,8 @@
-#!/bin/bash
+#!/bin/sh
 # Lightsail launch script (runs once as root on first boot): Docker, the Compose plugin, a deploy folder.
-set -euo pipefail
+# Lightsail appends this to its own /bin/sh launch script, so the shebang is ignored and it must be
+# POSIX sh (no bash-only options such as pipefail). It can also be re-run by hand: sudo sh setup-instance.sh
+set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y docker.io docker-compose-v2

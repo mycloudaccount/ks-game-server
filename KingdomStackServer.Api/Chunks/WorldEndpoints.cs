@@ -49,15 +49,26 @@ public static class WorldEndpoints
                 name = world.Name,
                 version = world.VersionHash,
                 generator = world.GeneratorVersion,
+                startingScene = world.StartingScene,
+                scenes = world.Scenes.Select(scene => new
+                {
+                    id = scene.Id,
+                    name = scene.Name,
+                    biome = scene.Biome,
+                    intendedArea = scene.IntendedArea is { } area
+                        ? new { startX = area.StartX, endX = area.EndX, fadeWidth = area.FadeWidth }
+                        : null,
+                }),
                 chunkWidth = ChunkLayout.Width,
                 chunkHeight = ChunkLayout.Height,
                 layers = ChunkLayout.Layers.Select(layer => new { name = layer.Name, depth = layer.Depth }),
-                chunkUrlTemplate = $"/chunks/{world.VersionHash}/{{cx}}.json",
+                chunkUrlTemplate = $"/chunks/{world.VersionHash}/{{scene}}/{{cx}}.json",
             });
         }).AllowAnonymous();
 
-        app.MapGet("/chunks/{version}/{cx:int}.json", async (
+        app.MapGet("/chunks/{version}/{sceneId}/{cx:int}.json", async (
             string version,
+            string sceneId,
             int cx,
             HttpContext context,
             IOptions<ChunkStorageOptions> options,
@@ -66,13 +77,14 @@ public static class WorldEndpoints
             CancellationToken cancellationToken) =>
         {
             var world = Worlds.FindByVersionHash(version);
-            if (world is null || Math.Abs((long)cx) > options.Value.MaxAbsChunkX)
+            var scene = world?.FindScene(sceneId);
+            if (world is null || scene is null || Math.Abs((long)cx) > options.Value.MaxAbsChunkX)
             {
                 return Results.NotFound();
             }
 
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
-            var chunk = ForestGenerator.Generate(world, cx);
+            var chunk = SceneGenerator.Generate(world, scene, cx);
             var json = ChunkJson.Serialize(chunk, world);
             var generatedMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
 
@@ -85,7 +97,7 @@ public static class WorldEndpoints
                     await s3.PutObjectAsync(new PutObjectRequest
                     {
                         BucketName = bucket,
-                        Key = $"chunks/{version}/{cx}.json",
+                        Key = $"chunks/{version}/{scene.Id}/{cx}.json",
                         InputStream = body,
                         ContentType = "application/json",
                         Headers = { CacheControl = ImmutableCacheControl },
@@ -94,7 +106,7 @@ public static class WorldEndpoints
                 catch (AmazonS3Exception exception)
                 {
                     // Still serve the chunk; the next cache miss tries to store it again.
-                    loggerFactory.CreateLogger("Chunks").LogWarning(exception, "Storing chunk {Version}/{Cx} failed", version, cx);
+                    loggerFactory.CreateLogger("Chunks").LogWarning(exception, "Storing chunk {Version}/{Scene}/{Cx} failed", version, scene.Id, cx);
                 }
             }
 

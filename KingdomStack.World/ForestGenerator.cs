@@ -1,22 +1,23 @@
 namespace KingdomStack.World;
 
 /// <summary>
-/// The forest biome. A deterministic function of (seed, cx): every value comes from integer hashing
-/// of global tile coordinates, so neighbouring chunks meet without seams and every run gives the
-/// same chunk. It's a straight port of the phone-rendering experiment's TypeScript terrain
-/// (ks-game-editor src/experiments/phone-rendering/chunk.ts), so the same seed looks the same.
+/// Pass 1 of generation (architecture D16): the forest biome's terrain. A deterministic function of
+/// (seed, cx): every value comes from integer hashing of global tile coordinates, so neighbouring
+/// chunks meet without seams. It's a straight port of the phone-rendering experiment's TypeScript
+/// terrain (ks-game-editor src/experiments/phone-rendering/chunk.ts), so the same seed looks the same.
 ///
-/// Changing any output means bumping <see cref="Version"/>, which changes world version hashes and
-/// therefore chunk URLs. The golden-chunk tests fail until that's done.
+/// Terrain is also a pure function of x, so stamp placement (pass 2) can ask about the ground at any
+/// x without generating the chunk there.
 /// </summary>
 public static class ForestGenerator
 {
-    public const string Version = "forest-1";
+    /// <summary>Version of the terrain pass alone. Experiment 3's golden chunks pin its output.</summary>
+    public const string TerrainVersion = "forest-1";
 
-    private const int WaterLevel = 44;
+    public const int WaterLevel = 44;
 
     // Palette order is fixed, so palette indexes are stable within a generator version.
-    private static readonly string[] Palette =
+    public static readonly IReadOnlyList<string> Palette =
     [
         "minecraft_dirt",
         "minecraft_dirt_grass",
@@ -26,22 +27,17 @@ public static class ForestGenerator
         "minecraft_waterfall",
     ];
 
-    private const byte Empty = 0;
-    private const byte Dirt = 1;
-    private const byte Grass = 2;
-    private const byte Sand = 3;
-    private const byte Stone = 4;
-    private const byte Water = 5;
-    private const byte Waterfall = 6;
+    public const byte Empty = 0;
+    public const byte Dirt = 1;
+    public const byte Grass = 2;
+    public const byte Sand = 3;
+    public const byte Stone = 4;
+    public const byte Water = 5;
+    public const byte Waterfall = 6;
 
-    public static Chunk Generate(WorldDefinition world, int cx)
+    /// <summary>Terrain cells for one chunk, keyed by layer name (see <see cref="ChunkLayout"/>).</summary>
+    public static Dictionary<string, byte[]> GenerateTerrain(int seed, int cx)
     {
-        if (!string.Equals(world.GeneratorVersion, Version, StringComparison.Ordinal))
-        {
-            throw new ArgumentException($"World {world.Id} uses generator {world.GeneratorVersion}, not {Version}.", nameof(world));
-        }
-
-        var seed = world.Seed;
         var cells = ChunkLayout.Width * ChunkLayout.Height;
         var background = new byte[cells];
         var main = new byte[cells];
@@ -51,10 +47,8 @@ public static class ForestGenerator
         {
             var gx = cx * ChunkLayout.Width + lx;
 
-            // Stepped, uneven skyline: columns move in groups of 3 by -1..+2 tiles.
-            var step = (int)Math.Floor(Hash(seed + 300, FloorDiv(gx, 3)) * 4) - 1;
-            var bh = BackgroundSurfaceHeight(seed, gx) + step;
-            var waterfall = Hash(seed + 7, FloorDiv(gx, 9)) < 0.18 && gx % 9 == 4;
+            var bh = BackgroundSurfaceHeight(seed, gx);
+            var waterfall = IsWaterfallColumn(seed, gx);
             for (var y = 0; y < Math.Min(bh, ChunkLayout.Height); y++)
             {
                 var opening = !waterfall && y < bh - 3 && y > 6 && Noise2(seed + 200, gx / 5.0, y / 4.0) > 0.72;
@@ -67,7 +61,7 @@ public static class ForestGenerator
             }
 
             var h = MainSurfaceHeight(seed, gx);
-            var beach = h <= WaterLevel + 1;
+            var beach = IsBeach(seed, gx);
             for (var y = 0; y < Math.Min(h, ChunkLayout.Height); y++)
             {
                 var cave = y < h - 6 && y > 4 && Noise2(seed + 50, gx / 11.0, y / 7.0) > 0.68;
@@ -89,27 +83,41 @@ public static class ForestGenerator
             }
         }
 
-        return new Chunk(cx, Palette, new Dictionary<string, byte[]>
+        return new Dictionary<string, byte[]>
         {
             ["background"] = background,
             ["main"] = main,
             ["foreground"] = foreground,
-        });
+        };
     }
 
-    /// <summary>Surface height of the main layer at a global x, in tiles. Shared by generation and spawning.</summary>
+    /// <summary>Surface height of the main layer at a global x, in tiles (the first empty row above ground).</summary>
     public static int MainSurfaceHeight(int seed, int gx) => (int)Math.Floor(36 + 22 * Fbm1(seed, gx / 40.0));
 
-    private static int BackgroundSurfaceHeight(int seed, int gx) => (int)Math.Floor(48 + 26 * Fbm1(seed + 100, gx / 70.0));
+    /// <summary>Surface height of the background layer at a global x, including its stepped skyline.</summary>
+    public static int BackgroundSurfaceHeight(int seed, int gx)
+    {
+        // Stepped, uneven skyline: columns move in groups of 3 by -1..+2 tiles.
+        var step = (int)Math.Floor(Hash(seed + 300, FloorDiv(gx, 3)) * 4) - 1;
+        return (int)Math.Floor(48 + 26 * Fbm1(seed + 100, gx / 70.0)) + step;
+    }
+
+    /// <summary>Main-layer columns at or just above the water line are sand beaches.</summary>
+    public static bool IsBeach(int seed, int gx) => MainSurfaceHeight(seed, gx) <= WaterLevel + 1;
+
+    /// <summary>Under water: the main surface is below the water line, so water fills the column above it.</summary>
+    public static bool IsUnderWater(int seed, int gx) => MainSurfaceHeight(seed, gx) < WaterLevel;
+
+    public static bool IsWaterfallColumn(int seed, int gx) => Hash(seed + 7, FloorDiv(gx, 9)) < 0.18 && gx % 9 == 4;
 
     /// <summary>Same as JavaScript's Math.floor(a / b) for integers, including negatives.</summary>
-    private static int FloorDiv(int a, int b) => (int)Math.Floor(a / (double)b);
+    public static int FloorDiv(int a, int b) => (int)Math.Floor(a / (double)b);
 
     /// <summary>
     /// Integer hash to [0, 1). Matches the TypeScript version exactly: Math.imul is a wrapping 32-bit
     /// multiply (C# unchecked int *), and >>> is an unsigned shift.
     /// </summary>
-    internal static double Hash(int seed, int x, int y = 0)
+    public static double Hash(int seed, int x, int y = 0)
     {
         unchecked
         {

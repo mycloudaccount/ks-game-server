@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kingdomstack.org/schemas/chunk.v2.schema.json",
+  "title": "Kingdom Stack chunk, format 2",
+  "description": "One generated chunk of a scene (architecture D2, D14-D16). Served at /chunks/{worldVersion}/{scene}/{cx}.json and never changes. Adds the scene, placed stamps and edge values to format 1. C# type: KingdomStack.World.ChunkDocument. TypeScript type: ks-game-editor src/experiments/phone-rendering/serverWorld.ts (hand-written for now).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "world", "worldVersion", "generator", "scene", "cx", "width", "height", "palette", "layers", "stamps", "edge", "hash"],
+  "properties": {
+    "format": { "const": 2 },
+    "world": { "type": "string", "description": "World ID, e.g. forgotten-kingdom." },
+    "worldVersion": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "Hash of the whole world definition (every scene), generator version and asset manifest version." },
+    "generator": { "type": "string", "description": "Generator version, e.g. forest-2." },
+    "scene": { "type": "string", "description": "Scene ID within the world, e.g. overworld." },
+    "cx": { "type": "integer", "description": "Chunk x coordinate. Chunk cx covers global tile columns cx * width to cx * width + width - 1." },
+    "width": { "const": 64 },
+    "height": { "const": 128 },
+    "palette": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 255,
+      "description": "Tile asset IDs used in this chunk. Cell value n means palette[n - 1]."
+    },
+    "layers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "depth", "tiles"],
+        "properties": {
+          "name": { "enum": ["background", "main", "foreground"] },
+          "depth": { "type": "integer", "description": "Layer depth in tile units (architecture D10)." },
+          "tiles": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "width * height bytes, row by row from the bottom (y = 0), left to right. 0 = empty, n = palette[n - 1]. Stamp tiles are already included."
+          }
+        }
+      }
+    },
+    "stamps": {
+      "type": "array",
+      "description": "Every stamp with at least one tile in this chunk, including stamps that cross into a neighbouring chunk. Coordinates are global tiles.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "layer", "x", "y", "width", "height"],
+        "properties": {
+          "id": { "type": "string", "description": "Stamp ID, e.g. stone-bridge or portal." },
+          "layer": { "enum": ["background", "main", "foreground"] },
+          "x": { "type": "integer", "description": "Global x of the stamp's left column." },
+          "y": { "type": "integer", "description": "The stamp's bottom row." },
+          "width": { "type": "integer", "minimum": 1 },
+          "height": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "edge": {
+      "type": "string",
+      "contentEncoding": "base64",
+      "description": "width bytes: the scene edge value per column, 0-255 for 0-1 (architecture D15). All zero in fully open scenes."
+    },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 over the palette, cells, stamps and edge values, for golden-chunk checks." }
+  }
+}

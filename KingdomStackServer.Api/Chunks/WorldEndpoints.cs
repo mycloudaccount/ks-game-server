@@ -34,6 +34,26 @@ public static class WorldEndpoints
 
     public static void MapWorldEndpoints(this WebApplication app)
     {
+        // The world browser at / (architecture D13, flow 5.4). Public. Phase 3 replaces the built-in
+        // list with worlds published from Studio.
+        app.MapGet("/api/worlds", (HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "public, max-age=60";
+            return Results.Ok(new
+            {
+                worlds = Worlds.All.Select(world => new
+                {
+                    id = world.Id,
+                    name = world.Name,
+                    creator = (string?)null,
+                    version = world.VersionHash,
+                    sceneCount = world.Scenes.Count,
+                    startingScene = world.StartingScene,
+                    publishedAt = (string?)null,
+                }),
+            });
+        }).AllowAnonymous();
+
         app.MapGet("/api/worlds/{id}", (string id, HttpContext context) =>
         {
             var world = Worlds.FindById(id);

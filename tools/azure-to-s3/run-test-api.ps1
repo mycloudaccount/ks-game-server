@@ -18,6 +18,8 @@ $env:AzureBlobProxy__ClientMessagesStorageBaseUrl = "$bucket/editor-messages"
 $env:AzureBlobProxy__StackStampsStorageBaseUrl = "$bucket/game-assets"
 $env:AzureBlobProxy__ParticleEffectsStorageBaseUrl = "$bucket/game-assets"
 $env:AzureBlobProxy__RedirectToStorageAboveBytes = "4000000"
+# Published worlds (Phase 3) go to the dev data bucket under worlds/, as on AWS.
+$env:Worlds__BucketName = "kingdom-stack-dev-897154406373"
 
 Set-Location $api
 dotnet run --no-build --no-launch-profile

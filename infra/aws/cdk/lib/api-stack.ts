@@ -100,6 +100,9 @@ export class KingdomStackApiStack extends cdk.Stack {
     });
     chunksBucket.grantPut(fn, "chunks/*");
     fn.addEnvironment("Chunks__BucketName", chunksBucket.bucketName);
+    // Published worlds (records and immutable definitions) live in the data bucket under worlds/.
+    // The function already has read/write access to that bucket.
+    fn.addEnvironment("Worlds__BucketName", props.bucketName);
 
     // Settings and secrets (Cognito client secret) loaded at startup.
     fn.addToRolePolicy(

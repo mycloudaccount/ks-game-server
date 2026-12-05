@@ -1,6 +1,8 @@
 using Amazon.S3;
 using Amazon.S3.Model;
 using KingdomStack.World;
+using KingdomStackServer.Api.Publishing;
+using KingdomStackServer.Api.Storage;
 using Microsoft.Extensions.Options;
 
 namespace KingdomStackServer.Api.Chunks;
@@ -18,9 +20,10 @@ public sealed class ChunkStorageOptions
 }
 
 /// <summary>
-/// Architecture section 5.2. CloudFront serves /chunks/* from the chunks bucket and falls back to
-/// this API when a chunk doesn't exist yet. The API generates it in C#, stores it (it never changes),
-/// and returns it. Public worlds' chunks need no sign-in, so CloudFront can cache them for everyone.
+/// Worlds and chunks (architecture sections 5.2 and 5.4).
+/// Public: the world list, world details and chunks, so the world browser works signed out and
+/// CloudFront can cache chunks for everyone.
+/// Signed in: publishing a saved Studio game, checking whether a game is published, and unpublishing.
 /// </summary>
 public static class WorldEndpoints
 {
@@ -30,39 +33,52 @@ public static class WorldEndpoints
     public static void AddWorlds(this WebApplicationBuilder builder)
     {
         builder.Services.Configure<ChunkStorageOptions>(builder.Configuration.GetSection(ChunkStorageOptions.SectionName));
+        builder.Services.Configure<WorldRegistryOptions>(builder.Configuration.GetSection(WorldRegistryOptions.SectionName));
+        builder.Services.AddSingleton<WorldRegistry>();
     }
 
-    public static void MapWorldEndpoints(this WebApplication app)
+    /// <summary>Maps the public routes and returns the signed-in routes, so the caller can require sign-in on them.</summary>
+    public static RouteGroupBuilder MapWorldEndpoints(this WebApplication app)
     {
-        // The world browser at / (architecture D13, flow 5.4). Public. Phase 3 replaces the built-in
-        // list with worlds published from Studio.
-        app.MapGet("/api/worlds", (HttpContext context) =>
+        app.MapGet("/api/worlds", async (HttpContext context, WorldRegistry registry, CancellationToken cancellationToken) =>
         {
-            context.Response.Headers.CacheControl = "public, max-age=60";
+            var published = await registry.ListAsync(cancellationToken);
+            context.Response.Headers.CacheControl = "public, max-age=30";
             return Results.Ok(new
             {
-                worlds = Worlds.All.Select(world => new
-                {
-                    id = world.Id,
-                    name = world.Name,
-                    creator = (string?)null,
-                    version = world.VersionHash,
-                    sceneCount = world.Scenes.Count,
-                    startingScene = world.StartingScene,
-                    publishedAt = (string?)null,
-                }),
+                worlds = published
+                    .Select(world => new
+                    {
+                        id = world.WorldId,
+                        name = world.Name,
+                        creator = world.CreatorName,
+                        version = world.Version,
+                        sceneCount = world.SceneCount,
+                        startingScene = world.StartingScene,
+                        publishedAt = (DateTimeOffset?)world.PublishedAt,
+                    })
+                    .Concat(Worlds.All.Select(world => new
+                    {
+                        id = world.Id,
+                        name = world.Name,
+                        creator = (string?)null,
+                        version = world.VersionHash,
+                        sceneCount = world.Scenes.Count,
+                        startingScene = world.StartingScene,
+                        publishedAt = (DateTimeOffset?)null,
+                    })),
             });
         }).AllowAnonymous();
 
-        app.MapGet("/api/worlds/{id}", (string id, HttpContext context) =>
+        app.MapGet("/api/worlds/{id}", async (string id, HttpContext context, WorldRegistry registry, CancellationToken cancellationToken) =>
         {
-            var world = Worlds.FindById(id);
+            var world = await registry.FindByIdAsync(id, cancellationToken);
             if (world is null)
             {
                 return Results.NotFound();
             }
 
-            context.Response.Headers.CacheControl = "public, max-age=60";
+            context.Response.Headers.CacheControl = "public, max-age=30";
             return Results.Ok(new
             {
                 id = world.Id,
@@ -91,12 +107,13 @@ public static class WorldEndpoints
             string sceneId,
             int cx,
             HttpContext context,
+            WorldRegistry registry,
             IOptions<ChunkStorageOptions> options,
             IAmazonS3 s3,
             ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
-            var world = Worlds.FindByVersionHash(version);
+            var world = await registry.FindByVersionAsync(version, cancellationToken);
             var scene = world?.FindScene(sceneId);
             if (world is null || scene is null || Math.Abs((long)cx) > options.Value.MaxAbsChunkX)
             {
@@ -135,5 +152,118 @@ public static class WorldEndpoints
             context.Response.Headers["Server-Timing"] = $"generate;dur={generatedMs:0.0}";
             return Results.Bytes(json, "application/json");
         }).AllowAnonymous();
+
+        var signedIn = app.MapGroup("/api/worlds");
+
+        // Publish (or republish) a saved Studio game. The game is read from the caller's own saves, so
+        // only its owner can publish it. Republishing keeps the world's ID and address.
+        signedIn.MapPost("/publish", async (
+            PublishRequest request,
+            IUserContextProvider users,
+            AzureBlobProxyService games,
+            WorldRegistry registry,
+            CancellationToken cancellationToken) =>
+        {
+            if (!registry.IsConfigured)
+            {
+                return Results.Problem("Publishing isn't configured.", statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+            if (string.IsNullOrWhiteSpace(request.GameId))
+            {
+                return Results.BadRequest(new { message = "gameId is required." });
+            }
+
+            StorageUserContext user;
+            try
+            {
+                user = await users.GetUserContextAsync(cancellationToken);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return Results.Unauthorized();
+            }
+
+            var saved = await games.GetUserGameJsonAsync(user.ScopeKey, request.GameId, cancellationToken);
+            var game = saved is null ? null : GameWorldBuilder.Read((saved.Document ?? saved.Game) ?? default);
+            if (game is null)
+            {
+                return Results.NotFound(new { message = "Save the game to the server before publishing it." });
+            }
+
+            var worldId = await registry.GetWorldIdForGameAsync(user.ScopeKey, saved!.GameId, cancellationToken)
+                ?? GameWorldBuilder.NewWorldId(user.ScopeKey, saved.GameId, game.Name);
+            WorldDefinition definition;
+            try
+            {
+                definition = GameWorldBuilder.Build(worldId, game);
+            }
+            catch (PublishException exception)
+            {
+                return Results.BadRequest(new { message = exception.Message });
+            }
+
+            var creator = user.DisplayName
+                ?? (user.Email is { } email && email.Contains('@') ? email[..email.IndexOf('@')] : null);
+            var published = await registry.PublishAsync(definition, user.ScopeKey, creator, saved.GameId, cancellationToken);
+            return Results.Ok(ToStatus(published));
+        });
+
+        // Whether a saved game is published, for Studio's Publish dialog.
+        signedIn.MapGet("/published-game/{gameId}", async (
+            string gameId,
+            IUserContextProvider users,
+            WorldRegistry registry,
+            CancellationToken cancellationToken) =>
+        {
+            StorageUserContext user;
+            try
+            {
+                user = await users.GetUserContextAsync(cancellationToken);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return Results.Unauthorized();
+            }
+            var worldId = await registry.GetWorldIdForGameAsync(user.ScopeKey, gameId, cancellationToken);
+            var published = worldId is null ? null : await registry.GetPublishedAsync(worldId, cancellationToken);
+            return published is null ? Results.NotFound() : Results.Ok(ToStatus(published));
+        });
+
+        signedIn.MapDelete("/{worldId}", async (
+            string worldId,
+            IUserContextProvider users,
+            WorldRegistry registry,
+            CancellationToken cancellationToken) =>
+        {
+            StorageUserContext user;
+            try
+            {
+                user = await users.GetUserContextAsync(cancellationToken);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return Results.Unauthorized();
+            }
+            return await registry.UnpublishAsync(user.ScopeKey, worldId, cancellationToken) switch
+            {
+                UnpublishResult.Removed => Results.NoContent(),
+                UnpublishResult.NotOwner => Results.Forbid(),
+                _ => Results.NotFound(),
+            };
+        });
+
+        return signedIn;
     }
+
+    private static object ToStatus(PublishedWorld world) => new
+    {
+        worldId = world.WorldId,
+        name = world.Name,
+        version = world.Version,
+        sceneCount = world.SceneCount,
+        publishedAt = world.PublishedAt,
+        url = $"/world/{world.WorldId}",
+    };
+
+    public sealed record PublishRequest(string GameId);
 }

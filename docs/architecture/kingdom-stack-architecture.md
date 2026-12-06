@@ -387,6 +387,12 @@ Each layer has one `depth` value in tile units. Both renderers use the same came
 - **Light tiles:** textured cubes merged per 16 × 16 section, with hidden faces removed. They held about 60 FPS on the test phone. Detailed voxel tiles held about 20 FPS, so they're kept for a few special tiles or close-ups only.
 - **The camera tilts 20° down** at the player so block tops show. Tops use a top image per tile; until the asset pipeline exports one, a stretched copy of the front image's top strip is used.
 
+### Depth haze and backdrops
+- **Depth haze (built):** in Explorer, layers behind the gameplay layer blend toward the sky colour, 4 % per tile of depth, so the background (depth -6) is 24 % lighter and bluer. Past a scene's intended area the haze colour follows the fog colour. Layers in front of the gameplay layer aren't hazed.
+- **2D parallax backdrop (planned):** an image behind the furthest layer, such as mountains or a sky, that scrolls slower than the world. A creator uploads or picks it in Studio, per scene, with a scroll factor (for example 0.1: it moves a tenth as fast as the camera) and a vertical offset.
+  - **Explorer (PlayCanvas):** a textured quad kept at a fixed distance behind the background layer, following the camera. Its texture repeats horizontally, and its offset moves with the camera's x times the scroll factor, so it never runs out in an endless scene. It's drawn before the tiles and isn't affected by the depth haze; past the intended area the fog covers it like everything else.
+  - **Studio (Phaser):** a TileSprite behind the layers with the same scroll factor, so the editor shows the same parallax.
+  - **Storage:** the image is a creator asset in S3, like other uploads. The backdrop setting goes in the world details, but **outside the version hash**: it doesn't change terrain, so changing it shouldn't give the world new chunk URLs or regenerate its chunks.
 ### Characters
 - **Explorer:** 3D GLB models and animations with PlayCanvas, building on the Character Editor's existing loading and animation code (`CharacterViewportStage`) and its shared asset cache.
 - **Studio:** sprites for editing, baked from the same 3D models by `build_spritesheets.py`, so both views of a character match.
@@ -480,6 +486,7 @@ Covers the world and scene definitions, stamps and stamp rules, the chunk format
 8. **Portals between scenes:** how they're placed in Studio, where players arrive, and whether a portal can lead to another world.
 9. **World browser:** what's shown (name, creator, thumbnail, player count), how worlds are sorted and searched, and what "published" requires.
 10. **Interest management:** in an endless scene, players far apart share one match. When should each player only receive nearby players?
+11. **Backdrop images:** size limits, formats (PNG, WebP), and whether a backdrop can be animated or have several parallax layers.
 
 ---
 

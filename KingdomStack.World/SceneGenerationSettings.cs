@@ -1,0 +1,142 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace KingdomStack.World;
+
+/// <summary>
+/// A scene's generation settings from Studio (Phase 4a): the scene document's scene.generation
+/// (ks-game-editor schemas/content/scene.schema.json). Every value is checked before publishing, so a
+/// bad save gives the creator a clear message instead of a broken world.
+/// </summary>
+public sealed record SceneGenerationSettings(int Seed, string Biome, IntendedArea? IntendedArea, IReadOnlyList<StampRule> Rules)
+{
+    public const int MaxSeed = 0x3fffffff;
+    public const int MaxRules = 20;
+    public const int MaxAbsX = 640_000;
+    public const int MaxSpacing = 10_000;
+    public const int MinRepeat = 16;
+
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() },
+    };
+
+    /// <summary>Parses and checks the settings. Throws <see cref="PublishException"/> naming the scene.</summary>
+    public static SceneGenerationSettings Parse(JsonElement element, string sceneName)
+    {
+        Input? input;
+        try
+        {
+            input = element.Deserialize<Input>(Json);
+        }
+        catch (JsonException)
+        {
+            throw new PublishException($"Scene \"{sceneName}\" has generation settings that can't be read.");
+        }
+        if (input is null)
+        {
+            throw new PublishException($"Scene \"{sceneName}\" has empty generation settings.");
+        }
+
+        void Fail(string message) => throw new PublishException($"Scene \"{sceneName}\": {message}");
+
+        if (input.Seed is not { } seed || seed < 0 || seed > MaxSeed)
+        {
+            Fail($"the seed must be a whole number from 0 to {MaxSeed}.");
+        }
+        var biome = input.Biome ?? "forest";
+        if (biome != "forest")
+        {
+            Fail($"the {biome} biome isn't available yet.");
+        }
+
+        IntendedArea? area = null;
+        if (input.IntendedArea is { } a)
+        {
+            if (a.EndX <= a.StartX)
+            {
+                Fail("the intended area must end to the right of where it starts.");
+            }
+            if (a.FadeWidth < 1)
+            {
+                Fail("the fog distance must be at least 1 tile.");
+            }
+            if (Math.Abs((long)a.StartX) > MaxAbsX || Math.Abs((long)a.EndX) > MaxAbsX || a.FadeWidth > MaxAbsX)
+            {
+                Fail($"the intended area must stay within {MaxAbsX:N0} tiles of the start.");
+            }
+            area = new IntendedArea(a.StartX, a.EndX, a.FadeWidth);
+        }
+
+        var rules = new List<StampRule>();
+        var inputRules = input.Rules ?? [];
+        if (inputRules.Count > MaxRules)
+        {
+            Fail($"a scene can have at most {MaxRules} stamp rules.");
+        }
+        foreach (var rule in inputRules)
+        {
+            var stamp = TestStamps.All.FirstOrDefault(candidate => candidate.Id == rule.Stamp);
+            if (stamp is null)
+            {
+                Fail($"the stamp \"{rule.Stamp}\" can't be generated yet.");
+            }
+            if (rule.Fit is not { } fit || !Enum.IsDefined(fit))
+            {
+                Fail($"{rule.Stamp} needs a fit (Gap, FlatBackground or FlatMain).");
+            }
+            if (rule.Chance is not (>= 0 and <= 1))
+            {
+                Fail($"{rule.Stamp}: the chance must be between 0 and 1.");
+            }
+            if (rule.SameStampSpacing is not (>= 0 and <= MaxSpacing) || rule.AnyStampSpacing is not (>= 0 and <= MaxSpacing))
+            {
+                Fail($"{rule.Stamp}: spacing must be between 0 and {MaxSpacing:N0} tiles.");
+            }
+            var edgeMin = rule.EdgeMin ?? 0;
+            var edgeMax = rule.EdgeMax ?? 1;
+            if (edgeMin is < 0 or > 1 || edgeMax is < 0 or > 1 || edgeMin > edgeMax)
+            {
+                Fail($"{rule.Stamp}: the edge range must be within 0 to 1, smallest first.");
+            }
+            var repeat = rule.RepeatPastEdge ?? 0;
+            if (repeat != 0 && (repeat < MinRepeat || repeat > MaxAbsX))
+            {
+                Fail($"{rule.Stamp}: it can return every {MinRepeat} to {MaxAbsX:N0} tiles, or 0 for never.");
+            }
+            var required = rule.Required ?? false;
+            if (required && area is null)
+            {
+                Fail($"{rule.Stamp} is required, so the scene needs an intended area.");
+            }
+            rules.Add(new StampRule(
+                stamp!.Id,
+                [biome],
+                rule.Fit!.Value,
+                rule.SameStampSpacing!.Value,
+                rule.AnyStampSpacing!.Value,
+                rule.Chance!.Value,
+                edgeMin,
+                edgeMax,
+                required,
+                repeat));
+        }
+
+        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules);
+    }
+
+    private sealed record Input(int? Seed, string? Biome, AreaInput? IntendedArea, List<RuleInput>? Rules);
+
+    private sealed record AreaInput(int StartX, int EndX, int FadeWidth);
+
+    private sealed record RuleInput(
+        string? Stamp,
+        StampFit? Fit,
+        int? SameStampSpacing,
+        int? AnyStampSpacing,
+        double? Chance,
+        double? EdgeMin,
+        double? EdgeMax,
+        bool? Required,
+        int? RepeatPastEdge);
+}

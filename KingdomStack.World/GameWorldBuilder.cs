@@ -98,19 +98,8 @@ public static class GameWorldBuilder
             {
                 startingScene = id;
             }
-            var sceneName = string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim();
-            // Studio's settings (Phase 4a), or the defaults: forest, a stable seed, fully open, bridges and trees.
-            var settings = scene.Generation is { } generation
-                ? SceneGenerationSettings.Parse(generation, sceneName)
-                : new SceneGenerationSettings(DefaultSeed(game.Id, scene.Id), "forest", null, [TestStamps.BridgeRule, TestStamps.TreeRule]);
-            scenes.Add(new SceneDefinition(
-                Id: id,
-                Name: sceneName,
-                Seed: settings.Seed,
-                Biome: settings.Biome,
-                IntendedArea: settings.IntendedArea,
-                Rules: settings.Rules,
-                HandPlaced: []));
+            scenes.Add(BuildScene(game.Id, scene, id, string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim()));
+
         }
 
         var name = string.IsNullOrWhiteSpace(game.Name) ? "Untitled World" : game.Name.Trim();
@@ -123,6 +112,25 @@ public static class GameWorldBuilder
             Scenes: scenes);
     }
 
+    /// <summary>
+    /// One scene's definition: Studio's settings (Phase 4a), or the defaults (forest, a stable seed,
+    /// fully open, bridges and trees). Shared by publishing and the Scene Editor's preview, so both
+    /// generate the same terrain.
+    /// </summary>
+    public static SceneDefinition BuildScene(string gameId, StudioScene scene, string id, string name)
+    {
+        var settings = scene.Generation is { } generation
+            ? SceneGenerationSettings.Parse(generation, name)
+            : new SceneGenerationSettings(DefaultSeed(gameId, scene.Id), "forest", null, [TestStamps.BridgeRule, TestStamps.TreeRule]);
+        return new SceneDefinition(
+            Id: id,
+            Name: name,
+            Seed: settings.Seed,
+            Biome: settings.Biome,
+            IntendedArea: settings.IntendedArea,
+            Rules: settings.Rules,
+            HandPlaced: []);
+    }
     /// <summary>Studio's scene ID when it's usable in addresses (scene-{uuid}), otherwise a slug of the name.</summary>
     private static string SceneId(StudioScene scene, int index, HashSet<string> used)
     {

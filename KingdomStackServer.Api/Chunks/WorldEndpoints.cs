@@ -208,6 +208,35 @@ public static class WorldEndpoints
             return Results.Ok(ToStatus(published));
         });
 
+        // The Scene Editor's preview of generated terrain (Phase 4b): chunks for a scene's current settings,
+        // which may not be saved or published yet. Nothing is stored or cached.
+        signedIn.MapPost("/preview-chunks", (PreviewRequest request, IOptions<ChunkStorageOptions> options) =>
+        {
+            if (string.IsNullOrWhiteSpace(request.GameId) || string.IsNullOrWhiteSpace(request.SceneId)
+                || request.GameId.Length > 200 || request.SceneId.Length > 200)
+            {
+                return Results.BadRequest(new { message = "gameId and sceneId are required." });
+            }
+            var cxs = (request.Cx ?? []).Distinct().ToList();
+            if (cxs.Count is 0 or > MaxPreviewChunks || cxs.Any(cx => Math.Abs((long)cx) > options.Value.MaxAbsChunkX))
+            {
+                return Results.BadRequest(new { message = $"Ask for 1 to {MaxPreviewChunks} chunks within the scene's limits." });
+            }
+
+            SceneDefinition scene;
+            try
+            {
+                var name = string.IsNullOrWhiteSpace(request.SceneName) ? "Scene" : request.SceneName.Trim();
+                scene = GameWorldBuilder.BuildScene(request.GameId, new StudioScene(request.SceneId, name, request.Generation), "preview", name);
+            }
+            catch (PublishException exception)
+            {
+                return Results.BadRequest(new { message = exception.Message });
+            }
+            var world = new WorldDefinition("preview", "Preview", SceneGenerator.Version, "experiment-1", scene.Id, [scene]);
+            var chunks = cxs.Select(cx => ChunkJson.ToDocument(SceneGenerator.Generate(world, scene, cx), world)).ToList();
+            return Results.Ok(new { chunks });
+        });
         // Whether a saved game is published, for Studio's Publish dialog.
         signedIn.MapGet("/published-game/{gameId}", async (
             string gameId,
@@ -266,4 +295,9 @@ public static class WorldEndpoints
     };
 
     public sealed record PublishRequest(string GameId);
+
+    public sealed record PreviewRequest(string GameId, string SceneId, string? SceneName, System.Text.Json.JsonElement? Generation, List<int>? Cx);
+
+    /// <summary>Most chunks one preview request can ask for (about 33 KB each).</summary>
+    private const int MaxPreviewChunks = 12;
 }

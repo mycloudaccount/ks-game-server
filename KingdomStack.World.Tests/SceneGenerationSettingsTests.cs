@@ -69,6 +69,25 @@ public class SceneGenerationSettingsTests
     }
 
     [Fact]
+    public void Scene_editor_preview_matches_the_published_terrain()
+    {
+        // Phase 4b: the preview builds the scene the same way publishing does, so the chunks are identical.
+        var game = GameWithSettings(FullSettings);
+        var published = GameWorldBuilder.Build("settings-test-abc123", game);
+        foreach (var (studioScene, index) in game.Scenes.Select((scene, index) => (scene, index)))
+        {
+            var preview = GameWorldBuilder.BuildScene(game.Id, studioScene, "preview", studioScene.Name);
+            var previewWorld = new WorldDefinition("preview", "Preview", SceneGenerator.Version, "experiment-1", "preview", [preview]);
+            foreach (var cx in new[] { -3, 0, 2 })
+            {
+                Assert.Equal(
+                    SceneGenerator.Generate(published, published.Scenes[index], cx).Hash,
+                    SceneGenerator.Generate(previewWorld, preview, cx).Hash);
+            }
+        }
+    }
+
+    [Fact]
     public void Older_saves_can_carry_settings_too()
     {
         var game = GameWorldBuilder.Read(JsonDocument.Parse($$"""

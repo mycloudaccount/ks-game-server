@@ -108,9 +108,11 @@ public static class ChunkJson
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    public static byte[] Serialize(Chunk chunk, WorldDefinition world)
-    {
-        var document = new ChunkDocument(
+    public static byte[] Serialize(Chunk chunk, WorldDefinition world) =>
+        JsonSerializer.SerializeToUtf8Bytes(ToDocument(chunk, world), Options);
+
+    public static ChunkDocument ToDocument(Chunk chunk, WorldDefinition world) =>
+        new ChunkDocument(
             Format: FormatVersion,
             World: world.Id,
             WorldVersion: world.VersionHash,
@@ -128,8 +130,6 @@ public static class ChunkJson
                 .ToList(),
             Edge: Convert.ToBase64String(chunk.Edge),
             Hash: chunk.Hash);
-        return JsonSerializer.SerializeToUtf8Bytes(document, Options);
-    }
 
     public static ChunkDocument? Deserialize(ReadOnlySpan<byte> json) =>
         JsonSerializer.Deserialize<ChunkDocument>(json, Options);

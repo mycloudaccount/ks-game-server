@@ -35,7 +35,8 @@ public static class SceneIds
 /// <summary>A saved Studio game reduced to what publishing needs.</summary>
 public sealed record StudioGame(string Id, string Name, string? StartSceneId, IReadOnlyList<StudioScene> Scenes);
 
-public sealed record StudioScene(string Id, string Name);
+/// <summary>A scene and its raw generation settings (scene.generation), if any.</summary>
+public sealed record StudioScene(string Id, string Name, JsonElement? Generation = null);
 
 /// <summary>
 /// Turns a saved Studio game into a world definition (architecture D14, D16). Every scene is generated
@@ -56,7 +57,7 @@ public static class GameWorldBuilder
             var start = saved.TryGetProperty("game", out var game) ? Text(game, "startSceneId") : null;
             var scenes = Array(canonicalScenes)
                 .Select(scene => scene.TryGetProperty("document", out var sceneDocument)
-                    ? new StudioScene(Text(sceneDocument, "id") ?? "", Text(sceneDocument, "name") ?? "")
+                    ? new StudioScene(Text(sceneDocument, "id") ?? "", Text(sceneDocument, "name") ?? "", Generation(scene.TryGetProperty("scene", out var body) ? body : default))
                     : null)
                 .OfType<StudioScene>()
                 .ToList();
@@ -65,7 +66,7 @@ public static class GameWorldBuilder
         if (saved.TryGetProperty("scenes", out var legacyScenes))
         {
             var scenes = Array(legacyScenes)
-                .Select(scene => new StudioScene(Text(scene, "id") ?? "", Text(scene, "name") ?? ""))
+                .Select(scene => new StudioScene(Text(scene, "id") ?? "", Text(scene, "name") ?? "", Generation(scene)))
                 .ToList();
             return new StudioGame(Text(saved, "id") ?? "", Text(saved, "name") ?? "", Text(saved, "activeSceneId"), scenes);
         }
@@ -97,13 +98,18 @@ public static class GameWorldBuilder
             {
                 startingScene = id;
             }
+            var sceneName = string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim();
+            // Studio's settings (Phase 4a), or the defaults: forest, a stable seed, fully open, bridges and trees.
+            var settings = scene.Generation is { } generation
+                ? SceneGenerationSettings.Parse(generation, sceneName)
+                : new SceneGenerationSettings(DefaultSeed(game.Id, scene.Id), "forest", null, [TestStamps.BridgeRule, TestStamps.TreeRule]);
             scenes.Add(new SceneDefinition(
                 Id: id,
-                Name: string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim(),
-                Seed: Seed(game.Id, scene.Id),
-                Biome: "forest",
-                IntendedArea: null,
-                Rules: [TestStamps.BridgeRule, TestStamps.TreeRule],
+                Name: sceneName,
+                Seed: settings.Seed,
+                Biome: settings.Biome,
+                IntendedArea: settings.IntendedArea,
+                Rules: settings.Rules,
                 HandPlaced: []));
         }
 
@@ -133,10 +139,19 @@ public static class GameWorldBuilder
         return candidate;
     }
 
-    /// <summary>A seed from the game and scene IDs, so republishing gives the same terrain.</summary>
-    private static int Seed(string gameId, string sceneId) =>
+    /// <summary>
+    /// The seed a scene gets without settings: from the game and scene IDs, so republishing gives the same
+    /// terrain. Studio computes the same value (SceneGeneration.ts, defaultSceneSeed) to show it.
+    /// </summary>
+    public static int DefaultSeed(string gameId, string sceneId) =>
         // Below 2^30, so the generator's seed + offset arithmetic never wraps.
         BitConverter.ToInt32(SHA256.HashData(Encoding.UTF8.GetBytes($"{gameId}/{sceneId}")), 0) & 0x3fffffff;
+
+    /// <summary>The scene.generation object, if present and not null.</summary>
+    private static JsonElement? Generation(JsonElement sceneBody) =>
+        sceneBody.ValueKind == JsonValueKind.Object && sceneBody.TryGetProperty("generation", out var generation) && generation.ValueKind == JsonValueKind.Object
+            ? generation.Clone()
+            : null;
 
     private static string? Text(JsonElement element, string property) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String

@@ -35,8 +35,11 @@ public static class SceneIds
 /// <summary>A saved Studio game reduced to what publishing needs.</summary>
 public sealed record StudioGame(string Id, string Name, string? StartSceneId, IReadOnlyList<StudioScene> Scenes);
 
-/// <summary>A scene and its raw generation settings (scene.generation), if any.</summary>
-public sealed record StudioScene(string Id, string Name, JsonElement? Generation = null);
+/// <summary>A scene, its raw generation settings (scene.generation), if any, and the tiles placed in it.</summary>
+public sealed record StudioScene(string Id, string Name, JsonElement? Generation = null, IReadOnlyList<StudioTile>? Tiles = null);
+
+/// <summary>A tile brick in a Studio scene, on Studio's grid (gy grows downward).</summary>
+public sealed record StudioTile(string? LayerId, int Gx, int Gy, string? TileId);
 
 /// <summary>
 /// Turns a saved Studio game into a world definition (architecture D14, D16). Every scene is generated
@@ -57,7 +60,7 @@ public static class GameWorldBuilder
             var start = saved.TryGetProperty("game", out var game) ? Text(game, "startSceneId") : null;
             var scenes = Array(canonicalScenes)
                 .Select(scene => scene.TryGetProperty("document", out var sceneDocument)
-                    ? new StudioScene(Text(sceneDocument, "id") ?? "", Text(sceneDocument, "name") ?? "", Generation(scene.TryGetProperty("scene", out var body) ? body : default))
+                    ? new StudioScene(Text(sceneDocument, "id") ?? "", Text(sceneDocument, "name") ?? "", Generation(scene.TryGetProperty("scene", out var body) ? body : default), CanonicalTiles(scene))
                     : null)
                 .OfType<StudioScene>()
                 .ToList();
@@ -66,7 +69,7 @@ public static class GameWorldBuilder
         if (saved.TryGetProperty("scenes", out var legacyScenes))
         {
             var scenes = Array(legacyScenes)
-                .Select(scene => new StudioScene(Text(scene, "id") ?? "", Text(scene, "name") ?? "", Generation(scene)))
+                .Select(scene => new StudioScene(Text(scene, "id") ?? "", Text(scene, "name") ?? "", Generation(scene), LegacyTiles(scene)))
                 .ToList();
             return new StudioGame(Text(saved, "id") ?? "", Text(saved, "name") ?? "", Text(saved, "activeSceneId"), scenes);
         }
@@ -81,7 +84,10 @@ public static class GameWorldBuilder
         return string.IsNullOrEmpty(name) ? $"world-{suffix}" : $"{name}-{suffix}";
     }
 
-    public static WorldDefinition Build(string worldId, StudioGame game)
+    public static WorldDefinition Build(string worldId, StudioGame game) => Build(worldId, game, null);
+
+    /// <summary>Builds the world. Anything left out (tiles outside the world, custom layers) is added to <paramref name="warnings"/>.</summary>
+    public static WorldDefinition Build(string worldId, StudioGame game, List<string>? warnings)
     {
         if (game.Scenes.Count == 0)
         {
@@ -98,7 +104,7 @@ public static class GameWorldBuilder
             {
                 startingScene = id;
             }
-            scenes.Add(BuildScene(game.Id, scene, id, string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim()));
+            scenes.Add(BuildScene(game.Id, scene, id, string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim(), warnings));
 
         }
 
@@ -117,11 +123,12 @@ public static class GameWorldBuilder
     /// fully open, bridges and trees). Shared by publishing and the Scene Editor's preview, so both
     /// generate the same terrain.
     /// </summary>
-    public static SceneDefinition BuildScene(string gameId, StudioScene scene, string id, string name)
+    public static SceneDefinition BuildScene(string gameId, StudioScene scene, string id, string name, List<string>? warnings = null)
     {
         var settings = scene.Generation is { } generation
             ? SceneGenerationSettings.Parse(generation, name)
             : new SceneGenerationSettings(DefaultSeed(gameId, scene.Id), "forest", null, [TestStamps.BridgeRule, TestStamps.TreeRule]);
+        var edits = new SceneEdits(PlacedTiles(scene, name, warnings), settings.Erased, settings.Suppressed);
         return new SceneDefinition(
             Id: id,
             Name: name,
@@ -129,7 +136,91 @@ public static class GameWorldBuilder
             Biome: settings.Biome,
             IntendedArea: settings.IntendedArea,
             Rules: settings.Rules,
-            HandPlaced: []);
+            HandPlaced: [],
+            Edits: edits.IsEmpty ? null : edits);
+    }
+
+    /// <summary>
+    /// Studio tiles in world coordinates (x = gx, y = -gy; Studio row 0 is the bottom of the world).
+    /// A later tile in the same cell wins. Tiles outside the world or on custom layers are left out.
+    /// </summary>
+    private static IReadOnlyList<PlacedTile> PlacedTiles(StudioScene scene, string sceneName, List<string>? warnings)
+    {
+        var byCell = new Dictionary<(string Layer, int X, int Y), PlacedTile>();
+        int outside = 0, otherLayer = 0, unknownTile = 0;
+        foreach (var tile in scene.Tiles ?? [])
+        {
+            var layer = SceneEdits.WorldLayerForStudioLayer(tile.LayerId);
+            var y = -tile.Gy;
+            if (layer is null)
+            {
+                otherLayer++;
+            }
+            else if (!SceneEdits.IsTileId(tile.TileId))
+            {
+                unknownTile++;
+            }
+            else if (y is < 0 or >= ChunkLayout.Height || Math.Abs((long)tile.Gx) > SceneGenerationSettings.MaxAbsX)
+            {
+                outside++;
+            }
+            else
+            {
+                byCell[(layer, tile.Gx, y)] = new PlacedTile(layer, tile.Gx, y, tile.TileId!);
+            }
+        }
+        if (byCell.Count > SceneEdits.MaxTiles)
+        {
+            throw new PublishException($"Scene \"{sceneName}\" has more than {SceneEdits.MaxTiles:N0} placed tiles.");
+        }
+        if (outside > 0)
+        {
+            warnings?.Add($"{sceneName}: {outside} tile{(outside == 1 ? " is" : "s are")} outside the world (rows 0 to -127) and {(outside == 1 ? "was" : "were")} left out.");
+        }
+        if (otherLayer > 0)
+        {
+            warnings?.Add($"{sceneName}: {otherLayer} tile{(otherLayer == 1 ? " is" : "s are")} on a custom layer, which isn't published yet.");
+        }
+        if (unknownTile > 0)
+        {
+            warnings?.Add($"{sceneName}: {unknownTile} tile{(unknownTile == 1 ? " has" : "s have")} no usable tile ID and {(unknownTile == 1 ? "was" : "were")} left out.");
+        }
+        return byCell.Values.OrderBy(t => t.Layer, StringComparer.Ordinal).ThenBy(t => t.X).ThenBy(t => t.Y).ToList();
+    }
+
+    /// <summary>Tile bricks in a canonical scene document: bricks[] with kind "tile".</summary>
+    private static IReadOnlyList<StudioTile> CanonicalTiles(JsonElement scene)
+    {
+        var tiles = new List<StudioTile>();
+        foreach (var brick in Array(scene.TryGetProperty("bricks", out var bricks) ? bricks : default))
+        {
+            if (Text(brick, "kind") != "tile" || !brick.TryGetProperty("placement", out var placement)
+                || !placement.TryGetProperty("grid", out var grid) || Int(grid, "gx") is not { } gx || Int(grid, "gy") is not { } gy)
+            {
+                continue;
+            }
+            var tileId = brick.TryGetProperty("state", out var state) ? Text(state, "tileId") : null;
+            tileId ??= brick.TryGetProperty("definitionRef", out var definition) ? Text(definition, "id") : null;
+            tiles.Add(new StudioTile(Text(placement, "layerId"), gx, gy, tileId));
+        }
+        return tiles;
+    }
+
+    /// <summary>Tile entities in an older KsGame scene: objectMap.entities[] with entityType "tile".</summary>
+    private static IReadOnlyList<StudioTile> LegacyTiles(JsonElement scene)
+    {
+        var tiles = new List<StudioTile>();
+        var entities = scene.TryGetProperty("objectMap", out var objectMap) && objectMap.TryGetProperty("entities", out var list) ? list : default;
+        foreach (var entity in Array(entities))
+        {
+            if (Text(entity, "entityType") != "tile" || Int(entity, "gx") is not { } gx || Int(entity, "gy") is not { } gy)
+            {
+                continue;
+            }
+            var tileId = entity.TryGetProperty("payload", out var payload) ? Text(payload, "tileId") : null;
+            tiles.Add(new StudioTile(Text(entity, "layerId"), gx, gy, tileId));
+        }
+        return tiles;
     }
     /// <summary>Studio's scene ID when it's usable in addresses (scene-{uuid}), otherwise a slug of the name.</summary>
     private static string SceneId(StudioScene scene, int index, HashSet<string> used)
@@ -164,6 +255,11 @@ public static class GameWorldBuilder
     private static string? Text(JsonElement element, string property) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()
+            : null;
+
+    private static int? Int(JsonElement element, string property) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number)
+            ? number
             : null;
 
     private static IEnumerable<JsonElement> Array(JsonElement element) =>

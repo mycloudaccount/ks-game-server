@@ -39,9 +39,23 @@ public static class SceneGenerator
         var x1 = x0 + ChunkLayout.Width - 1;
 
         var placements = PlacementsAffecting(scene, x0, x1);
+        var edits = scene.Edits;
+        if (edits?.Suppressed is { Count: > 0 } suppressed)
+        {
+            // Removed after spacing is settled, so taking one stamp out never makes another appear.
+            placements = placements
+                .Where(p => !suppressed.Any(s => s.X == p.X && string.Equals(s.Stamp, p.Rule.Stamp, StringComparison.Ordinal)))
+                .ToList();
+        }
         foreach (var placement in placements)
         {
             Apply(placement, layers, x0);
+        }
+
+        var palette = ForestGenerator.Palette;
+        if (edits is not null && !edits.IsEmpty)
+        {
+            palette = ApplyEdits(edits, layers, x0, x1);
         }
 
         var edge = new byte[ChunkLayout.Width];
@@ -54,11 +68,51 @@ public static class SceneGenerator
             .Select(p => new PlacedStamp(p.Rule.Stamp, p.Stamp.Layer, p.X, p.Y, p.Stamp.Width, p.Stamp.Height))
             .OrderBy(stamp => stamp.X).ThenBy(stamp => stamp.Stamp, StringComparer.Ordinal)
             .ToList();
-        return new Chunk(cx, scene.Id, ForestGenerator.Palette, layers, stamps, edge);
+        return new Chunk(cx, scene.Id, palette, layers, stamps, edge);
     }
 
     /// <summary>
-    /// Scene edge value at a global x (D15): 0 inside the intended area, rising linearly to 1 over the
+    /// Pass 3 edits (Phase 4c): erase cells, then write placed tiles. Tiles the forest palette doesn't
+    /// have are appended to this chunk's palette in a fixed order, so the chunk stays deterministic.
+    /// </summary>
+    private static IReadOnlyList<string> ApplyEdits(SceneEdits edits, Dictionary<string, byte[]> layers, int x0, int x1)
+    {
+        foreach (var cell in edits.Erased ?? [])
+        {
+            if (cell.X >= x0 && cell.X <= x1 && cell.Y is >= 0 and < ChunkLayout.Height && layers.TryGetValue(cell.Layer, out var cells))
+            {
+                cells[ChunkLayout.Index(cell.X - x0, cell.Y)] = ForestGenerator.Empty;
+            }
+        }
+
+        var inChunk = (edits.Tiles ?? [])
+            .Where(tile => tile.X >= x0 && tile.X <= x1 && tile.Y is >= 0 and < ChunkLayout.Height && layers.ContainsKey(tile.Layer))
+            .ToList();
+        if (inChunk.Count == 0)
+        {
+            return ForestGenerator.Palette;
+        }
+        var palette = ForestGenerator.Palette.ToList();
+        foreach (var extra in inChunk.Select(tile => tile.Tile).Distinct().Where(tile => !palette.Contains(tile)).Order(StringComparer.Ordinal))
+        {
+            if (palette.Count >= 255)
+            {
+                break;
+            }
+            palette.Add(extra);
+        }
+        foreach (var tile in inChunk)
+        {
+            var index = palette.IndexOf(tile.Tile);
+            if (index >= 0)
+            {
+                layers[tile.Layer][ChunkLayout.Index(tile.X - x0, tile.Y)] = (byte)(index + 1);
+            }
+        }
+        return palette;
+    }
+
+    /// <summary>    /// Scene edge value at a global x (D15): 0 inside the intended area, rising linearly to 1 over the
     /// fade width on both sides. Always 0 in fully open scenes.
     /// </summary>
     public static double Edge(SceneDefinition scene, int x)

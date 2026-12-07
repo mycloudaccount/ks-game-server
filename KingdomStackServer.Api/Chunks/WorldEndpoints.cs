@@ -193,9 +193,10 @@ public static class WorldEndpoints
             var worldId = await registry.GetWorldIdForGameAsync(user.ScopeKey, saved!.GameId, cancellationToken)
                 ?? GameWorldBuilder.NewWorldId(user.ScopeKey, saved.GameId, game.Name);
             WorldDefinition definition;
+            var warnings = new List<string>();
             try
             {
-                definition = GameWorldBuilder.Build(worldId, game);
+                definition = GameWorldBuilder.Build(worldId, game, warnings);
             }
             catch (PublishException exception)
             {
@@ -205,7 +206,8 @@ public static class WorldEndpoints
             var creator = user.DisplayName
                 ?? (user.Email is { } email && email.Contains('@') ? email[..email.IndexOf('@')] : null);
             var published = await registry.PublishAsync(definition, user.ScopeKey, creator, saved.GameId, cancellationToken);
-            return Results.Ok(ToStatus(published));
+            // Anything left out of the world (tiles outside it, custom layers), for Studio to show.
+            return Results.Ok(ToStatus(published, warnings));
         });
 
         // The Scene Editor's preview of generated terrain (Phase 4b): chunks for a scene's current settings,
@@ -284,7 +286,7 @@ public static class WorldEndpoints
         return signedIn;
     }
 
-    private static object ToStatus(PublishedWorld world) => new
+    private static object ToStatus(PublishedWorld world, IReadOnlyList<string>? warnings = null) => new
     {
         worldId = world.WorldId,
         name = world.Name,
@@ -292,6 +294,7 @@ public static class WorldEndpoints
         sceneCount = world.SceneCount,
         publishedAt = world.PublishedAt,
         url = $"/world/{world.WorldId}",
+        warnings = warnings ?? [],
     };
 
     public sealed record PublishRequest(string GameId);

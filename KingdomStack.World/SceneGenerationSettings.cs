@@ -8,7 +8,13 @@ namespace KingdomStack.World;
 /// (ks-game-editor schemas/content/scene.schema.json). Every value is checked before publishing, so a
 /// bad save gives the creator a clear message instead of a broken world.
 /// </summary>
-public sealed record SceneGenerationSettings(int Seed, string Biome, IntendedArea? IntendedArea, IReadOnlyList<StampRule> Rules)
+public sealed record SceneGenerationSettings(
+    int Seed,
+    string Biome,
+    IntendedArea? IntendedArea,
+    IReadOnlyList<StampRule> Rules,
+    IReadOnlyList<ErasedCell>? Erased = null,
+    IReadOnlyList<SuppressedStamp>? Suppressed = null)
 {
     public const int MaxSeed = 0x3fffffff;
     public const int MaxRules = 20;
@@ -122,10 +128,53 @@ public sealed record SceneGenerationSettings(int Seed, string Biome, IntendedAre
                 repeat));
         }
 
-        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules);
+        // Phase 4c: cells erased with Erase Generated, and generated stamps removed.
+        var erased = new List<ErasedCell>();
+        foreach (var (layer, cells) in input.Erased ?? [])
+        {
+            if (!SceneEdits.IsLayer(layer))
+            {
+                Fail($"erased tiles name an unknown layer \"{layer}\".");
+            }
+            foreach (var cell in cells ?? [])
+            {
+                if (cell is not { Length: 2 } || cell[1] is < 0 or >= ChunkLayout.Height || Math.Abs((long)cell[0]) > MaxAbsX)
+                {
+                    Fail("an erased tile is outside the world.");
+                }
+                erased.Add(new ErasedCell(layer, cell![0], cell[1]));
+            }
+        }
+        if (erased.Count > SceneEdits.MaxErased)
+        {
+            Fail($"at most {SceneEdits.MaxErased:N0} generated tiles can be erased.");
+        }
+        var suppressed = new List<SuppressedStamp>();
+        foreach (var stamp in input.Suppressed ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(stamp.Stamp) || stamp.Stamp.Length > 100 || stamp.X is not { } x || Math.Abs((long)x) > MaxAbsX)
+            {
+                Fail("a removed stamp needs a stamp ID and an x position inside the world.");
+            }
+            suppressed.Add(new SuppressedStamp(stamp.Stamp!, stamp.X!.Value));
+        }
+        if (suppressed.Count > SceneEdits.MaxSuppressed)
+        {
+            Fail($"at most {SceneEdits.MaxSuppressed:N0} generated stamps can be removed.");
+        }
+
+        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed);
     }
 
-    private sealed record Input(int? Seed, string? Biome, AreaInput? IntendedArea, List<RuleInput>? Rules);
+    private sealed record Input(
+        int? Seed,
+        string? Biome,
+        AreaInput? IntendedArea,
+        List<RuleInput>? Rules,
+        Dictionary<string, List<int[]>?>? Erased,
+        List<SuppressedInput>? Suppressed);
+
+    private sealed record SuppressedInput(string? Stamp, int? X);
 
     private sealed record AreaInput(int StartX, int EndX, int FadeWidth);
 

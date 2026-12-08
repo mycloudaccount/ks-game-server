@@ -44,7 +44,10 @@ public sealed record SceneDefinition(
     IReadOnlyList<HandPlacedStamp> HandPlaced,
     // Left out of the JSON when there are no edits, so worlds without edits keep their version hash.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    SceneEdits? Edits = null);
+    SceneEdits? Edits = null,
+    // Phase 4d: Studio stack stamps the rules place. Left out when there are none, like Edits.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<LibraryStamp>? Stamps = null);
 
 /// <summary>
 /// The part of a scene the creator intends players to stay in (D15). Global tile x from StartX

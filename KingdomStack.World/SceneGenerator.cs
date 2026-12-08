@@ -25,7 +25,6 @@ public static class SceneGenerator
     /// <summary>Required stamps look this far either side of their target for a spot that fits.</summary>
     public const int RequiredSearchRadius = 32;
 
-    private static readonly int MaxStampWidth = TestStamps.All.Max(stamp => stamp.Width);
 
     public static Chunk Generate(WorldDefinition world, SceneDefinition scene, int cx)
     {
@@ -52,10 +51,10 @@ public static class SceneGenerator
             Apply(placement, layers, x0);
         }
 
-        var palette = ForestGenerator.Palette;
+        var palette = SceneStamps.For(scene).Palette;
         if (edits is not null && !edits.IsEmpty)
         {
-            palette = ApplyEdits(edits, layers, x0, x1);
+            palette = ApplyEdits(edits, palette, layers, x0, x1);
         }
 
         var edge = new byte[ChunkLayout.Width];
@@ -72,10 +71,10 @@ public static class SceneGenerator
     }
 
     /// <summary>
-    /// Pass 3 edits (Phase 4c): erase cells, then write placed tiles. Tiles the forest palette doesn't
+    /// Pass 3 edits (Phase 4c): erase cells, then write placed tiles. Tiles the scene's palette doesn't
     /// have are appended to this chunk's palette in a fixed order, so the chunk stays deterministic.
     /// </summary>
-    private static IReadOnlyList<string> ApplyEdits(SceneEdits edits, Dictionary<string, byte[]> layers, int x0, int x1)
+    private static IReadOnlyList<string> ApplyEdits(SceneEdits edits, IReadOnlyList<string> scenePalette, Dictionary<string, byte[]> layers, int x0, int x1)
     {
         foreach (var cell in edits.Erased ?? [])
         {
@@ -90,9 +89,9 @@ public static class SceneGenerator
             .ToList();
         if (inChunk.Count == 0)
         {
-            return ForestGenerator.Palette;
+            return scenePalette;
         }
-        var palette = ForestGenerator.Palette.ToList();
+        var palette = scenePalette.ToList();
         foreach (var extra in inChunk.Select(tile => tile.Tile).Distinct().Where(tile => !palette.Contains(tile)).Order(StringComparer.Ordinal))
         {
             if (palette.Count >= 255)
@@ -130,7 +129,7 @@ public static class SceneGenerator
     {
         var maxSpacing = scene.Rules.Select(rule => Math.Max(rule.SameStampSpacing, rule.AnyStampSpacing)).DefaultIfEmpty(0).Max();
         // Anchors that can reach into the chunk, plus everything that could conflict with them.
-        var anchorFrom = x0 - MaxStampWidth + 1;
+        var anchorFrom = x0 - SceneStamps.For(scene).MaxWidth + 1;
         var anchorTo = x1;
         var candidates = Candidates(scene, anchorFrom - maxSpacing, anchorTo + maxSpacing);
 
@@ -175,6 +174,7 @@ public static class SceneGenerator
     private static List<PlacementCandidate> Candidates(SceneDefinition scene, int from, int to)
     {
         var result = new List<PlacementCandidate>();
+        var stamps = SceneStamps.For(scene);
 
         // Pass 2: generated stamps, one candidate per slot and rule.
         for (var slot = ForestGenerator.FloorDiv(from, SlotSize); slot <= ForestGenerator.FloorDiv(to, SlotSize); slot++)
@@ -200,7 +200,7 @@ public static class SceneGenerator
                 {
                     continue;
                 }
-                var stamp = TestStamps.Get(rule.Stamp);
+                var stamp = stamps.Get(rule.Stamp);
                 if (Fit(scene.Seed, rule.Fit, stamp, x) is { } y)
                 {
                     // Priority in [0, 1); fixed placements use 2 and 3, so they always win.
@@ -213,7 +213,7 @@ public static class SceneGenerator
         foreach (var rule in scene.Rules.Where(rule => rule.Required && scene.IntendedArea is not null))
         {
             var area = scene.IntendedArea!;
-            var stamp = TestStamps.Get(rule.Stamp);
+            var stamp = stamps.Get(rule.Stamp);
             var targets = new List<int> { (area.StartX + area.EndX) / 2 - stamp.Width / 2 };
             if (rule.RepeatPastEdge > 0)
             {
@@ -241,7 +241,7 @@ public static class SceneGenerator
         // Pass 3: hand-placed stamps go exactly where the author put them.
         foreach (var hand in scene.HandPlaced.Where(hand => hand.X >= from && hand.X <= to))
         {
-            var stamp = TestStamps.Get(hand.Stamp);
+            var stamp = stamps.Get(hand.Stamp);
             var rule = scene.Rules.FirstOrDefault(r => r.Stamp == hand.Stamp)
                 ?? new StampRule(hand.Stamp, [scene.Biome], StampFit.FlatMain, 0, 12, 1);
             var y = stamp.Layer == "background"

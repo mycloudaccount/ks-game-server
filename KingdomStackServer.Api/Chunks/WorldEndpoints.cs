@@ -194,9 +194,11 @@ public static class WorldEndpoints
                 ?? GameWorldBuilder.NewWorldId(user.ScopeKey, saved.GameId, game.Name);
             WorldDefinition definition;
             var warnings = new List<string>();
+            // Phase 4d: stack stamps the rules place, from the creator's library, copied into the world.
+            var stackStamps = await StackStampLibrary.LoadAsync(games, user.ScopeKey, GameWorldBuilder.StackStampIds(game), cancellationToken);
             try
             {
-                definition = GameWorldBuilder.Build(worldId, game, warnings);
+                definition = GameWorldBuilder.Build(worldId, game, warnings, stackStamps);
             }
             catch (PublishException exception)
             {
@@ -212,7 +214,12 @@ public static class WorldEndpoints
 
         // The Scene Editor's preview of generated terrain (Phase 4b): chunks for a scene's current settings,
         // which may not be saved or published yet. Nothing is stored or cached.
-        signedIn.MapPost("/preview-chunks", (PreviewRequest request, IOptions<ChunkStorageOptions> options) =>
+        signedIn.MapPost("/preview-chunks", async (
+            PreviewRequest request,
+            IOptions<ChunkStorageOptions> options,
+            IUserContextProvider users,
+            AzureBlobProxyService games,
+            CancellationToken cancellationToken) =>
         {
             if (string.IsNullOrWhiteSpace(request.GameId) || string.IsNullOrWhiteSpace(request.SceneId)
                 || request.GameId.Length > 200 || request.SceneId.Length > 200)
@@ -225,11 +232,28 @@ public static class WorldEndpoints
                 return Results.BadRequest(new { message = $"Ask for 1 to {MaxPreviewChunks} chunks within the scene's limits." });
             }
 
+            // Phase 4d: stack stamps come from the signed-in creator's library, as when publishing.
+            IReadOnlyDictionary<string, StackStampSource>? stackStamps = null;
+            var stampIds = request.Generation is { } generation ? SceneGenerationSettings.StackStampIds(generation) : [];
+            if (stampIds.Count > 0)
+            {
+                StorageUserContext user;
+                try
+                {
+                    user = await users.GetUserContextAsync(cancellationToken);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return Results.Unauthorized();
+                }
+                stackStamps = await StackStampLibrary.LoadAsync(games, user.ScopeKey, stampIds, cancellationToken);
+            }
+
             SceneDefinition scene;
             try
             {
                 var name = string.IsNullOrWhiteSpace(request.SceneName) ? "Scene" : request.SceneName.Trim();
-                scene = GameWorldBuilder.BuildScene(request.GameId, new StudioScene(request.SceneId, name, request.Generation), "preview", name);
+                scene = GameWorldBuilder.BuildScene(request.GameId, new StudioScene(request.SceneId, name, request.Generation), "preview", name, null, stackStamps);
             }
             catch (PublishException exception)
             {

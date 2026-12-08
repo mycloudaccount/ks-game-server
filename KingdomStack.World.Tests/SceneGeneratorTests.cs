@@ -5,7 +5,12 @@ namespace KingdomStack.World.Tests;
 /// <summary>Passes 2 and 3 (stamps) and scene edges, Experiment 4.</summary>
 public class SceneGeneratorTests
 {
-    private static readonly WorldDefinition World = Worlds.ForgottenKingdom;
+    // The built-in world without its decorations: the goldens pin terrain and stamps, which decorations
+    // don't change (DecorationTests covers those).
+    private static readonly WorldDefinition World = Worlds.ForgottenKingdom with
+    {
+        Scenes = Worlds.ForgottenKingdom.Scenes.Select(scene => scene with { Decorations = null }).ToList(),
+    };
     private static readonly SceneDefinition Overworld = World.FindScene("overworld")!;
     private static readonly SceneDefinition Valley = World.FindScene("valley")!;
     private const int RunFrom = -1000;

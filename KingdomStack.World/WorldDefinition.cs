@@ -50,7 +50,10 @@ public sealed record SceneDefinition(
     IReadOnlyList<LibraryStamp>? Stamps = null,
     // Where players appear. Left out when not set: column 8, on the highest Main-layer ground.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    PlayerStart? Start = null);
+    PlayerStart? Start = null,
+    // Decorations scattered along the ground (grass, shrubs, trees). Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<DecorationRule>? Decorations = null);
 
 /// <summary>
 /// Where players appear in a scene: world column X, dropping from row Y (or from the top of the scene)
@@ -90,7 +93,8 @@ public static class Worlds
                 Biome: "forest",
                 IntendedArea: null,
                 Rules: [TestStamps.BridgeRule, TestStamps.TreeRule],
-                HandPlaced: []),
+                HandPlaced: [],
+                Decorations: BuiltInDecorations.Defaults),
             new SceneDefinition(
                 Id: "valley",
                 Name: "Misty Valley",
@@ -99,7 +103,8 @@ public static class Worlds
                 // 8 chunks wide around the start; fog fully in 4 chunks past either side.
                 IntendedArea: new IntendedArea(StartX: -4 * ChunkLayout.Width, EndX: 4 * ChunkLayout.Width, FadeWidth: 4 * ChunkLayout.Width),
                 Rules: [TestStamps.BridgeRule, TestStamps.TreeRule, TestStamps.PortalRule],
-                HandPlaced: [new HandPlacedStamp(TestStamps.TreeId, 40)]),
+                HandPlaced: [new HandPlacedStamp(TestStamps.TreeId, 40)],
+                Decorations: BuiltInDecorations.Defaults),
         ]);
 
     public static IReadOnlyList<WorldDefinition> All { get; } = [ForgottenKingdom];

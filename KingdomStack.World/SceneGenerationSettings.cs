@@ -16,7 +16,8 @@ public sealed record SceneGenerationSettings(
     IReadOnlyList<ErasedCell>? Erased = null,
     IReadOnlyList<SuppressedStamp>? Suppressed = null,
     IReadOnlyList<LibraryStamp>? Stamps = null,
-    PlayerStart? Start = null)
+    PlayerStart? Start = null,
+    IReadOnlyList<DecorationRule>? Decorations = null)
 {
     public const int MaxSeed = 0x3fffffff;
     public const int MaxRules = 20;
@@ -224,7 +225,44 @@ public sealed record SceneGenerationSettings(
             start = new PlayerStart(s.X!.Value, s.Y);
         }
 
-        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library, start);
+        // Decorations: absent means the defaults; an empty list turns them off.
+        List<DecorationRule>? decorations = null;
+        if (input.Decorations is { } inputDecorations)
+        {
+            if (inputDecorations.Count > MaxRules)
+            {
+                Fail($"a scene can have at most {MaxRules} decoration rules.");
+            }
+            decorations = [];
+            foreach (var d in inputDecorations)
+            {
+                if (d.Decoration is not { } id || !BuiltInDecorations.Ids.Contains(id))
+                {
+                    Fail($"the decoration \"{d.Decoration}\" isn't available yet.");
+                }
+                var chance = d.Chance ?? 0.5;
+                var spacing = d.Spacing ?? 4;
+                var zMin = d.ZMin ?? 9;
+                var zMax = d.ZMax ?? zMin;
+                var scaleMin = d.ScaleMin ?? 1;
+                var scaleMax = d.ScaleMax ?? scaleMin;
+                if (chance is < 0 or > 1 || spacing is < 1 or > 1000)
+                {
+                    Fail($"{id}: the chance must be 0 to 1 and the spacing 1 to 1,000 tiles.");
+                }
+                if (zMin is < -30 or > 20 || zMax is < -30 or > 20 || zMin > zMax)
+                {
+                    Fail($"{id}: the distance must be from -30 to 20 tiles, nearest first.");
+                }
+                if (scaleMin is < 0.1 or > 5 || scaleMax is < 0.1 or > 5 || scaleMin > scaleMax)
+                {
+                    Fail($"{id}: the size must be from 0.1 to 5, smallest first.");
+                }
+                decorations.Add(new DecorationRule(id!, chance, spacing, zMin, zMax, scaleMin, scaleMax));
+            }
+        }
+
+        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library, start, decorations);
     }
 
     private sealed record Input(
@@ -234,7 +272,10 @@ public sealed record SceneGenerationSettings(
         List<RuleInput>? Rules,
         Dictionary<string, List<int[]>?>? Erased,
         List<SuppressedInput>? Suppressed,
-        StartInput? Start);
+        StartInput? Start,
+        List<DecorationInput>? Decorations);
+
+    private sealed record DecorationInput(string? Decoration, double? Chance, int? Spacing, double? ZMin, double? ZMax, double? ScaleMin, double? ScaleMax);
 
     private sealed record StartInput(int? X, int? Y);
 

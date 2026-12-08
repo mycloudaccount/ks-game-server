@@ -67,7 +67,9 @@ public static class SceneGenerator
             .Select(p => new PlacedStamp(p.Rule.Stamp, p.Stamp.Layer, p.X, p.Y, p.Stamp.Width, p.Stamp.Height))
             .OrderBy(stamp => stamp.X).ThenBy(stamp => stamp.Stamp, StringComparer.Ordinal)
             .ToList();
-        return new Chunk(cx, scene.Id, palette, layers, stamps, edge);
+        // Decorations last, so they follow the finished terrain (stamps and Studio edits included).
+        var decorations = DecorationPlacer.Place(scene, palette, layers, x0);
+        return new Chunk(cx, scene.Id, palette, layers, stamps, edge, decorations);
     }
 
     /// <summary>

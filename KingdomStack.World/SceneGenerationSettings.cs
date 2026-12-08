@@ -15,7 +15,8 @@ public sealed record SceneGenerationSettings(
     IReadOnlyList<StampRule> Rules,
     IReadOnlyList<ErasedCell>? Erased = null,
     IReadOnlyList<SuppressedStamp>? Suppressed = null,
-    IReadOnlyList<LibraryStamp>? Stamps = null)
+    IReadOnlyList<LibraryStamp>? Stamps = null,
+    PlayerStart? Start = null)
 {
     public const int MaxSeed = 0x3fffffff;
     public const int MaxRules = 20;
@@ -209,7 +210,21 @@ public sealed record SceneGenerationSettings(
             Fail($"at most {SceneEdits.MaxSuppressed:N0} generated stamps can be removed.");
         }
 
-        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library);
+        PlayerStart? start = null;
+        if (input.Start is { } s)
+        {
+            if (s.X is not { } startX || Math.Abs((long)startX) > MaxAbsX)
+            {
+                Fail($"the player start needs a column within {MaxAbsX:N0} tiles of the middle.");
+            }
+            if (s.Y is { } startY && startY is < 0 or >= ChunkLayout.Height)
+            {
+                Fail($"the player start must be inside the world (rows 0 to -{ChunkLayout.Height - 1} in Studio).");
+            }
+            start = new PlayerStart(s.X!.Value, s.Y);
+        }
+
+        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library, start);
     }
 
     private sealed record Input(
@@ -218,7 +233,10 @@ public sealed record SceneGenerationSettings(
         AreaInput? IntendedArea,
         List<RuleInput>? Rules,
         Dictionary<string, List<int[]>?>? Erased,
-        List<SuppressedInput>? Suppressed);
+        List<SuppressedInput>? Suppressed,
+        StartInput? Start);
+
+    private sealed record StartInput(int? X, int? Y);
 
     private sealed record SuppressedInput(string? Stamp, int? X);
 

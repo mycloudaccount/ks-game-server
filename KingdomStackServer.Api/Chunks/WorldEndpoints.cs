@@ -94,6 +94,8 @@ public static class WorldEndpoints
                     intendedArea = scene.IntendedArea is { } area
                         ? new { startX = area.StartX, endX = area.EndX, fadeWidth = area.FadeWidth }
                         : null,
+                    // Where players appear; null means column 8 on the highest ground.
+                    start = scene.Start is { } start ? new { x = start.X, y = start.Y } : null,
                 }),
                 chunkWidth = ChunkLayout.Width,
                 chunkHeight = ChunkLayout.Height,

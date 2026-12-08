@@ -154,7 +154,8 @@ public static class GameWorldBuilder
             Rules: settings.Rules,
             HandPlaced: [],
             Edits: edits.IsEmpty ? null : edits,
-            Stamps: settings.Stamps);
+            Stamps: settings.Stamps,
+            Start: settings.Start);
     }
 
     /// <summary>

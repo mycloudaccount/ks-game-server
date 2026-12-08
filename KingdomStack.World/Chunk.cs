@@ -38,15 +38,17 @@ public sealed class Chunk
         IReadOnlyList<string> palette,
         IReadOnlyDictionary<string, byte[]> layers,
         IReadOnlyList<PlacedStamp> stamps,
-        byte[] edge)
+        byte[] edge,
+        IReadOnlyList<PlacedDecoration>? decorations = null)
     {
+        Decorations = decorations ?? [];
         Cx = cx;
         Scene = scene;
         Palette = palette;
         Layers = layers;
         Stamps = stamps;
         Edge = edge;
-        Hash = ComputeHash(palette, layers, stamps, edge);
+        Hash = ComputeHash(palette, layers, stamps, edge, Decorations);
     }
 
     public int Cx { get; }
@@ -55,6 +57,8 @@ public sealed class Chunk
     public IReadOnlyDictionary<string, byte[]> Layers { get; }
     public IReadOnlyList<PlacedStamp> Stamps { get; }
     public byte[] Edge { get; }
+    /// <summary>Decorations standing in this chunk (their X falls inside it).</summary>
+    public IReadOnlyList<PlacedDecoration> Decorations { get; }
 
     /// <summary>SHA-256 over the palette, cells, stamps and edge values. Golden-chunk tests pin these.</summary>
     public string Hash { get; }
@@ -76,13 +80,24 @@ public sealed class Chunk
         return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
 
-    private static string ComputeHash(IReadOnlyList<string> palette, IReadOnlyDictionary<string, byte[]> layers, IReadOnlyList<PlacedStamp> stamps, byte[] edge)
+    private static string ComputeHash(
+        IReadOnlyList<string> palette,
+        IReadOnlyDictionary<string, byte[]> layers,
+        IReadOnlyList<PlacedStamp> stamps,
+        byte[] edge,
+        IReadOnlyList<PlacedDecoration> decorations)
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         AppendTerrain(sha, palette, layers);
         sha.AppendData(Encoding.UTF8.GetBytes("\nstamps\n" + string.Join('\n', stamps.Select(s => $"{s.Stamp},{s.Layer},{s.X},{s.Y}"))));
         sha.AppendData(Encoding.UTF8.GetBytes("\nedge\n"));
         sha.AppendData(edge);
+        // Only when there are some, so chunks without decorations keep their hashes.
+        if (decorations.Count > 0)
+        {
+            sha.AppendData(Encoding.UTF8.GetBytes("\ndecorations\n" + string.Join('\n', decorations.Select(d =>
+                string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{d.Decoration},{d.X:R},{d.Y:R},{d.Z:R},{d.Scale:R},{(d.Flip ? 1 : 0)}")))));
+        }
         return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
 
@@ -129,7 +144,10 @@ public static class ChunkJson
                 .Select(s => new ChunkStampDocument(s.Stamp, s.Layer, s.X, s.Y, s.Width, s.Height))
                 .ToList(),
             Edge: Convert.ToBase64String(chunk.Edge),
-            Hash: chunk.Hash);
+            Hash: chunk.Hash,
+            Decorations: chunk.Decorations.Count == 0
+                ? null
+                : chunk.Decorations.Select(d => new ChunkDecorationDocument(d.Decoration, d.X, d.Y, d.Z, d.Scale, d.Flip)).ToList());
 
     public static ChunkDocument? Deserialize(ReadOnlySpan<byte> json) =>
         JsonSerializer.Deserialize<ChunkDocument>(json, Options);
@@ -148,7 +166,10 @@ public sealed record ChunkDocument(
     IReadOnlyList<ChunkLayerDocument> Layers,
     IReadOnlyList<ChunkStampDocument> Stamps,
     string Edge,
-    string Hash);
+    string Hash,
+    IReadOnlyList<ChunkDecorationDocument>? Decorations = null);
+/// <summary>A decoration: where it stands (x, ground row y), how far in front of the player's layer (z), its size and mirroring.</summary>
+public sealed record ChunkDecorationDocument(string Id, double X, double Y, double Z, double Scale, bool Flip);
 
 /// <summary>Tiles: base64 of Width × Height bytes (0 = empty, n = palette[n - 1]).</summary>
 public sealed record ChunkLayerDocument(string Name, int Depth, string Tiles);

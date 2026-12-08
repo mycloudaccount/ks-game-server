@@ -60,6 +60,16 @@
       "contentEncoding": "base64",
       "description": "width bytes: the scene edge value per column, 0-255 for 0-1 (architecture D15). All zero in fully open scenes."
     },
-    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 over the palette, cells, stamps and edge values, for golden-chunk checks." }
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 over the palette, cells, stamps, edge values and decorations (when there are any), for golden-chunk checks." },
+    "decorations": {
+      "type": "array",
+      "description": "Optional. Flat decorations standing in this chunk: x where it stands (global tiles), y the ground row, z tiles in front of the player's layer, scale, and whether it's mirrored.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "x", "y", "z", "scale", "flip"],
+        "properties": { "id": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" }, "scale": { "type": "number" }, "flip": { "type": "boolean" } }
+      }
+    }
   }
 }

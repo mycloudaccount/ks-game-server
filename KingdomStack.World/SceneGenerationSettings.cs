@@ -14,7 +14,8 @@ public sealed record SceneGenerationSettings(
     IntendedArea? IntendedArea,
     IReadOnlyList<StampRule> Rules,
     IReadOnlyList<ErasedCell>? Erased = null,
-    IReadOnlyList<SuppressedStamp>? Suppressed = null)
+    IReadOnlyList<SuppressedStamp>? Suppressed = null,
+    IReadOnlyList<LibraryStamp>? Stamps = null)
 {
     public const int MaxSeed = 0x3fffffff;
     public const int MaxRules = 20;
@@ -27,8 +28,33 @@ public sealed record SceneGenerationSettings(
         Converters = { new JsonStringEnumConverter() },
     };
 
-    /// <summary>Parses and checks the settings. Throws <see cref="PublishException"/> naming the scene.</summary>
-    public static SceneGenerationSettings Parse(JsonElement element, string sceneName)
+    /// <summary>
+    /// The stack stamps the rules use (Phase 4d), so the caller can load them from the creator's library
+    /// before parsing. Unreadable settings give an empty list; <see cref="Parse"/> reports the problem.
+    /// </summary>
+    public static IReadOnlyList<string> StackStampIds(JsonElement element)
+    {
+        try
+        {
+            return (element.Deserialize<Input>(Json)?.Rules ?? [])
+                .Select(rule => rule.Stamp)
+                .Where(LibraryStamps.IsStackStampId)
+                .Select(id => id!)
+                .Distinct(StringComparer.Ordinal)
+                .Take(MaxRules)
+                .ToList();
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// Parses and checks the settings. Throws <see cref="PublishException"/> naming the scene. Rules for
+    /// stack stamps need the stamp in <paramref name="stackStamps"/>.
+    /// </summary>
+    public static SceneGenerationSettings Parse(JsonElement element, string sceneName, IReadOnlyDictionary<string, StackStampSource>? stackStamps = null)
     {
         Input? input;
         try
@@ -75,6 +101,7 @@ public sealed record SceneGenerationSettings(
         }
 
         var rules = new List<StampRule>();
+        var library = new List<LibraryStamp>();
         var inputRules = input.Rules ?? [];
         if (inputRules.Count > MaxRules)
         {
@@ -82,14 +109,33 @@ public sealed record SceneGenerationSettings(
         }
         foreach (var rule in inputRules)
         {
-            var stamp = TestStamps.All.FirstOrDefault(candidate => candidate.Id == rule.Stamp);
-            if (stamp is null)
-            {
-                Fail($"the stamp \"{rule.Stamp}\" can't be generated yet.");
-            }
             if (rule.Fit is not { } fit || !Enum.IsDefined(fit))
             {
                 Fail($"{rule.Stamp} needs a fit (Gap, FlatBackground or FlatMain).");
+            }
+            var stampId = TestStamps.All.FirstOrDefault(candidate => candidate.Id == rule.Stamp)?.Id;
+            if (stampId is null && LibraryStamps.IsStackStampId(rule.Stamp))
+            {
+                // Phase 4d: a stack stamp from the creator's library, on the rule's layer.
+                if (stackStamps is null || !stackStamps.TryGetValue(rule.Stamp!, out var source))
+                {
+                    Fail($"the stack stamp \"{rule.Stamp}\" isn't in your library. Remove its rule or pick another stamp.");
+                }
+                if (library.Any(stamp => stamp.Id == rule.Stamp))
+                {
+                    Fail($"the stack stamp \"{source!.Name}\" has more than one rule.");
+                }
+                var layer = rule.Layer ?? LibraryStamps.DefaultLayer(fit);
+                if (!SceneEdits.IsLayer(layer))
+                {
+                    Fail($"the stack stamp \"{source!.Name}\" names an unknown layer \"{layer}\".");
+                }
+                library.Add(LibraryStamps.FromStackStamp(source!, layer, sceneName));
+                stampId = rule.Stamp;
+            }
+            if (stampId is null)
+            {
+                Fail($"the stamp \"{rule.Stamp}\" can't be generated yet.");
             }
             if (rule.Chance is not (>= 0 and <= 1))
             {
@@ -116,7 +162,7 @@ public sealed record SceneGenerationSettings(
                 Fail($"{rule.Stamp} is required, so the scene needs an intended area.");
             }
             rules.Add(new StampRule(
-                stamp!.Id,
+                stampId!,
                 [biome],
                 rule.Fit!.Value,
                 rule.SameStampSpacing!.Value,
@@ -163,7 +209,7 @@ public sealed record SceneGenerationSettings(
             Fail($"at most {SceneEdits.MaxSuppressed:N0} generated stamps can be removed.");
         }
 
-        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed);
+        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library);
     }
 
     private sealed record Input(
@@ -187,5 +233,6 @@ public sealed record SceneGenerationSettings(
         double? EdgeMin,
         double? EdgeMax,
         bool? Required,
-        int? RepeatPastEdge);
+        int? RepeatPastEdge,
+        string? Layer);
 }

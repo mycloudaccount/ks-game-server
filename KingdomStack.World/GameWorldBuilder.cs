@@ -86,8 +86,18 @@ public static class GameWorldBuilder
 
     public static WorldDefinition Build(string worldId, StudioGame game) => Build(worldId, game, null);
 
-    /// <summary>Builds the world. Anything left out (tiles outside the world, custom layers) is added to <paramref name="warnings"/>.</summary>
-    public static WorldDefinition Build(string worldId, StudioGame game, List<string>? warnings)
+    /// <summary>The stack stamps the game's scenes generate (Phase 4d), to load from the creator's library.</summary>
+    public static IReadOnlyList<string> StackStampIds(StudioGame game) =>
+        game.Scenes
+            .SelectMany(scene => scene.Generation is { } generation ? SceneGenerationSettings.StackStampIds(generation) : [])
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+    /// <summary>
+    /// Builds the world. Anything left out (tiles outside the world, custom layers) is added to
+    /// <paramref name="warnings"/>. Rules for stack stamps need them in <paramref name="stackStamps"/>.
+    /// </summary>
+    public static WorldDefinition Build(string worldId, StudioGame game, List<string>? warnings, IReadOnlyDictionary<string, StackStampSource>? stackStamps = null)
     {
         if (game.Scenes.Count == 0)
         {
@@ -104,7 +114,7 @@ public static class GameWorldBuilder
             {
                 startingScene = id;
             }
-            scenes.Add(BuildScene(game.Id, scene, id, string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim(), warnings));
+            scenes.Add(BuildScene(game.Id, scene, id, string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim(), warnings, stackStamps));
 
         }
 
@@ -123,10 +133,16 @@ public static class GameWorldBuilder
     /// fully open, bridges and trees). Shared by publishing and the Scene Editor's preview, so both
     /// generate the same terrain.
     /// </summary>
-    public static SceneDefinition BuildScene(string gameId, StudioScene scene, string id, string name, List<string>? warnings = null)
+    public static SceneDefinition BuildScene(
+        string gameId,
+        StudioScene scene,
+        string id,
+        string name,
+        List<string>? warnings = null,
+        IReadOnlyDictionary<string, StackStampSource>? stackStamps = null)
     {
         var settings = scene.Generation is { } generation
-            ? SceneGenerationSettings.Parse(generation, name)
+            ? SceneGenerationSettings.Parse(generation, name, stackStamps)
             : new SceneGenerationSettings(DefaultSeed(gameId, scene.Id), "forest", null, [TestStamps.BridgeRule, TestStamps.TreeRule]);
         var edits = new SceneEdits(PlacedTiles(scene, name, warnings), settings.Erased, settings.Suppressed);
         return new SceneDefinition(
@@ -137,7 +153,8 @@ public static class GameWorldBuilder
             IntendedArea: settings.IntendedArea,
             Rules: settings.Rules,
             HandPlaced: [],
-            Edits: edits.IsEmpty ? null : edits);
+            Edits: edits.IsEmpty ? null : edits,
+            Stamps: settings.Stamps);
     }
 
     /// <summary>

@@ -47,7 +47,16 @@ public sealed record SceneDefinition(
     SceneEdits? Edits = null,
     // Phase 4d: Studio stack stamps the rules place. Left out when there are none, like Edits.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<LibraryStamp>? Stamps = null);
+    IReadOnlyList<LibraryStamp>? Stamps = null,
+    // Where players appear. Left out when not set: column 8, on the highest Main-layer ground.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    PlayerStart? Start = null);
+
+/// <summary>
+/// Where players appear in a scene: world column X, dropping from row Y (or from the top of the scene)
+/// onto the first solid Main-layer tile below it.
+/// </summary>
+public sealed record PlayerStart(int X, int? Y);
 
 /// <summary>
 /// The part of a scene the creator intends players to stay in (D15). Global tile x from StartX

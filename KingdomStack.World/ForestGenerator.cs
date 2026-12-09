@@ -35,8 +35,12 @@ public static class ForestGenerator
     public const byte Water = 5;
     public const byte Waterfall = 6;
 
-    /// <summary>Terrain cells for one chunk, keyed by layer name (see <see cref="ChunkLayout"/>).</summary>
-    public static Dictionary<string, byte[]> GenerateTerrain(int seed, int cx)
+    /// <summary>
+    /// Terrain cells for one chunk, keyed by layer name (see <see cref="ChunkLayout"/>). foregroundGrass:
+    /// the odd grass block on the Foreground layer above the ground (forest-1 and forest-2; forest-3
+    /// leaves them out).
+    /// </summary>
+    public static Dictionary<string, byte[]> GenerateTerrain(int seed, int cx, bool foregroundGrass = true)
     {
         var cells = ChunkLayout.Width * ChunkLayout.Height;
         var background = new byte[cells];
@@ -77,7 +81,7 @@ public static class ForestGenerator
                 main[ChunkLayout.Index(lx, y)] = Water;
             }
 
-            if (!beach && h is >= 0 and < ChunkLayout.Height && Hash(seed + 21, gx) < 0.07)
+            if (foregroundGrass && !beach && h is >= 0 and < ChunkLayout.Height && Hash(seed + 21, gx) < 0.07)
             {
                 foreground[ChunkLayout.Index(lx, h)] = Grass;
             }

@@ -19,7 +19,7 @@ public class DecorationTests
     [Fact]
     public void The_built_in_world_has_decorations_and_a_new_version()
     {
-        Assert.Equal("4338fc0b8143e16b", World.VersionHash);
+        Assert.Equal("e8c375d45a5844ef", World.VersionHash);
         var placed = Enumerable.Range(-4, 8).SelectMany(cx => SceneGenerator.Generate(World, Overworld, cx).Decorations).ToList();
         foreach (var id in BuiltInDecorations.Ids)
         {

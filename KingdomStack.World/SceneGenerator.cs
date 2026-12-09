@@ -17,13 +17,14 @@ public static class SceneGenerator
     /// Output version: terrain forest-1 plus stamps and edges. Changing any output means bumping this,
     /// which changes the world version hash and every chunk URL; the golden tests fail until then.
     /// </summary>
-    public const string Version = "forest-3";
+    public const string Version = "forest-4";
 
     /// <summary>
     /// Versions still generated, so worlds published before a bump keep their chunks. forest-2 has the odd
-    /// terrain grass block on the Foreground layer; forest-3 (from republishing) doesn't.
+    /// terrain grass block on the Foreground layer; forest-3 doesn't; forest-4 also ends each waterfall in
+    /// a pool.
     /// </summary>
-    public static IReadOnlySet<string> SupportedVersions { get; } = new HashSet<string>(StringComparer.Ordinal) { "forest-2", Version };
+    public static IReadOnlySet<string> SupportedVersions { get; } = new HashSet<string>(StringComparer.Ordinal) { "forest-2", "forest-3", Version };
 
     /// <summary>Width of a placement slot. Each slot offers at most one candidate per rule.</summary>
     public const int SlotSize = 16;
@@ -39,7 +40,11 @@ public static class SceneGenerator
             throw new ArgumentException($"World {world.Id} uses generator {world.GeneratorVersion}, which isn't supported.", nameof(world));
         }
 
-        var layers = ForestGenerator.GenerateTerrain(scene.Seed, cx, foregroundGrass: world.GeneratorVersion == "forest-2");
+        var layers = ForestGenerator.GenerateTerrain(
+            scene.Seed,
+            cx,
+            foregroundGrass: world.GeneratorVersion == "forest-2",
+            waterfallPools: world.GeneratorVersion == "forest-4");
         var x0 = cx * ChunkLayout.Width;
         var x1 = x0 + ChunkLayout.Width - 1;
 

@@ -9,11 +9,11 @@ public class Forest3Tests
     private static int ForegroundCells(Chunk chunk) => chunk.Layers["foreground"].Count(cell => cell != 0);
 
     [Fact]
-    public void New_worlds_use_forest_3()
+    public void Older_versions_are_still_generated()
     {
-        Assert.Equal("forest-3", SceneGenerator.Version);
-        Assert.Equal("forest-3", Current.GeneratorVersion);
+        Assert.Equal(SceneGenerator.Version, Current.GeneratorVersion);
         Assert.Contains("forest-2", SceneGenerator.SupportedVersions);
+        Assert.Contains("forest-3", SceneGenerator.SupportedVersions);
     }
 
     [Fact]

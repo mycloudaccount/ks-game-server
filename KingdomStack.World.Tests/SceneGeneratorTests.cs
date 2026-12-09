@@ -9,6 +9,8 @@ public class SceneGeneratorTests
     // don't change (DecorationTests covers those).
     private static readonly WorldDefinition World = Worlds.ForgottenKingdom with
     {
+        // Published forest-2 worlds must keep generating exactly these chunks.
+        GeneratorVersion = "forest-2",
         Scenes = Worlds.ForgottenKingdom.Scenes.Select(scene => scene with { Decorations = null }).ToList(),
     };
     private static readonly SceneDefinition Overworld = World.FindScene("overworld")!;

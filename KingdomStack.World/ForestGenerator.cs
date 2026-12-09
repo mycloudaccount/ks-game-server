@@ -38,9 +38,9 @@ public static class ForestGenerator
     /// <summary>
     /// Terrain cells for one chunk, keyed by layer name (see <see cref="ChunkLayout"/>). foregroundGrass:
     /// the odd grass block on the Foreground layer above the ground (forest-1 and forest-2; forest-3
-    /// leaves them out).
+    /// leaves them out). waterfallPools: each waterfall drops into a pool (forest-4).
     /// </summary>
-    public static Dictionary<string, byte[]> GenerateTerrain(int seed, int cx, bool foregroundGrass = true)
+    public static Dictionary<string, byte[]> GenerateTerrain(int seed, int cx, bool foregroundGrass = true, bool waterfallPools = false)
     {
         var cells = ChunkLayout.Width * ChunkLayout.Height;
         var background = new byte[cells];
@@ -62,6 +62,20 @@ public static class ForestGenerator
                 }
                 var tile = y == bh - 1 ? Grass : y >= bh - 4 ? Dirt : Stone;
                 background[ChunkLayout.Index(lx, y)] = waterfall && y > WaterLevel ? Waterfall : tile;
+            }
+            if (waterfallPools && PoolOffset(seed, gx) is { } offset)
+            {
+                // The pool's rows: water under the fall and one column either side, stone walls beyond.
+                for (var y = WaterLevel - PoolDepth + 1; y <= WaterLevel; y++)
+                {
+                    background[ChunkLayout.Index(lx, y)] = Math.Abs(offset) <= 1 ? Water : Stone;
+                }
+                // A stone floor, carried down to solid ground, so the pool never hangs in the air.
+                var floor = WaterLevel - PoolDepth;
+                for (var y = floor; y >= 0 && (y == floor || background[ChunkLayout.Index(lx, y)] == Empty); y--)
+                {
+                    background[ChunkLayout.Index(lx, y)] = Stone;
+                }
             }
 
             var h = MainSurfaceHeight(seed, gx);
@@ -113,6 +127,27 @@ public static class ForestGenerator
     public static bool IsUnderWater(int seed, int gx) => MainSurfaceHeight(seed, gx) < WaterLevel;
 
     public static bool IsWaterfallColumn(int seed, int gx) => Hash(seed + 7, FloorDiv(gx, 9)) < 0.18 && gx % 9 == 4;
+
+    /// <summary>Rows of water in a waterfall's pool (forest-4), with its surface at <see cref="WaterLevel"/>.</summary>
+    public const int PoolDepth = 2;
+
+    /// <summary>
+    /// Where a column sits in a waterfall's pool (forest-4): -2 to 2 from the fall, or null if it isn't
+    /// part of one. Only falls at least 2 tiles tall get a pool; falls are at least 9 columns apart, so
+    /// pools never overlap.
+    /// </summary>
+    public static int? PoolOffset(int seed, int gx)
+    {
+        for (var offset = -2; offset <= 2; offset++)
+        {
+            var fall = gx - offset;
+            if (IsWaterfallColumn(seed, fall) && BackgroundSurfaceHeight(seed, fall) - 1 > WaterLevel + 1)
+            {
+                return offset;
+            }
+        }
+        return null;
+    }
 
     /// <summary>Same as JavaScript's Math.floor(a / b) for integers, including negatives.</summary>
     public static int FloorDiv(int a, int b) => (int)Math.Floor(a / (double)b);

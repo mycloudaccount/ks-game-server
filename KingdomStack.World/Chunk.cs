@@ -96,7 +96,7 @@ public sealed class Chunk
         if (decorations.Count > 0)
         {
             sha.AppendData(Encoding.UTF8.GetBytes("\ndecorations\n" + string.Join('\n', decorations.Select(d =>
-                string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{d.Decoration},{d.X:R},{d.Y:R},{d.Z:R},{d.Scale:R},{(d.Flip ? 1 : 0)}")))));
+                string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{d.Decoration},{d.X:R},{d.Y:R},{d.Z:R},{d.Scale:R},{(d.Flip ? 1 : 0)}{(d.OnGround ? ",g" : "")}")))));
         }
         return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
@@ -147,7 +147,7 @@ public static class ChunkJson
             Hash: chunk.Hash,
             Decorations: chunk.Decorations.Count == 0
                 ? null
-                : chunk.Decorations.Select(d => new ChunkDecorationDocument(d.Decoration, d.X, d.Y, d.Z, d.Scale, d.Flip)).ToList());
+                : chunk.Decorations.Select(d => new ChunkDecorationDocument(d.Decoration, d.X, d.Y, d.Z, d.Scale, d.Flip, d.OnGround ? true : null)).ToList());
 
     public static ChunkDocument? Deserialize(ReadOnlySpan<byte> json) =>
         JsonSerializer.Deserialize<ChunkDocument>(json, Options);
@@ -168,8 +168,11 @@ public sealed record ChunkDocument(
     string Edge,
     string Hash,
     IReadOnlyList<ChunkDecorationDocument>? Decorations = null);
-/// <summary>A decoration: where it stands (x, ground row y), how far in front of the player's layer (z), its size and mirroring.</summary>
-public sealed record ChunkDecorationDocument(string Id, double X, double Y, double Z, double Scale, bool Flip);
+/// <summary>
+/// A decoration: where it stands (x, ground row y), how far in front of the player's layer (z), its size
+/// and mirroring. Ground: true when it stands on y in the player's layer (absent otherwise).
+/// </summary>
+public sealed record ChunkDecorationDocument(string Id, double X, double Y, double Z, double Scale, bool Flip, bool? Ground = null);
 
 /// <summary>Tiles: base64 of Width × Height bytes (0 = empty, n = palette[n - 1]).</summary>
 public sealed record ChunkLayerDocument(string Name, int Depth, string Tiles);

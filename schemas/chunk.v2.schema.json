@@ -68,7 +68,7 @@
         "type": "object",
         "additionalProperties": false,
         "required": ["id", "x", "y", "z", "scale", "flip"],
-        "properties": { "id": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" }, "scale": { "type": "number" }, "flip": { "type": "boolean" } }
+        "properties": { "id": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" }, "scale": { "type": "number" }, "flip": { "type": "boolean" }, "ground": { "type": "boolean", "description": "true: stands on y in the player's layer; absent: near the camera at the bottom of the view." } }
       }
     }
   }

@@ -19,7 +19,7 @@ public class DecorationTests
     [Fact]
     public void The_built_in_world_has_decorations_and_a_new_version()
     {
-        Assert.Equal("da5287f85cd82db8", World.VersionHash);
+        Assert.Equal("4338fc0b8143e16b", World.VersionHash);
         var placed = Enumerable.Range(-4, 8).SelectMany(cx => SceneGenerator.Generate(World, Overworld, cx).Decorations).ToList();
         foreach (var id in BuiltInDecorations.Ids)
         {
@@ -94,5 +94,56 @@ public class DecorationTests
         var document = ChunkJson.Deserialize(decorated)!;
         Assert.NotEmpty(document.Decorations!);
         Assert.Equal(SceneGenerator.Generate(World, Overworld, 0).Decorations.Count, document.Decorations!.Count);
+    }
+
+    [Fact]
+    public void Grass_sprigs_stand_on_grass_in_clusters_of_one_to_three()
+    {
+        var sprigs = Enumerable.Range(-6, 12)
+            .SelectMany(cx => SceneGenerator.Generate(World, Overworld, cx).Decorations.Select(d => (cx, d)))
+            .Where(pair => pair.d.Decoration == BuiltInDecorations.SprigId)
+            .ToList();
+        Assert.NotEmpty(sprigs);
+        foreach (var (cx, d) in sprigs)
+        {
+            Assert.True(d.OnGround);
+            Assert.Equal(0.5, d.X - Math.Floor(d.X));
+            Assert.InRange(d.Z, -0.3, 0.3);
+            var chunk = SceneGenerator.Generate(World, Overworld, cx);
+            Assert.Equal("minecraft_dirt_grass", chunk.TileAt("main", (int)Math.Floor(d.X) - cx * ChunkLayout.Width, (int)d.Y - 1));
+        }
+        // Runs of neighbouring columns are 1 to 3 long (two clusters can touch when slots line up: at most 6).
+        var columns = sprigs.Select(pair => (int)Math.Floor(pair.d.X)).Distinct().Order().ToList();
+        var runs = new List<int>();
+        for (var i = 0; i < columns.Count; i++)
+        {
+            if (i == 0 || columns[i] != columns[i - 1] + 1)
+            {
+                runs.Add(1);
+            }
+            else
+            {
+                runs[^1]++;
+            }
+        }
+        Assert.Contains(runs, run => run >= 2);
+        Assert.All(runs, run => Assert.InRange(run, 1, 6));
+    }
+
+    [Fact]
+    public void Chunk_json_marks_ground_decorations_only()
+    {
+        var bytes = ChunkJson.Serialize(SceneGenerator.Generate(World, Overworld, 0), World);
+        var document = ChunkJson.Deserialize(bytes)!;
+        Assert.All(document.Decorations!, d => Assert.Equal(d.Id == BuiltInDecorations.SprigId ? true : null, d.Ground));
+        Assert.DoesNotContain("\"ground\":false", System.Text.Encoding.UTF8.GetString(bytes));
+    }
+
+    [Fact]
+    public void Rules_without_the_ground_fields_serialize_as_before()
+    {
+        var rule = new DecorationRule("shrub", 0.25, 10, 8, 11, 0.8, 1.3);
+        var json = JsonSerializer.Serialize(rule, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        Assert.Equal("{\"decoration\":\"shrub\",\"chance\":0.25,\"spacing\":10,\"zMin\":8,\"zMax\":11,\"scaleMin\":0.8,\"scaleMax\":1.3}", json);
     }
 }

@@ -258,7 +258,12 @@ public sealed record SceneGenerationSettings(
                 {
                     Fail($"{id}: the size must be from 0.1 to 5, smallest first.");
                 }
-                decorations.Add(new DecorationRule(id!, chance, spacing, zMin, zMax, scaleMin, scaleMax));
+                if (d.ClusterMax is { } clusterMax && clusterMax is < 1 or > 8)
+                {
+                    Fail($"{id}: clusters can be 1 to 8 tiles.");
+                }
+                decorations.Add(new DecorationRule(id!, chance, spacing, zMin, zMax, scaleMin, scaleMax,
+                    d.OnGround == true ? true : null, d.OnGround == true ? d.ClusterMax ?? 1 : null));
             }
         }
 
@@ -275,7 +280,7 @@ public sealed record SceneGenerationSettings(
         StartInput? Start,
         List<DecorationInput>? Decorations);
 
-    private sealed record DecorationInput(string? Decoration, double? Chance, int? Spacing, double? ZMin, double? ZMax, double? ScaleMin, double? ScaleMax);
+    private sealed record DecorationInput(string? Decoration, double? Chance, int? Spacing, double? ZMin, double? ZMax, double? ScaleMin, double? ScaleMax, bool? OnGround, int? ClusterMax);
 
     private sealed record StartInput(int? X, int? Y);
 

@@ -20,7 +20,6 @@ public class AzureBlobProxyOptions
 
     public string CharactersPrefix { get; set; } = "characters";
 
-    public string CharactersBundleFileName { get; set; } = "eddie.zip";
 
     public string CharacterSourcePacksPrefix { get; set; } = "character-source-packs";
 

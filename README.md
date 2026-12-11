@@ -34,9 +34,6 @@ The API uses Azure Blob Storage for static game assets, user game saves, user pr
 
 ### Character assets
 
-- `GET /api/assets/characters/list` lists character assets, optionally filtered by `prefix`.
-- `GET /api/assets/characters/bundle` downloads the characters bundle zip.
-- `GET /api/assets/characters/{**blobPath}` returns a single character asset by blob path.
 
 ### Sound assets
 

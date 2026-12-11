@@ -80,10 +80,7 @@ public class AzureBlobProxyService
         CancellationToken cancellationToken)
         => await GetAssetAsync(_options.TilesPrefix, blobPath, cancellationToken);
 
-    public async Task<AzureBlobContent?> GetCharacterAssetAsync(
-        string blobPath,
-        CancellationToken cancellationToken)
-        => await GetAssetAsync(_options.CharactersPrefix, blobPath, cancellationToken);
+
 
     public async Task<AzureBlobContent?> GetCharacterSourcePackAssetAsync(
         string blobPath,
@@ -153,10 +150,7 @@ public class AzureBlobProxyService
         CancellationToken cancellationToken)
         => await ListAssetsAsync(_options.TilesPrefix, prefix, cancellationToken);
 
-    public async Task<IReadOnlyList<TileAssetListItem>> ListCharacterAssetsAsync(
-        string? prefix,
-        CancellationToken cancellationToken)
-        => await ListAssetsAsync(_options.CharactersPrefix, prefix, cancellationToken);
+
 
     public async Task<IReadOnlyList<TileAssetListItem>> ListCharacterSourcePackAssetsAsync(
         string? prefix,
@@ -957,8 +951,69 @@ public class AzureBlobProxyService
         var thumbnailDeleted = await _assetsStore.DeleteIfExistsAsync(
             BuildBlobName(rootPrefix, BuildEditorCharacterThumbnailRelativePath(normalizedCharacterId)),
             cancellationToken);
+        foreach (var spriteFile in EditorCharacterSpriteFileNames)
+        {
+            await _assetsStore.DeleteIfExistsAsync(
+                BuildBlobName(rootPrefix, $"{normalizedCharacterId}/{spriteFile}"),
+                cancellationToken);
+        }
 
         return definitionDeleted || thumbnailDeleted;
+    }
+
+    /// <summary>The files of a saved character's baked sprites, next to its definition.</summary>
+    private static readonly string[] EditorCharacterSpriteFileNames = ["sprites.png", "sprites.json"];
+
+    /// <summary>
+    /// Stores a saved character's baked sprites (sheet, then manifest, so a manifest never names a
+    /// sheet that isn't there). False when the character does not exist.
+    /// </summary>
+    public async Task<bool> SaveUserEditorCharacterSpritesAsync(
+        string scopeKey,
+        string characterId,
+        byte[] sheetBytes,
+        string manifestJson,
+        CancellationToken cancellationToken)
+    {
+        var normalizedCharacterId = NormalizeCharacterId(characterId);
+        var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
+        var definitionBlobName = BuildBlobName(rootPrefix, BuildEditorCharacterDefinitionRelativePath(normalizedCharacterId));
+        if (await GetStoredEditorCharacterDocumentAsync(_assetsStore, definitionBlobName, cancellationToken) is null)
+        {
+            return false;
+        }
+
+        await _assetsStore.UploadAsync(
+            BuildBlobName(rootPrefix, $"{normalizedCharacterId}/sprites.png"),
+            sheetBytes,
+            new BlobWriteOptions("image/png"),
+            cancellationToken);
+        await _assetsStore.UploadAsync(
+            BuildBlobName(rootPrefix, $"{normalizedCharacterId}/sprites.json"),
+            manifestJson,
+            new BlobWriteOptions("application/json"),
+            cancellationToken);
+        return true;
+    }
+
+    /// <summary>One of a saved character's sprite files (sprites.png or sprites.json), or null.</summary>
+    public async Task<AzureBlobContent?> GetUserEditorCharacterSpriteFileAsync(
+        string scopeKey,
+        string characterId,
+        string fileName,
+        CancellationToken cancellationToken)
+    {
+        if (!EditorCharacterSpriteFileNames.Contains(fileName))
+        {
+            throw new ArgumentException($"Unknown sprite file '{fileName}'.", nameof(fileName));
+        }
+
+        var normalizedCharacterId = NormalizeCharacterId(characterId);
+        return await GetAssetAsync(
+            _assetsStore,
+            BuildUserEditorCharactersRootPrefix(scopeKey),
+            $"{normalizedCharacterId}/{fileName}",
+            cancellationToken);
     }
 
     public async Task<UserParticleEffectListResult> ListUserFootTrailParticleEffectsAsync(

@@ -45,28 +45,6 @@ public class AssetsController : ControllerBase
         return Ok(response);
     }
 
-    [HttpGet("/api/assets/characters/list")]
-    public async Task<IActionResult> ListCharacterAssets(
-        [FromQuery] string? prefix,
-        CancellationToken cancellationToken)
-    {
-        var items = await _azureBlobProxyService.ListCharacterAssetsAsync(prefix, cancellationToken);
-        var normalizedPrefix = prefix?.Trim('/');
-
-        var response = new TileAssetListResponse(
-            normalizedPrefix ?? string.Empty,
-            items.Count,
-            items.Select(item => new TileAssetListResponseItem(
-                Path.GetFileNameWithoutExtension(item.BlobPath),
-                Path.GetFileName(item.BlobPath),
-                item.BlobPath,
-                $"{Request.Scheme}://{Request.Host}/api/assets/characters/{item.BlobPath}",
-                item.ContentLength,
-                item.LastModified))
-                .ToArray());
-
-        return Ok(response);
-    }
 
     [HttpGet("/api/assets/character-source-packs/list")]
     public async Task<IActionResult> ListCharacterSourcePackAssets(
@@ -152,32 +130,6 @@ public class AssetsController : ControllerBase
             enableRangeProcessing: true);
     }
 
-    [HttpGet("/api/assets/characters/bundle")]
-    public async Task<IActionResult> DownloadCharactersBundle(CancellationToken cancellationToken)
-    {
-        var asset = await _azureBlobProxyService.GetCharacterAssetAsync(
-            _options.CharactersBundleFileName,
-            cancellationToken);
-
-        if (asset is null)
-        {
-            return NotFound();
-        }
-
-        if (ApplyAssetHeaders(asset))
-
-        {
-
-            return StatusCode(StatusCodes.Status304NotModified);
-
-        }
-
-        return File(
-            asset.Content,
-            "application/zip",
-            fileDownloadName: _options.CharactersBundleFileName,
-            enableRangeProcessing: true);
-    }
 
     [HttpGet("/api/assets/character-source-packs/bundle")]
     public async Task<IActionResult> DownloadCharacterSourcePacksBundle(CancellationToken cancellationToken)
@@ -240,39 +192,6 @@ public class AssetsController : ControllerBase
             enableRangeProcessing: true);
     }
 
-    [HttpGet("/api/assets/characters/{**blobPath}")]
-    public async Task<IActionResult> GetCharacterAsset(string blobPath, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(blobPath))
-        {
-            return BadRequest("A blob path is required.");
-        }
-
-        var asset = await _azureBlobProxyService.GetCharacterAssetAsync(blobPath, cancellationToken);
-        if (asset is null)
-        {
-            return NotFound();
-        }
-
-        if (ApplyAssetHeaders(asset))
-
-        {
-
-            return StatusCode(StatusCodes.Status304NotModified);
-
-        }
-
-        var fileName = Path.GetFileName(blobPath);
-        var contentType = blobPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
-            ? "application/zip"
-            : asset.ContentType;
-
-        return File(
-            asset.Content,
-            contentType,
-            fileDownloadName: fileName,
-            enableRangeProcessing: true);
-    }
 
     [HttpGet("/api/assets/character-source-packs/{**blobPath}")]
     public async Task<IActionResult> GetCharacterSourcePackAsset(string blobPath, CancellationToken cancellationToken)

@@ -8,6 +8,10 @@ namespace KingdomStackServer.Api.Controllers;
 public sealed class CharactersController : ControllerBase
 {
     private const int MaxThumbnailBytes = 1024 * 1024;
+    // A baked sheet is 4 rows of 8 frames of 256 px, about 300 KB. Base64 makes it a third larger,
+    // and a Lambda request must stay under 6 MB.
+    private const int MaxSpriteSheetBytes = 3 * 1024 * 1024;
+    private const int MaxSpriteManifestChars = 32 * 1024;
     private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
 
     private readonly AzureBlobProxyService _azureBlobProxyService;
@@ -245,6 +249,85 @@ public sealed class CharactersController : ControllerBase
             enableRangeProcessing: true);
     }
 
+    /// <summary>Stores the character's baked sprites, replacing any earlier ones.</summary>
+    [HttpPut("{characterId}/sprites")]
+    public async Task<IActionResult> PutCharacterSprites(
+        string characterId,
+        [FromBody] SaveEditorCharacterSpritesRequest request,
+        CancellationToken cancellationToken)
+    {
+        var normalizedCharacterId = characterId?.Trim();
+        if (string.IsNullOrWhiteSpace(normalizedCharacterId))
+        {
+            return BadRequest("A characterId is required.");
+        }
+
+        if (request.Manifest is not { ValueKind: System.Text.Json.JsonValueKind.Object } manifest)
+        {
+            return BadRequest("manifest must be a JSON object.");
+        }
+
+        var manifestJson = manifest.GetRawText();
+        if (manifestJson.Length > MaxSpriteManifestChars)
+        {
+            return BadRequest($"manifest must be {MaxSpriteManifestChars / 1024} KB or smaller.");
+        }
+
+        var sheet = TryDecodePng(request.SheetImageBase64, allowMissing: false, MaxSpriteSheetBytes, "sprite sheet");
+        if (!sheet.Success)
+        {
+            return BadRequest(sheet.ErrorMessage);
+        }
+
+        var userContext = await _azureBlobProxyService.GetStorageUserContextAsync(cancellationToken);
+        var saved = await _azureBlobProxyService.SaveUserEditorCharacterSpritesAsync(
+            userContext.ScopeKey,
+            normalizedCharacterId,
+            sheet.Bytes!,
+            manifestJson,
+            cancellationToken);
+        return saved ? NoContent() : NotFound();
+    }
+
+    [HttpGet("{characterId}/sprites.json")]
+    public Task<IActionResult> GetCharacterSpriteManifest(string characterId, CancellationToken cancellationToken)
+        => GetCharacterSpriteFile(characterId, "sprites.json", "application/json", cancellationToken);
+
+    [HttpGet("{characterId}/sprites.png")]
+    public Task<IActionResult> GetCharacterSpriteSheet(string characterId, CancellationToken cancellationToken)
+        => GetCharacterSpriteFile(characterId, "sprites.png", "image/png", cancellationToken);
+
+    private async Task<IActionResult> GetCharacterSpriteFile(
+        string characterId,
+        string fileName,
+        string contentType,
+        CancellationToken cancellationToken)
+    {
+        var normalizedCharacterId = characterId?.Trim();
+        if (string.IsNullOrWhiteSpace(normalizedCharacterId))
+        {
+            return BadRequest("A characterId is required.");
+        }
+
+        var userContext = await _azureBlobProxyService.GetStorageUserContextAsync(cancellationToken);
+        var file = await _azureBlobProxyService.GetUserEditorCharacterSpriteFileAsync(
+            userContext.ScopeKey,
+            normalizedCharacterId,
+            fileName,
+            cancellationToken);
+        if (file is null)
+        {
+            return NotFound();
+        }
+
+        if (ApplyAssetHeaders(file))
+        {
+            return StatusCode(StatusCodes.Status304NotModified);
+        }
+
+        return File(file.Content, contentType, enableRangeProcessing: true);
+    }
+
     private EditorCharacterListItemResponse MapListItem(UserEditorCharacterListItem item)
     {
         return new EditorCharacterListItemResponse(
@@ -346,15 +429,22 @@ public sealed class CharactersController : ControllerBase
     private static (bool Success, byte[]? Bytes, string? ErrorMessage) TryDecodeThumbnailPng(
         string? thumbnailImageBase64,
         bool allowMissing)
+        => TryDecodePng(thumbnailImageBase64, allowMissing, MaxThumbnailBytes, "thumbnail image");
+
+    private static (bool Success, byte[]? Bytes, string? ErrorMessage) TryDecodePng(
+        string? imageBase64,
+        bool allowMissing,
+        int maxBytes,
+        string label)
     {
-        if (string.IsNullOrWhiteSpace(thumbnailImageBase64))
+        if (string.IsNullOrWhiteSpace(imageBase64))
         {
             return allowMissing
                 ? (true, null, null)
-                : (false, null, "A thumbnail image is required.");
+                : (false, null, $"A {label} is required.");
         }
 
-        var normalized = thumbnailImageBase64.Trim();
+        var normalized = imageBase64.Trim();
         var commaIndex = normalized.IndexOf(',');
         if (commaIndex >= 0)
         {
@@ -366,25 +456,25 @@ public sealed class CharactersController : ControllerBase
             var bytes = Convert.FromBase64String(normalized);
             if (bytes.Length == 0)
             {
-                return (false, null, "The thumbnail image was empty.");
+                return (false, null, $"The {label} was empty.");
             }
 
-            if (bytes.Length > MaxThumbnailBytes)
+            if (bytes.Length > maxBytes)
             {
-                return (false, null, $"The thumbnail image must be {MaxThumbnailBytes / 1024} KB or smaller.");
+                return (false, null, $"The {label} must be {maxBytes / 1024} KB or smaller.");
             }
 
             if (bytes.Length < PngSignature.Length
                 || !PngSignature.SequenceEqual(bytes.Take(PngSignature.Length)))
             {
-                return (false, null, "The thumbnail image must be a PNG.");
+                return (false, null, $"The {label} must be a PNG.");
             }
 
             return (true, bytes, null);
         }
         catch (FormatException)
         {
-            return (false, null, "The thumbnail image was not valid base64.");
+            return (false, null, $"The {label} was not valid base64.");
         }
     }
 

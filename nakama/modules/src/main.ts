@@ -4,8 +4,10 @@
 // `issue_session` with Nakama's runtime http_key and passes the resulting token to the browser.
 // Every client authenticate call is rejected by a before-hook, so a Cognito sign-in is the only way in.
 //
-// Realtime: one shared authoritative match, `ks_positions`, that relays player positions.
-// Movement runs on the client (D5); the match only rejects impossible moves.
+// Realtime: one shared authoritative match, `ks_positions`, that relays player positions and looks.
+// Movement runs on the client (D5); the match only rejects impossible moves. A look is the player's
+// Character Editor definition: part IDs from an approved character pack, never URLs, so a client can
+// only make others show parts their own catalog already has.
 //
 // Nakama's JavaScript runtime finds InitModule and every registered handler by name in the script
 // source, so they must all be top-level `function` declarations (no arrow functions, `let`, or
@@ -31,6 +33,31 @@ const OP_SNAPSHOT = 2;
 const OP_PING = 3;
 /** Server -> client: the Ping payload. */
 const OP_PONG = 4;
+/** Client -> server: { look } the player's character, or { look: null } for the default one. */
+const OP_LOOK = 5;
+/**
+ * Server -> clients: { looks: [{ id, look }] }, where id is the player's session ID and look is null
+ * for the default character. Sent to everyone when a look changes, and to a joining player with
+ * every look in the match.
+ */
+const OP_LOOKS = 6;
+
+// Looks: the largest accepted message, the packs a look may use, and how often a player may change it.
+const MAX_LOOK_BYTES = 4096;
+const LOOK_PACK_IDS = ["meshtint-characters"];
+const MIN_LOOK_INTERVAL_MS = 250;
+/** Part, texture and animation IDs in a character pack. */
+const LOOK_ID_PATTERN = /^[A-Za-z0-9_.-]{1,80}$/;
+/** The recipe's part categories: the core parts and every attachment category. */
+const LOOK_CATEGORIES = [
+  "body", "hair", "face",
+  "sword", "axe", "wand", "bow", "shield", "scythe", "shuriken",
+  "armor", "belt", "cape", "quiver", "spellbook", "sling", "vest",
+  "beard", "bracer", "shoulder", "crown", "earrings", "hat", "headdress", "helmet", "hood", "mask",
+];
+const LOOK_RECIPE_IDS = ["gender", "skinToneId", "textureId", "hairTextureId", "beardTextureId", "animationId"];
+const MAX_LOOK_OFFSETS = 32;
+const MAX_LOOK_OFFSET = 1000;
 
 const CUSTOM_ID_PATTERN = /^[A-Za-z0-9_-]{6,128}$/;
 const CHARACTER_STATES = ["idle", "walk", "run", "jump"];
@@ -44,6 +71,21 @@ type PlayerState = {
   s: string;
   lastUpdateMs: number;
   hasPosition: boolean;
+  /** The sanitized look, or null for the default character. */
+  look: Look | null;
+  lastLookMs: number;
+};
+
+type LookOffset = { x: number; y: number; z: number };
+type Look = {
+  selectedPackId: string;
+  recipe: {
+    [key: string]: unknown;
+    enabledAttachmentCategories: string[];
+    selectedModelIds: { [category: string]: string };
+  };
+  attachmentPositionOffsets: { [id: string]: LookOffset };
+  attachmentRotationOffsets: { [id: string]: LookOffset };
 };
 
 type PositionsState = {
@@ -209,6 +251,124 @@ function rejectClientAuthentication(
   return null;
 }
 
+function isRecord(value: unknown): value is { [key: string]: unknown } {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sanitizeOffsets(value: unknown): { [id: string]: LookOffset } | undefined {
+  const offsets: { [id: string]: LookOffset } = {};
+  if (value === undefined || value === null) {
+    return offsets;
+  }
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const ids = Object.keys(value);
+  if (ids.length > MAX_LOOK_OFFSETS) {
+    return undefined;
+  }
+  for (const id of ids) {
+    const offset = value[id];
+    if (!LOOK_ID_PATTERN.test(id) || !isRecord(offset)) {
+      return undefined;
+    }
+    const x = Number(offset.x);
+    const y = Number(offset.y);
+    const z = Number(offset.z);
+    if (!isFinite(x) || !isFinite(y) || !isFinite(z)) {
+      return undefined;
+    }
+    const clamp = (axis: number) => Math.max(-MAX_LOOK_OFFSET, Math.min(MAX_LOOK_OFFSET, axis));
+    offsets[id] = { x: clamp(x), y: clamp(y), z: clamp(z) };
+  }
+  return offsets;
+}
+
+/**
+ * A look built only from known fields: an approved pack, known categories, and IDs that look like
+ * pack IDs. Anything else makes the whole look invalid (undefined). null stays null (the default).
+ */
+function sanitizeLook(value: unknown): Look | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  if (!isRecord(value) || !isRecord(value.recipe)) {
+    return undefined;
+  }
+  const packId = value.selectedPackId === undefined ? LOOK_PACK_IDS[0] : value.selectedPackId;
+  if (typeof packId !== "string" || LOOK_PACK_IDS.indexOf(packId) < 0) {
+    return undefined;
+  }
+  const recipe = value.recipe;
+  const look: Look = {
+    selectedPackId: packId,
+    recipe: { enabledAttachmentCategories: [], selectedModelIds: {} },
+    attachmentPositionOffsets: {},
+    attachmentRotationOffsets: {},
+  };
+  for (const field of LOOK_RECIPE_IDS) {
+    const id = recipe[field];
+    if (id === undefined || id === null) {
+      continue;
+    }
+    if (typeof id !== "string" || !LOOK_ID_PATTERN.test(id)) {
+      return undefined;
+    }
+    look.recipe[field] = id;
+  }
+  const enabled = recipe.enabledAttachmentCategories;
+  if (enabled !== undefined) {
+    if (!Array.isArray(enabled) || enabled.length > LOOK_CATEGORIES.length) {
+      return undefined;
+    }
+    for (const category of enabled) {
+      if (typeof category !== "string" || LOOK_CATEGORIES.indexOf(category) < 0) {
+        return undefined;
+      }
+      if (look.recipe.enabledAttachmentCategories.indexOf(category) < 0) {
+        look.recipe.enabledAttachmentCategories.push(category);
+      }
+    }
+  }
+  const selected = recipe.selectedModelIds;
+  if (selected !== undefined) {
+    if (!isRecord(selected)) {
+      return undefined;
+    }
+    for (const category of Object.keys(selected)) {
+      const id = selected[category];
+      if (id === undefined || id === null) {
+        continue;
+      }
+      if (LOOK_CATEGORIES.indexOf(category) < 0 || typeof id !== "string" || !LOOK_ID_PATTERN.test(id)) {
+        return undefined;
+      }
+      look.recipe.selectedModelIds[category] = id;
+    }
+  }
+  const positions = sanitizeOffsets(value.attachmentPositionOffsets);
+  const rotations = sanitizeOffsets(value.attachmentRotationOffsets);
+  if (!positions || !rotations) {
+    return undefined;
+  }
+  look.attachmentPositionOffsets = positions;
+  look.attachmentRotationOffsets = rotations;
+  return look;
+}
+
+/** Sends looks to some players (null: everyone in the match). */
+function sendLooks(
+  dispatcher: nkruntime.MatchDispatcher,
+  players: PlayerState[],
+  to: nkruntime.Presence[] | null,
+) {
+  if (players.length === 0) {
+    return;
+  }
+  const looks = players.map((player) => ({ id: player.presence.sessionId, look: player.look }));
+  dispatcher.broadcastMessage(OP_LOOKS, JSON.stringify({ looks }), to, null, true);
+}
+
 function matchInit(
   _ctx: nkruntime.Context,
   _logger: nkruntime.Logger,
@@ -244,11 +404,15 @@ function matchJoin(
   _ctx: nkruntime.Context,
   _logger: nkruntime.Logger,
   nk: nkruntime.Nakama,
-  _dispatcher: nkruntime.MatchDispatcher,
+  dispatcher: nkruntime.MatchDispatcher,
   _tick: number,
   state: PositionsState,
   presences: nkruntime.Presence[],
 ): { state: PositionsState } {
+  // The players already here, so the new ones can be told their looks.
+  const present = Object.keys(state.players)
+    .map((id) => state.players[id])
+    .filter((player) => player.look !== null);
   const users = nk.usersGetId(presences.map((presence) => presence.userId));
   for (const presence of presences) {
     const user = users.find(
@@ -263,8 +427,11 @@ function matchJoin(
       s: "idle",
       lastUpdateMs: 0,
       hasPosition: false,
+      look: null,
+      lastLookMs: 0,
     };
   }
+  sendLooks(dispatcher, present, presences);
   state.dirty = true;
   return { state };
 }
@@ -302,6 +469,27 @@ function matchLoop(
     }
     if (message.opCode === OP_PING) {
       dispatcher.broadcastMessage(OP_PONG, message.data, [message.sender]);
+      continue;
+    }
+    if (message.opCode === OP_LOOK) {
+      if (message.data.byteLength > MAX_LOOK_BYTES || now - player.lastLookMs < MIN_LOOK_INTERVAL_MS) {
+        continue;
+      }
+      let request: unknown;
+      try {
+        request = JSON.parse(nk.binaryToString(message.data));
+      } catch (_error) {
+        continue;
+      }
+      const raw = isRecord(request) ? request.look : undefined;
+      const look = sanitizeLook(raw === undefined ? null : raw);
+      if (look === undefined) {
+        logger.warn("Rejected an invalid look from %s", player.presence.userId);
+        continue;
+      }
+      player.look = look;
+      player.lastLookMs = now;
+      sendLooks(dispatcher, [player], null);
       continue;
     }
     if (message.opCode !== OP_STATE) {

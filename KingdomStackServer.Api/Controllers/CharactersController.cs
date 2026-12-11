@@ -231,7 +231,13 @@ public sealed class CharactersController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(thumbnail);
+        if (ApplyAssetHeaders(thumbnail))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
         return File(
             thumbnail.Content,
             thumbnail.ContentType,
@@ -382,21 +388,6 @@ public sealed class CharactersController : ControllerBase
         }
     }
 
-    private void ApplyAssetHeaders(AzureBlobContent asset)
-    {
-        if (asset.ContentLength.HasValue)
-        {
-            Response.ContentLength = asset.ContentLength.Value;
-        }
-
-        if (asset.LastModified.HasValue)
-        {
-            Response.Headers.LastModified = asset.LastModified.Value.ToString("R");
-        }
-
-        if (!string.IsNullOrWhiteSpace(asset.ETag))
-        {
-            Response.Headers.ETag = asset.ETag;
-        }
-    }
+    // Caching headers for asset downloads; true means the browser's copy is current (send 304).
+    private bool ApplyAssetHeaders(AzureBlobContent asset) => AssetResponseHeaders.Apply(HttpContext, asset);
 }

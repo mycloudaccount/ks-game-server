@@ -140,19 +140,9 @@ public class AssetsController : ControllerBase
             return NotFound();
         }
 
-        if (asset.ContentLength.HasValue)
+        if (ApplyAssetHeaders(asset))
         {
-            Response.ContentLength = asset.ContentLength.Value;
-        }
-
-        if (asset.LastModified.HasValue)
-        {
-            Response.Headers.LastModified = asset.LastModified.Value.ToString("R");
-        }
-
-        if (!string.IsNullOrWhiteSpace(asset.ETag))
-        {
-            Response.Headers.ETag = asset.ETag;
+            return StatusCode(StatusCodes.Status304NotModified);
         }
 
         return File(
@@ -174,7 +164,13 @@ public class AssetsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(asset);
+        if (ApplyAssetHeaders(asset))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
 
         return File(
             asset.Content,
@@ -195,7 +191,13 @@ public class AssetsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(asset);
+        if (ApplyAssetHeaders(asset))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
 
         return File(
             asset.Content,
@@ -218,7 +220,13 @@ public class AssetsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(asset);
+        if (ApplyAssetHeaders(asset))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
 
         var fileName = Path.GetFileName(blobPath);
         var contentType = blobPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
@@ -246,7 +254,13 @@ public class AssetsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(asset);
+        if (ApplyAssetHeaders(asset))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
 
         var fileName = Path.GetFileName(blobPath);
         var contentType = blobPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
@@ -274,7 +288,13 @@ public class AssetsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(asset);
+        if (ApplyAssetHeaders(asset))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
 
         var fileName = Path.GetFileName(blobPath);
         var contentType = blobPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
@@ -712,23 +732,8 @@ public class AssetsController : ControllerBase
         return Ok(identity);
     }
 
-    private void ApplyAssetHeaders(AzureBlobContent asset)
-    {
-        if (asset.ContentLength.HasValue)
-        {
-            Response.ContentLength = asset.ContentLength.Value;
-        }
-
-        if (asset.LastModified.HasValue)
-        {
-            Response.Headers.LastModified = asset.LastModified.Value.ToString("R");
-        }
-
-        if (!string.IsNullOrWhiteSpace(asset.ETag))
-        {
-            Response.Headers.ETag = asset.ETag;
-        }
-    }
+    // Caching headers for asset downloads; true means the browser's copy is current (send 304).
+    private bool ApplyAssetHeaders(AzureBlobContent asset) => AssetResponseHeaders.Apply(HttpContext, asset);
 
     private static JsonElement CreateEmptyPreferencesJson()
     {

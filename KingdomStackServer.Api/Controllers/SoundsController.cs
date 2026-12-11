@@ -53,7 +53,13 @@ public sealed class SoundsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(asset);
+        if (ApplyAssetHeaders(asset))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
 
         return File(
             asset.Content,
@@ -76,7 +82,13 @@ public sealed class SoundsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(asset);
+        if (ApplyAssetHeaders(asset))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
 
         return File(
             asset.Content,
@@ -85,21 +97,6 @@ public sealed class SoundsController : ControllerBase
             enableRangeProcessing: true);
     }
 
-    private void ApplyAssetHeaders(AzureBlobContent asset)
-    {
-        if (asset.ContentLength.HasValue)
-        {
-            Response.ContentLength = asset.ContentLength.Value;
-        }
-
-        if (asset.LastModified.HasValue)
-        {
-            Response.Headers.LastModified = asset.LastModified.Value.ToString("R");
-        }
-
-        if (!string.IsNullOrWhiteSpace(asset.ETag))
-        {
-            Response.Headers.ETag = asset.ETag;
-        }
-    }
+    // Caching headers for asset downloads; true means the browser's copy is current (send 304).
+    private bool ApplyAssetHeaders(AzureBlobContent asset) => AssetResponseHeaders.Apply(HttpContext, asset);
 }

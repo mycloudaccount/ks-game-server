@@ -241,7 +241,13 @@ public sealed class StackStampsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(preview);
+        if (ApplyAssetHeaders(preview))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
         return File(
             preview.Content,
             preview.ContentType,
@@ -584,21 +590,6 @@ public sealed class StackStampsController : ControllerBase
         return string.IsNullOrWhiteSpace(normalized) ? null : normalized;
     }
 
-    private void ApplyAssetHeaders(AzureBlobContent asset)
-    {
-        if (asset.ContentLength.HasValue)
-        {
-            Response.ContentLength = asset.ContentLength.Value;
-        }
-
-        if (asset.LastModified.HasValue)
-        {
-            Response.Headers.LastModified = asset.LastModified.Value.ToString("R");
-        }
-
-        if (!string.IsNullOrWhiteSpace(asset.ETag))
-        {
-            Response.Headers.ETag = asset.ETag;
-        }
-    }
+    // Caching headers for asset downloads; true means the browser's copy is current (send 304).
+    private bool ApplyAssetHeaders(AzureBlobContent asset) => AssetResponseHeaders.Apply(HttpContext, asset);
 }

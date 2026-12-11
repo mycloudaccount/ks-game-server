@@ -35,8 +35,13 @@ public static class SceneIds
 /// <summary>A saved Studio game reduced to what publishing needs.</summary>
 public sealed record StudioGame(string Id, string Name, string? StartSceneId, IReadOnlyList<StudioScene> Scenes);
 
-/// <summary>A scene, its raw generation settings (scene.generation), if any, and the tiles placed in it.</summary>
-public sealed record StudioScene(string Id, string Name, JsonElement? Generation = null, IReadOnlyList<StudioTile>? Tiles = null);
+/// <summary>A scene, its raw generation settings (scene.generation), if any, and the tiles and characters placed in it.</summary>
+public sealed record StudioScene(
+    string Id,
+    string Name,
+    JsonElement? Generation = null,
+    IReadOnlyList<StudioTile>? Tiles = null,
+    IReadOnlyList<StudioCharacter>? Characters = null);
 
 /// <summary>A tile brick in a Studio scene, on Studio's grid (gy grows downward).</summary>
 public sealed record StudioTile(string? LayerId, int Gx, int Gy, string? TileId);
@@ -60,7 +65,7 @@ public static class GameWorldBuilder
             var start = saved.TryGetProperty("game", out var game) ? Text(game, "startSceneId") : null;
             var scenes = Array(canonicalScenes)
                 .Select(scene => scene.TryGetProperty("document", out var sceneDocument)
-                    ? new StudioScene(Text(sceneDocument, "id") ?? "", Text(sceneDocument, "name") ?? "", Generation(scene.TryGetProperty("scene", out var body) ? body : default), CanonicalTiles(scene))
+                    ? new StudioScene(Text(sceneDocument, "id") ?? "", Text(sceneDocument, "name") ?? "", Generation(scene.TryGetProperty("scene", out var body) ? body : default), CanonicalTiles(scene), CanonicalCharacters(scene))
                     : null)
                 .OfType<StudioScene>()
                 .ToList();
@@ -69,7 +74,7 @@ public static class GameWorldBuilder
         if (saved.TryGetProperty("scenes", out var legacyScenes))
         {
             var scenes = Array(legacyScenes)
-                .Select(scene => new StudioScene(Text(scene, "id") ?? "", Text(scene, "name") ?? "", Generation(scene), LegacyTiles(scene)))
+                .Select(scene => new StudioScene(Text(scene, "id") ?? "", Text(scene, "name") ?? "", Generation(scene), LegacyTiles(scene), LegacyCharacters(scene)))
                 .ToList();
             return new StudioGame(Text(saved, "id") ?? "", Text(saved, "name") ?? "", Text(saved, "activeSceneId"), scenes);
         }
@@ -86,6 +91,16 @@ public static class GameWorldBuilder
 
     public static WorldDefinition Build(string worldId, StudioGame game) => Build(worldId, game, null);
 
+    /// <summary>The saved characters the game's scenes place (step 6), to load from the creator's library.</summary>
+    public static IReadOnlyList<string> CharacterIds(StudioGame game) =>
+        game.Scenes
+            .SelectMany(scene => scene.Characters ?? [])
+            .Select(character => character.CharacterId)
+            .Where(Npcs.IsSavedCharacterId)
+            .Select(id => id!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
     /// <summary>The stack stamps the game's scenes generate (Phase 4d), to load from the creator's library.</summary>
     public static IReadOnlyList<string> StackStampIds(StudioGame game) =>
         game.Scenes
@@ -95,9 +110,15 @@ public static class GameWorldBuilder
 
     /// <summary>
     /// Builds the world. Anything left out (tiles outside the world, custom layers) is added to
-    /// <paramref name="warnings"/>. Rules for stack stamps need them in <paramref name="stackStamps"/>.
+    /// <paramref name="warnings"/>. Rules for stack stamps need them in <paramref name="stackStamps"/>;
+    /// placed characters become NPCs when their looks are in <paramref name="characters"/>.
     /// </summary>
-    public static WorldDefinition Build(string worldId, StudioGame game, List<string>? warnings, IReadOnlyDictionary<string, StackStampSource>? stackStamps = null)
+    public static WorldDefinition Build(
+        string worldId,
+        StudioGame game,
+        List<string>? warnings,
+        IReadOnlyDictionary<string, StackStampSource>? stackStamps = null,
+        IReadOnlyDictionary<string, WorldCharacter>? characters = null)
     {
         if (game.Scenes.Count == 0)
         {
@@ -114,7 +135,7 @@ public static class GameWorldBuilder
             {
                 startingScene = id;
             }
-            scenes.Add(BuildScene(game.Id, scene, id, string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim(), warnings, stackStamps));
+            scenes.Add(BuildScene(game.Id, scene, id, string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim(), warnings, stackStamps, characters));
 
         }
 
@@ -125,7 +146,21 @@ public static class GameWorldBuilder
             GeneratorVersion: SceneGenerator.Version,
             ManifestVersion: "experiment-1",
             StartingScene: startingScene ?? scenes[0].Id,
-            Scenes: scenes);
+            Scenes: scenes,
+            Characters: WorldCharacters(scenes, characters));
+    }
+
+    /// <summary>The looks the scenes' NPCs use, in ID order, or null when no scene has NPCs.</summary>
+    private static IReadOnlyList<WorldCharacter>? WorldCharacters(
+        IReadOnlyList<SceneDefinition> scenes,
+        IReadOnlyDictionary<string, WorldCharacter>? characters)
+    {
+        var used = scenes.SelectMany(scene => scene.Npcs ?? []).Select(npc => npc.Character).ToHashSet(StringComparer.Ordinal);
+        if (characters is null || used.Count == 0)
+        {
+            return null;
+        }
+        return used.Order(StringComparer.Ordinal).Select(id => characters[id]).ToList();
     }
 
     /// <summary>
@@ -139,12 +174,15 @@ public static class GameWorldBuilder
         string id,
         string name,
         List<string>? warnings = null,
-        IReadOnlyDictionary<string, StackStampSource>? stackStamps = null)
+        IReadOnlyDictionary<string, StackStampSource>? stackStamps = null,
+        IReadOnlyDictionary<string, WorldCharacter>? characters = null)
     {
         var settings = scene.Generation is { } generation
             ? SceneGenerationSettings.Parse(generation, name, stackStamps)
             : new SceneGenerationSettings(DefaultSeed(gameId, scene.Id), "forest", null, [TestStamps.BridgeRule, TestStamps.TreeRule]);
         var edits = new SceneEdits(PlacedTiles(scene, name, warnings), settings.Erased, settings.Suppressed);
+        // The Scene Editor's preview passes no characters: NPCs don't change the terrain.
+        var npcs = characters is null ? [] : Npcs.FromStudio(scene.Characters, characters, name, warnings);
         return new SceneDefinition(
             Id: id,
             Name: name,
@@ -156,7 +194,8 @@ public static class GameWorldBuilder
             Edits: edits.IsEmpty ? null : edits,
             Stamps: settings.Stamps,
             Start: settings.Start,
-            Decorations: settings.Decorations ?? BuiltInDecorations.Defaults);
+            Decorations: settings.Decorations ?? BuiltInDecorations.Defaults,
+            Npcs: npcs.Count > 0 ? npcs : null);
     }
 
     /// <summary>
@@ -223,6 +262,41 @@ public static class GameWorldBuilder
             tiles.Add(new StudioTile(Text(placement, "layerId"), gx, gy, tileId));
         }
         return tiles;
+    }
+
+    /// <summary>Character bricks in a canonical scene document: bricks[] with kind "character".</summary>
+    private static IReadOnlyList<StudioCharacter> CanonicalCharacters(JsonElement scene)
+    {
+        var characters = new List<StudioCharacter>();
+        foreach (var brick in Array(scene.TryGetProperty("bricks", out var bricks) ? bricks : default))
+        {
+            if (Text(brick, "kind") != "character" || !brick.TryGetProperty("placement", out var placement)
+                || !placement.TryGetProperty("grid", out var grid) || Int(grid, "gx") is not { } gx || Int(grid, "gy") is not { } gy)
+            {
+                continue;
+            }
+            var state = brick.TryGetProperty("state", out var value) ? value : default;
+            var characterId = brick.TryGetProperty("definitionRef", out var definition) ? Text(definition, "id") : null;
+            characters.Add(new StudioCharacter(Text(placement, "layerId"), gx, gy, characterId ?? Text(state, "characterId"), Text(state, "direction")));
+        }
+        return characters;
+    }
+
+    /// <summary>Character entities in an older KsGame scene: objectMap.entities[] with entityType "character".</summary>
+    private static IReadOnlyList<StudioCharacter> LegacyCharacters(JsonElement scene)
+    {
+        var characters = new List<StudioCharacter>();
+        var entities = scene.TryGetProperty("objectMap", out var objectMap) && objectMap.TryGetProperty("entities", out var list) ? list : default;
+        foreach (var entity in Array(entities))
+        {
+            if (Text(entity, "entityType") != "character" || Int(entity, "gx") is not { } gx || Int(entity, "gy") is not { } gy)
+            {
+                continue;
+            }
+            var payload = entity.TryGetProperty("payload", out var value) ? value : default;
+            characters.Add(new StudioCharacter(Text(entity, "layerId"), gx, gy, Text(payload, "characterId"), Text(payload, "direction")));
+        }
+        return characters;
     }
 
     /// <summary>Tile entities in an older KsGame scene: objectMap.entities[] with entityType "tile".</summary>

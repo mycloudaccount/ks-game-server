@@ -15,7 +15,10 @@ public sealed record WorldDefinition(
     string GeneratorVersion,
     string ManifestVersion,
     string StartingScene,
-    IReadOnlyList<SceneDefinition> Scenes)
+    IReadOnlyList<SceneDefinition> Scenes,
+    // The looks of the characters the scenes' NPCs use (step 6). Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<WorldCharacter>? Characters = null)
 {
     private static readonly JsonSerializerOptions CanonicalJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -53,7 +56,10 @@ public sealed record SceneDefinition(
     PlayerStart? Start = null,
     // Decorations scattered along the ground (grass, shrubs, trees). Left out when there are none.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<DecorationRule>? Decorations = null);
+    IReadOnlyList<DecorationRule>? Decorations = null,
+    // Characters placed in Studio, standing in the scene (step 6). Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<PlacedNpc>? Npcs = null);
 
 /// <summary>
 /// Where players appear in a scene: world column X, dropping from row Y (or from the top of the scene)

@@ -96,7 +96,10 @@ public static class WorldEndpoints
                         : null,
                     // Where players appear; null means column 8 on the highest ground.
                     start = scene.Start is { } start ? new { x = start.X, y = start.Y } : null,
+                    // Characters standing in the scene; their looks are in characters.
+                    npcs = scene.Npcs?.Select(npc => new { character = npc.Character, layer = npc.Layer, x = npc.X, y = npc.Y, facing = npc.Facing }),
                 }),
+                characters = world.Characters?.Select(character => new { id = character.Id, name = character.Name, definition = character.Definition }),
                 chunkWidth = ChunkLayout.Width,
                 chunkHeight = ChunkLayout.Height,
                 layers = ChunkLayout.Layers.Select(layer => new { name = layer.Name, depth = layer.Depth }),
@@ -198,9 +201,11 @@ public static class WorldEndpoints
             var warnings = new List<string>();
             // Phase 4d: stack stamps the rules place, from the creator's library, copied into the world.
             var stackStamps = await StackStampLibrary.LoadAsync(games, user.ScopeKey, GameWorldBuilder.StackStampIds(game), cancellationToken);
+            // Step 6: the looks of the characters placed in the scenes, copied into the world as NPCs.
+            var characters = await CharacterLibrary.LoadAsync(games, user.ScopeKey, GameWorldBuilder.CharacterIds(game), cancellationToken);
             try
             {
-                definition = GameWorldBuilder.Build(worldId, game, warnings, stackStamps);
+                definition = GameWorldBuilder.Build(worldId, game, warnings, stackStamps, characters);
             }
             catch (PublishException exception)
             {

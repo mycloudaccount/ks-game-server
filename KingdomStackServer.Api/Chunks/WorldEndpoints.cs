@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Amazon.S3;
 using Amazon.S3.Model;
 using KingdomStack.World;
@@ -291,6 +292,81 @@ public static class WorldEndpoints
             return published is null ? Results.NotFound() : Results.Ok(ToStatus(published));
         });
 
+        // What a world's NPCs remember about the signed-in player (facts and talk counts from
+        // dialogue), so it follows them across devices. Empty before they have any.
+        signedIn.MapGet("/{worldId}/memory", async (
+            string worldId,
+            HttpContext context,
+            IUserContextProvider users,
+            AzureBlobProxyService storage,
+            CancellationToken cancellationToken) =>
+        {
+            if (!SceneIds.IsValid(worldId))
+            {
+                return Results.BadRequest(new { message = "That isn't a world ID." });
+            }
+            StorageUserContext user;
+            try
+            {
+                user = await users.GetUserContextAsync(cancellationToken);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return Results.Unauthorized();
+            }
+            var stored = await storage.GetUserWorldMemoryAsync(user.ScopeKey, worldId, cancellationToken);
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Ok((stored is { } value ? WorldMemory.Read(value) : null) ?? WorldMemoryDocument.Empty);
+        });
+
+        signedIn.MapPut("/{worldId}/memory", async (
+            string worldId,
+            HttpContext context,
+            IUserContextProvider users,
+            AzureBlobProxyService storage,
+            CancellationToken cancellationToken) =>
+        {
+            if (!SceneIds.IsValid(worldId))
+            {
+                return Results.BadRequest(new { message = "That isn't a world ID." });
+            }
+            if (context.Request.ContentLength is > WorldMemory.MaxBytes)
+            {
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+            StorageUserContext user;
+            try
+            {
+                user = await users.GetUserContextAsync(cancellationToken);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return Results.Unauthorized();
+            }
+            JsonElement body;
+            try
+            {
+                using var reader = new StreamReader(context.Request.Body);
+                var text = await reader.ReadToEndAsync(cancellationToken);
+                if (text.Length > WorldMemory.MaxBytes)
+                {
+                    return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+                }
+                using var document = JsonDocument.Parse(text);
+                body = document.RootElement.Clone();
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { message = "The memory must be JSON." });
+            }
+            if (WorldMemory.Read(body) is not { } memory)
+            {
+                return Results.BadRequest(new { message = "The memory must be an object with facts and talked." });
+            }
+            await storage.SaveUserWorldMemoryAsync(user.ScopeKey, worldId, JsonSerializer.Serialize(memory, MemoryJson), cancellationToken);
+            return Results.NoContent();
+        });
+
         signedIn.MapDelete("/{worldId}", async (
             string worldId,
             IUserContextProvider users,
@@ -331,6 +407,8 @@ public static class WorldEndpoints
     public sealed record PublishRequest(string GameId);
 
     public sealed record PreviewRequest(string GameId, string SceneId, string? SceneName, System.Text.Json.JsonElement? Generation, List<int>? Cx);
+
+    private static readonly System.Text.Json.JsonSerializerOptions MemoryJson = new(System.Text.Json.JsonSerializerDefaults.Web);
 
     /// <summary>Most chunks one preview request can ask for (about 33 KB each).</summary>
     private const int MaxPreviewChunks = 12;

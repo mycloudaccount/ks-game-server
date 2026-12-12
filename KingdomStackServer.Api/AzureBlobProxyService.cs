@@ -359,6 +359,39 @@ public class AzureBlobProxyService
             document.RootElement.Clone());
     }
 
+    /// <summary>A player's memory of a world's NPCs (facts, talk counts), or null before they have any.</summary>
+    public async Task<JsonElement?> GetUserWorldMemoryAsync(
+        string scopeKey,
+        string worldId,
+        CancellationToken cancellationToken)
+    {
+        var blob = await _userPreferencesStore.DownloadAsync(BuildUserWorldMemoryBlobName(scopeKey, worldId), cancellationToken);
+        if (blob is null)
+        {
+            return null;
+        }
+        using var document = JsonDocument.Parse(blob.Content.ToString());
+        return document.RootElement.Clone();
+    }
+
+    /// <summary>Replaces a player's memory of a world's NPCs (already checked by WorldMemory.Read).</summary>
+    public async Task SaveUserWorldMemoryAsync(
+        string scopeKey,
+        string worldId,
+        string json,
+        CancellationToken cancellationToken)
+    {
+        await _userPreferencesStore.UploadAsync(
+            BuildUserWorldMemoryBlobName(scopeKey, worldId),
+            json,
+            new BlobWriteOptions("application/json"),
+            cancellationToken);
+    }
+
+    /// <summary>One file per world, next to the player's preferences. worldId is a checked world ID.</summary>
+    private string BuildUserWorldMemoryBlobName(string scopeKey, string worldId)
+        => BuildBlobName(BuildUserPreferencesRootPrefix(scopeKey), $"world-memory/{worldId}.json");
+
     public async Task<bool> DeleteUserPreferencesAsync(
         string scopeKey,
         CancellationToken cancellationToken)

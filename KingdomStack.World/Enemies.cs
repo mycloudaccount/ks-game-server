@@ -1,0 +1,87 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+namespace KingdomStack.World;
+/// <summary>
+/// An enemy placed in a Studio scene. Enemy is an ID in the shared enemy catalog
+/// (game-assets/enemies/catalog.json), like "enemy-imp". It stands at X (the middle of its cell) with
+/// its feet at row Y, on a world layer, facing right (1) or left (-1), and moves like an NPC.
+/// Each player's game runs its own copy of the enemies; nothing about them goes through Nakama.
+/// </summary>
+public sealed record PlacedEnemy(
+    string Enemy,
+    string Layer,
+    double X,
+    int Y,
+    int Facing,
+    // How it moves. Left out when it stands still.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    NpcMovement? Movement = null,
+    // The Studio brick's ID, which stays the same across republishes. Left out for older saves without one.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Id = null);
+/// <summary>
+/// Turns a scene's enemy bricks into enemies. Studio places an enemy as a character brick whose
+/// character ID is the enemy's catalog ID, so it gets the same placement, Settings and Movement tab.
+/// </summary>
+public static partial class Enemies
+{
+    public const int MaxPerScene = 64;
+    /// <summary>Enemy catalog IDs: "enemy-" then lowercase words joined by hyphens, at most 48 characters.</summary>
+    public static bool IsEnemyId(string? id) => id is { Length: <= 48 } && EnemyId().IsMatch(id);
+    /// <summary>The enemies of a scene, on a world layer and inside the world. Anything left out is added to <paramref name="warnings"/>.</summary>
+    public static IReadOnlyList<PlacedEnemy> FromStudio(IReadOnlyList<StudioCharacter>? placed, string sceneName, List<string>? warnings)
+    {
+        var enemies = new List<PlacedEnemy>();
+        int otherLayer = 0, outside = 0, tooMany = 0, droppedPoints = 0;
+        foreach (var brick in placed ?? [])
+        {
+            if (!IsEnemyId(brick.CharacterId))
+            {
+                continue;
+            }
+            var layer = SceneEdits.WorldLayerForStudioLayer(brick.LayerId);
+            var y = -brick.Gy;
+            if (layer is null)
+            {
+                otherLayer++;
+            }
+            else if (y is < 0 or >= ChunkLayout.Height || Math.Abs((long)brick.Gx) > SceneGenerationSettings.MaxAbsX)
+            {
+                outside++;
+            }
+            else if (enemies.Count >= MaxPerScene)
+            {
+                tooMany++;
+            }
+            else
+            {
+                // As for NPCs: Studio's direction "right" shows the sprite mirrored, facing left.
+                var facing = string.Equals(brick.Direction, "right", StringComparison.Ordinal) ? -1 : 1;
+                var movement = NpcBehaviors.MovementFromStudio(brick.Behavior, out var dropped);
+                droppedPoints += dropped;
+                var id = brick.Id is { Length: > 0 and <= 64 } brickId && brickId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ? brickId : null;
+                enemies.Add(new PlacedEnemy(brick.CharacterId!, layer, brick.Gx + 0.5, y, facing, movement, id));
+            }
+        }
+        if (otherLayer > 0)
+        {
+            warnings?.Add($"{sceneName}: {Count(otherLayer, "enemy", "enemies")} {(otherLayer == 1 ? "is" : "are")} on a custom layer, which isn't published yet.");
+        }
+        if (outside > 0)
+        {
+            warnings?.Add($"{sceneName}: {Count(outside, "enemy", "enemies")} {(outside == 1 ? "is" : "are")} outside the world (rows 0 to -127) and {(outside == 1 ? "was" : "were")} left out.");
+        }
+        if (droppedPoints > 0)
+        {
+            warnings?.Add($"{sceneName}: {Count(droppedPoints, "enemy patrol point", "enemy patrol points")} {(droppedPoints == 1 ? "is" : "are")} outside the world and {(droppedPoints == 1 ? "was" : "were")} left out.");
+        }
+        if (tooMany > 0)
+        {
+            warnings?.Add($"{sceneName}: only the first {MaxPerScene} enemies are published; {tooMany} more {(tooMany == 1 ? "was" : "were")} left out.");
+        }
+        return enemies.OrderBy(enemy => enemy.X).ThenBy(enemy => enemy.Y).ToList();
+    }
+    private static string Count(int count, string one, string many) => count == 1 ? $"1 {one}" : $"{count} {many}";
+    [GeneratedRegex("^enemy-[a-z0-9]+(-[a-z0-9]+)*$")]
+    private static partial Regex EnemyId();
+}

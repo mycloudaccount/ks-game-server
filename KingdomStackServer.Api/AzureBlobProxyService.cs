@@ -87,6 +87,12 @@ public class AzureBlobProxyService
         CancellationToken cancellationToken)
         => await GetAssetAsync(_options.CharacterSourcePacksPrefix, blobPath, cancellationToken);
 
+    /// <summary>A shared enemy file: the catalog (catalog.json) or an enemy's model (for example imp/imp.glb).</summary>
+    public async Task<AzureBlobContent?> GetEnemyAssetAsync(
+        string blobPath,
+        CancellationToken cancellationToken)
+        => await GetAssetAsync(_options.EnemiesPrefix, blobPath, cancellationToken);
+
     public async Task<AzureBlobContent?> GetSoundAssetAsync(
         string blobPath,
         CancellationToken cancellationToken)

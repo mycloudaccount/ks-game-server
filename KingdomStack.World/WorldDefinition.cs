@@ -59,7 +59,10 @@ public sealed record SceneDefinition(
     IReadOnlyList<DecorationRule>? Decorations = null,
     // Characters placed in Studio, standing in the scene (step 6). Left out when there are none.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<PlacedNpc>? Npcs = null);
+    IReadOnlyList<PlacedNpc>? Npcs = null,
+    // Enemies placed in Studio (catalog IDs like "enemy-imp"). Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<PlacedEnemy>? Enemies = null);
 
 /// <summary>
 /// Where players appear in a scene: world column X, dropping from row Y (or from the top of the scene)

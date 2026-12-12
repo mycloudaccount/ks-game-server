@@ -140,6 +140,20 @@ public static partial class NpcBehaviors
         return new NpcBehavior(movement, facePlayers, dialogue);
     }
 
+    /// <summary>
+    /// Only the movement of a Studio behaviour (enemies have no dialogue), or null when it stands
+    /// still. Patrol points outside the world are dropped and counted in <paramref name="droppedPoints"/>.
+    /// </summary>
+    public static NpcMovement? MovementFromStudio(JsonElement? value, out int droppedPoints)
+    {
+        droppedPoints = 0;
+        if (value is not { ValueKind: JsonValueKind.Object } behavior)
+        {
+            return null;
+        }
+        var movement = Movement(behavior.TryGetProperty("movement", out var raw) ? raw : default, ref droppedPoints);
+        return movement.Kind == "stand" ? null : movement;
+    }
     private static NpcMovement Movement(JsonElement value, ref int droppedPoints)
     {
         var kind = Text(value, "kind");

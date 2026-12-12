@@ -227,6 +227,38 @@ public class AssetsController : ControllerBase
             enableRangeProcessing: true);
     }
 
+    /// <summary>
+    /// The shared enemy catalog (catalog.json) and each enemy's files (a GLB with its animations),
+    /// from game-assets/enemies. Studio and Explorer read them; nobody writes them through the API.
+    /// </summary>
+    [HttpGet("/api/assets/enemies/{**blobPath}")]
+    public async Task<IActionResult> GetEnemyAsset(string blobPath, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(blobPath))
+        {
+            return BadRequest("A blob path is required.");
+        }
+
+        var asset = await _azureBlobProxyService.GetEnemyAssetAsync(blobPath, cancellationToken);
+        if (asset is null)
+        {
+            return NotFound();
+        }
+
+        if (ApplyAssetHeaders(asset))
+        {
+            return StatusCode(StatusCodes.Status304NotModified);
+        }
+
+        var contentType = Path.GetExtension(blobPath).ToLowerInvariant() switch
+        {
+            ".glb" => "model/gltf-binary",
+            ".json" => "application/json",
+            _ => asset.ContentType,
+        };
+        return File(asset.Content, contentType, enableRangeProcessing: true);
+    }
+
     [HttpPost("/api/assets/games")]
     [ApiExplorerSettings(IgnoreApi = true)]
     [Obsolete("Legacy file upload endpoint. Prefer POST /api/games for application saves.")]

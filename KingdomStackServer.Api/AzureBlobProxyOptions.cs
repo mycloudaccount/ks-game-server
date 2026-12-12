@@ -25,6 +25,7 @@ public class AzureBlobProxyOptions
 
     public string CharacterSourcePacksBundleFileName { get; set; } = "meshtint-characters-catalog.zip";
 
+    public string EnemiesPrefix { get; set; } = "enemies";
     public string SoundsPrefix { get; set; } = "sounds";
 
     public string SoundsBundleFileName { get; set; } = "sounds_bundle.zip";

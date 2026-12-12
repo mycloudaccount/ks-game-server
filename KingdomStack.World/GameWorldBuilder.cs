@@ -277,7 +277,7 @@ public static class GameWorldBuilder
             }
             var state = brick.TryGetProperty("state", out var value) ? value : default;
             var characterId = brick.TryGetProperty("definitionRef", out var definition) ? Text(definition, "id") : null;
-            characters.Add(new StudioCharacter(Text(placement, "layerId"), gx, gy, characterId ?? Text(state, "characterId"), Text(state, "direction"), Behavior(state)));
+            characters.Add(new StudioCharacter(Text(placement, "layerId"), gx, gy, characterId ?? Text(state, "characterId"), Text(state, "direction"), Behavior(state), Text(brick, "id")));
         }
         return characters;
     }
@@ -294,7 +294,7 @@ public static class GameWorldBuilder
                 continue;
             }
             var payload = entity.TryGetProperty("payload", out var value) ? value : default;
-            characters.Add(new StudioCharacter(Text(entity, "layerId"), gx, gy, Text(payload, "characterId"), Text(payload, "direction"), Behavior(payload)));
+            characters.Add(new StudioCharacter(Text(entity, "layerId"), gx, gy, Text(payload, "characterId"), Text(payload, "direction"), Behavior(payload), Text(entity, "id")));
         }
         return characters;
     }

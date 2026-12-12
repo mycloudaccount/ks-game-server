@@ -97,7 +97,7 @@ public static class WorldEndpoints
                     // Where players appear; null means column 8 on the highest ground.
                     start = scene.Start is { } start ? new { x = start.X, y = start.Y } : null,
                     // Characters standing in the scene; their looks are in characters.
-                    npcs = scene.Npcs?.Select(npc => new { character = npc.Character, layer = npc.Layer, x = npc.X, y = npc.Y, facing = npc.Facing, behavior = npc.Behavior }),
+                    npcs = scene.Npcs?.Select(npc => new { id = npc.Id, character = npc.Character, layer = npc.Layer, x = npc.X, y = npc.Y, facing = npc.Facing, behavior = npc.Behavior }),
                 }),
                 characters = world.Characters?.Select(character => new { id = character.Id, name = character.Name, definition = character.Definition }),
                 chunkWidth = ChunkLayout.Width,

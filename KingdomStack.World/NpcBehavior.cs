@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace KingdomStack.World;
@@ -11,7 +12,7 @@ namespace KingdomStack.World;
 public sealed record NpcBehavior(
     NpcMovement Movement,
     bool FacePlayers,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     NpcDialogue? Dialogue = null);
 
 /// <summary>
@@ -21,37 +22,81 @@ public sealed record NpcBehavior(
 /// </summary>
 public sealed record NpcMovement(
     string Kind,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     double? Speed = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     double? PauseSeconds = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     int? Range = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     IReadOnlyList<NpcRoutePoint>? Points = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     string? Route = null);
 
 /// <summary>A patrol stop in world coordinates: X the middle of its column, feet at row Y.</summary>
 public sealed record NpcRoutePoint(double X, int Y);
 
-/// <summary>What the NPC says when a player talks to it, starting at line Start.</summary>
-public sealed record NpcDialogue(string Start, IReadOnlyList<NpcDialogueLine> Lines);
+/// <summary>
+/// What the NPC says when a player talks to it, starting at Start (a line or a branch). Branches go
+/// one way or the other on what the game remembers about the player.
+/// </summary>
+public sealed record NpcDialogue(
+    string Start,
+    IReadOnlyList<NpcDialogueLine> Lines,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<NpcDialogueBranch>? Branches = null);
 
-/// <summary>A line the NPC says: with choices the player picks one; without, Continue goes to Next or ends.</summary>
+/// <summary>
+/// A line the NPC says: with choices the player picks one; without, Continue goes to Next or ends.
+/// Showing it applies Effects.
+/// </summary>
 public sealed record NpcDialogueLine(
     string Id,
     string Text,
     IReadOnlyList<NpcDialogueChoice> Choices,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    string? Next = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Next = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<NpcFactEffect>? Effects = null);
 
-/// <summary>A reply the player can pick; without a Target it ends the conversation.</summary>
+/// <summary>
+/// A reply the player can pick; without a Target it ends the conversation. Offered only when all of
+/// ShowIf hold; picking it applies Effects.
+/// </summary>
 public sealed record NpcDialogueChoice(
     string Id,
     string Text,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    string? Target = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Target = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<NpcCondition>? ShowIf = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<NpcFactEffect>? Effects = null);
+
+/// <summary>A fork the player doesn't see: to WhenTrue when all Conditions hold, else WhenFalse (missing ends it).</summary>
+public sealed record NpcDialogueBranch(
+    string Id,
+    IReadOnlyList<NpcCondition> Conditions,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? WhenTrue = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? WhenFalse = null);
+
+/// <summary>
+/// Kind "fact": the fact Fact is set (Is true) or not (Is false). Kind "talked": the player has talked
+/// to this NPC at least AtLeast times before this conversation.
+/// </summary>
+public sealed record NpcCondition(
+    string Kind,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Fact = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    bool? Is = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? AtLeast = null);
+
+/// <summary>Remembers the fact (Set true) or forgets it (Set false), for this player in this world.</summary>
+public sealed record NpcFactEffect(string Fact, bool Set);
 
 /// <summary>
 /// Reads an NPC's behaviour from Studio (payload.behavior) into the published form, from known fields
@@ -65,9 +110,13 @@ public static partial class NpcBehaviors
     public const double MaxSpeed = 5;
     public const double MaxPauseSeconds = 30;
     public const int MaxLines = 100;
+    public const int MaxBranches = 30;
     public const int MaxChoices = 6;
+    public const int MaxConditions = 4;
+    public const int MaxEffects = 4;
     public const int MaxLineLength = 280;
     public const int MaxChoiceLength = 80;
+    public const int MaxTalkedCount = 99;
     private const double DefaultSpeed = 1.5;
 
     /// <summary>
@@ -140,30 +189,79 @@ public static partial class NpcBehaviors
             }
             var choiceIds = new HashSet<string>(StringComparer.Ordinal);
             var choices = Array(line, "choices")
-                .Select(choice => (id: Text(choice, "id"), text: Text(choice, "text"), target: Text(choice, "target")))
-                .Where(choice => choice.id is not null && IsId(choice.id) && choiceIds.Add(choice.id))
+                .Where(choice => Text(choice, "id") is { } choiceId && IsId(choiceId) && choiceIds.Add(choiceId))
                 .Take(MaxChoices)
-                .Select(choice => new NpcDialogueChoice(choice.id!, Limit(choice.text, MaxChoiceLength), choice.target))
+                .Select(choice => new NpcDialogueChoice(
+                    Text(choice, "id")!,
+                    Limit(Text(choice, "text"), MaxChoiceLength),
+                    Text(choice, "target"),
+                    Conditions(choice, "showIf"),
+                    Effects(choice)))
                 .ToList();
-            lines.Add(new NpcDialogueLine(id, Limit(Text(line, "text"), MaxLineLength), choices, Text(line, "next")));
+            lines.Add(new NpcDialogueLine(id, Limit(Text(line, "text"), MaxLineLength), choices, Text(line, "next"), Effects(line)));
         }
         if (lines.Count == 0)
         {
             return null;
         }
-        // Links to lines that don't exist end the conversation instead. A line with choices has no Next.
+        var branches = new List<NpcDialogueBranch>();
+        foreach (var branch in Array(value, "branches"))
+        {
+            var id = Text(branch, "id");
+            if (id is null || !IsId(id) || branches.Count >= MaxBranches || !ids.Add(id))
+            {
+                continue;
+            }
+            branches.Add(new NpcDialogueBranch(id, Conditions(branch, "conditions") ?? [], Text(branch, "whenTrue"), Text(branch, "whenFalse")));
+        }
+        // Links to lines or branches that don't exist end the conversation instead. A line with
+        // choices has no Next.
+        string? Keep(string? id) => id is not null && ids.Contains(id) ? id : null;
         var linked = lines
             .Select(line => line with
             {
-                Next = line.Choices.Count == 0 && line.Next is { } next && ids.Contains(next) ? next : null,
-                Choices = line.Choices.Select(choice => choice with { Target = choice.Target is { } target && ids.Contains(target) ? target : null }).ToList(),
+                Next = line.Choices.Count == 0 ? Keep(line.Next) : null,
+                Choices = line.Choices.Select(choice => choice with { Target = Keep(choice.Target) }).ToList(),
             })
             .ToList();
-        var start = Text(value, "start") is { } wanted && ids.Contains(wanted) ? wanted : linked[0].Id;
-        return new NpcDialogue(start, linked);
+        var linkedBranches = branches.Select(branch => branch with { WhenTrue = Keep(branch.WhenTrue), WhenFalse = Keep(branch.WhenFalse) }).ToList();
+        var start = Keep(Text(value, "start")) ?? linked[0].Id;
+        return new NpcDialogue(start, linked, linkedBranches.Count > 0 ? linkedBranches : null);
+    }
+
+    /// <summary>Conditions with a valid fact name (or a talked count), or null when there are none.</summary>
+    private static IReadOnlyList<NpcCondition>? Conditions(JsonElement owner, string property)
+    {
+        var conditions = Array(owner, property)
+            .Take(MaxConditions)
+            .Select(condition => Text(condition, "kind") switch
+            {
+                "talked" => new NpcCondition("talked", AtLeast: (int)Math.Round(Math.Clamp(Number(condition, "atLeast") ?? 1, 0, MaxTalkedCount))),
+                "fact" when Text(condition, "fact") is { } fact && IsFact(fact) =>
+                    new NpcCondition("fact", fact, Is: !(condition.TryGetProperty("is", out var holds) && holds.ValueKind == JsonValueKind.False)),
+                _ => null,
+            })
+            .OfType<NpcCondition>()
+            .ToList();
+        return conditions.Count > 0 ? conditions : null;
+    }
+
+    /// <summary>The facts to remember or forget, or null when there are none.</summary>
+    private static IReadOnlyList<NpcFactEffect>? Effects(JsonElement owner)
+    {
+        var effects = Array(owner, "effects")
+            .Take(MaxEffects)
+            .Select(effect => Text(effect, "fact") is { } fact && IsFact(fact)
+                ? new NpcFactEffect(fact, !(effect.TryGetProperty("set", out var set) && set.ValueKind == JsonValueKind.False))
+                : null)
+            .OfType<NpcFactEffect>()
+            .ToList();
+        return effects.Count > 0 ? effects : null;
     }
 
     private static bool IsId(string id) => DialogueId().IsMatch(id);
+
+    private static bool IsFact(string fact) => FactName().IsMatch(fact);
 
     private static string Limit(string? text, int maxLength)
     {
@@ -189,4 +287,7 @@ public static partial class NpcBehaviors
 
     [GeneratedRegex("^[A-Za-z0-9_-]{1,40}$")]
     private static partial Regex DialogueId();
+
+    [GeneratedRegex("^[A-Za-z0-9_-]{1,32}$")]
+    private static partial Regex FactName();
 }

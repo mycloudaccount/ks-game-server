@@ -8,7 +8,15 @@ namespace KingdomStack.World;
 /// (the middle of its cell) with its feet at row Y, on a world layer, facing right (1) or left (-1).
 /// Character is a <see cref="WorldCharacter"/> ID.
 /// </summary>
-public sealed record PlacedNpc(string Character, string Layer, double X, int Y, int Facing);
+public sealed record PlacedNpc(
+    string Character,
+    string Layer,
+    double X,
+    int Y,
+    int Facing,
+    // How it moves and what it says. Left out for the defaults (stands, faces players, says nothing).
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    NpcBehavior? Behavior = null);
 
 /// <summary>
 /// The look of the characters a world's NPCs use: the creator's saved character (its Character Editor
@@ -17,8 +25,8 @@ public sealed record PlacedNpc(string Character, string Layer, double X, int Y, 
 /// </summary>
 public sealed record WorldCharacter(string Id, string Name, JsonElement Definition);
 
-/// <summary>A character brick in a Studio scene, on Studio's grid (gy grows downward).</summary>
-public sealed record StudioCharacter(string? LayerId, int Gx, int Gy, string? CharacterId, string? Direction);
+/// <summary>A character brick in a Studio scene, on Studio's grid (gy grows downward), with its raw NPC behaviour.</summary>
+public sealed record StudioCharacter(string? LayerId, int Gx, int Gy, string? CharacterId, string? Direction, JsonElement? Behavior = null);
 
 /// <summary>Turns a scene's placed characters into NPCs.</summary>
 public static partial class Npcs
@@ -40,7 +48,7 @@ public static partial class Npcs
         List<string>? warnings)
     {
         var npcs = new List<PlacedNpc>();
-        int missing = 0, otherLayer = 0, outside = 0, tooMany = 0;
+        int missing = 0, otherLayer = 0, outside = 0, tooMany = 0, droppedPoints = 0;
         foreach (var character in placed ?? [])
         {
             // Characters from before saved characters (the old built-in set) are dropped without a
@@ -72,7 +80,9 @@ public static partial class Npcs
                 // In Studio a character's direction "right" shows it facing left (its sprites are
                 // mirrored); "left", the default, faces right.
                 var facing = string.Equals(character.Direction, "right", StringComparison.Ordinal) ? -1 : 1;
-                npcs.Add(new PlacedNpc(character.CharacterId!, layer, character.Gx + 0.5, y, facing));
+                var behavior = NpcBehaviors.FromStudio(character.Behavior, out var dropped);
+                droppedPoints += dropped;
+                npcs.Add(new PlacedNpc(character.CharacterId!, layer, character.Gx + 0.5, y, facing, behavior));
             }
         }
         if (missing > 0)
@@ -86,6 +96,10 @@ public static partial class Npcs
         if (outside > 0)
         {
             warnings?.Add($"{sceneName}: {Count(outside, "character")} {(outside == 1 ? "is" : "are")} outside the world (rows 0 to -127) and {(outside == 1 ? "was" : "were")} left out.");
+        }
+        if (droppedPoints > 0)
+        {
+            warnings?.Add($"{sceneName}: {Count(droppedPoints, "patrol point")} {(droppedPoints == 1 ? "is" : "are")} outside the world and {(droppedPoints == 1 ? "was" : "were")} left out.");
         }
         if (tooMany > 0)
         {

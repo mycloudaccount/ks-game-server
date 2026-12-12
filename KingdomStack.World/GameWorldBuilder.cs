@@ -277,7 +277,7 @@ public static class GameWorldBuilder
             }
             var state = brick.TryGetProperty("state", out var value) ? value : default;
             var characterId = brick.TryGetProperty("definitionRef", out var definition) ? Text(definition, "id") : null;
-            characters.Add(new StudioCharacter(Text(placement, "layerId"), gx, gy, characterId ?? Text(state, "characterId"), Text(state, "direction")));
+            characters.Add(new StudioCharacter(Text(placement, "layerId"), gx, gy, characterId ?? Text(state, "characterId"), Text(state, "direction"), Behavior(state)));
         }
         return characters;
     }
@@ -294,7 +294,7 @@ public static class GameWorldBuilder
                 continue;
             }
             var payload = entity.TryGetProperty("payload", out var value) ? value : default;
-            characters.Add(new StudioCharacter(Text(entity, "layerId"), gx, gy, Text(payload, "characterId"), Text(payload, "direction")));
+            characters.Add(new StudioCharacter(Text(entity, "layerId"), gx, gy, Text(payload, "characterId"), Text(payload, "direction"), Behavior(payload)));
         }
         return characters;
     }
@@ -338,6 +338,12 @@ public static class GameWorldBuilder
     public static int DefaultSeed(string gameId, string sceneId) =>
         // Below 2^30, so the generator's seed + offset arithmetic never wraps.
         BitConverter.ToInt32(SHA256.HashData(Encoding.UTF8.GetBytes($"{gameId}/{sceneId}")), 0) & 0x3fffffff;
+
+    /// <summary>A character's NPC behaviour (payload.behavior), if present.</summary>
+    private static JsonElement? Behavior(JsonElement payload) =>
+        payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("behavior", out var behavior) && behavior.ValueKind == JsonValueKind.Object
+            ? behavior.Clone()
+            : null;
 
     /// <summary>The scene.generation object, if present and not null.</summary>
     private static JsonElement? Generation(JsonElement sceneBody) =>

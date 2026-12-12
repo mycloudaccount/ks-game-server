@@ -99,6 +99,8 @@ public static class WorldEndpoints
                     start = scene.Start is { } start ? new { x = start.X, y = start.Y } : null,
                     // Characters standing in the scene; their looks are in characters.
                     npcs = scene.Npcs?.Select(npc => new { id = npc.Id, character = npc.Character, layer = npc.Layer, x = npc.X, y = npc.Y, facing = npc.Facing, behavior = npc.Behavior }),
+                    // Enemies; how each looks and acts is in the enemy catalog (/api/assets/enemies/catalog.json).
+                    enemies = scene.Enemies?.Select(enemy => new { id = enemy.Id, enemy = enemy.Enemy, layer = enemy.Layer, x = enemy.X, y = enemy.Y, facing = enemy.Facing, movement = enemy.Movement }),
                 }),
                 characters = world.Characters?.Select(character => new { id = character.Id, name = character.Name, definition = character.Definition }),
                 chunkWidth = ChunkLayout.Width,

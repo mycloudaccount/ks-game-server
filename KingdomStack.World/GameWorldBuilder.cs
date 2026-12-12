@@ -183,6 +183,8 @@ public static class GameWorldBuilder
         var edits = new SceneEdits(PlacedTiles(scene, name, warnings), settings.Erased, settings.Suppressed);
         // The Scene Editor's preview passes no characters: NPCs don't change the terrain.
         var npcs = characters is null ? [] : Npcs.FromStudio(scene.Characters, characters, name, warnings);
+        // Enemies need nothing from the creator's library, but like NPCs they are left out of the preview.
+        var enemies = characters is null ? [] : Enemies.FromStudio(scene.Characters, name, warnings);
         return new SceneDefinition(
             Id: id,
             Name: name,
@@ -195,7 +197,8 @@ public static class GameWorldBuilder
             Stamps: settings.Stamps,
             Start: settings.Start,
             Decorations: settings.Decorations ?? BuiltInDecorations.Defaults,
-            Npcs: npcs.Count > 0 ? npcs : null);
+            Npcs: npcs.Count > 0 ? npcs : null,
+            Enemies: enemies.Count > 0 ? enemies : null);
     }
 
     /// <summary>

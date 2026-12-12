@@ -16,7 +16,11 @@ public sealed record PlacedNpc(
     int Facing,
     // How it moves and what it says. Left out for the defaults (stands, faces players, says nothing).
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    NpcBehavior? Behavior = null);
+    NpcBehavior? Behavior = null,
+    // The Studio brick's ID: stays the same across republishes, so a player's memory of talking to
+    // this NPC does too. Left out for older saves without one.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Id = null);
 
 /// <summary>
 /// The look of the characters a world's NPCs use: the creator's saved character (its Character Editor
@@ -26,7 +30,7 @@ public sealed record PlacedNpc(
 public sealed record WorldCharacter(string Id, string Name, JsonElement Definition);
 
 /// <summary>A character brick in a Studio scene, on Studio's grid (gy grows downward), with its raw NPC behaviour.</summary>
-public sealed record StudioCharacter(string? LayerId, int Gx, int Gy, string? CharacterId, string? Direction, JsonElement? Behavior = null);
+public sealed record StudioCharacter(string? LayerId, int Gx, int Gy, string? CharacterId, string? Direction, JsonElement? Behavior = null, string? Id = null);
 
 /// <summary>Turns a scene's placed characters into NPCs.</summary>
 public static partial class Npcs
@@ -82,7 +86,8 @@ public static partial class Npcs
                 var facing = string.Equals(character.Direction, "right", StringComparison.Ordinal) ? -1 : 1;
                 var behavior = NpcBehaviors.FromStudio(character.Behavior, out var dropped);
                 droppedPoints += dropped;
-                npcs.Add(new PlacedNpc(character.CharacterId!, layer, character.Gx + 0.5, y, facing, behavior));
+                var id = character.Id is { Length: > 0 and <= 64 } brickId && brickId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ? brickId : null;
+                npcs.Add(new PlacedNpc(character.CharacterId!, layer, character.Gx + 0.5, y, facing, behavior, id));
             }
         }
         if (missing > 0)

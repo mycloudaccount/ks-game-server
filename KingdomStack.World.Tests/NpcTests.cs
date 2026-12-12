@@ -37,7 +37,7 @@ public class NpcTests
         var game = Game(Brick("b1", Mary, 7, -40), Brick("b2", George, -3, -12, layer: "default", direction: "right"));
         var world = GameWorldBuilder.Build("npc-abc123", game, null, null, Library);
         Assert.Equal(
-            [new PlacedNpc(George, "background", -2.5, 12, -1), new PlacedNpc(Mary, "main", 7.5, 40, 1)],
+            [new PlacedNpc(George, "background", -2.5, 12, -1, Id: "b2"), new PlacedNpc(Mary, "main", 7.5, 40, 1, Id: "b1")],
             world.Scenes[0].Npcs);
         // In ID order.
         Assert.Equal([Mary, George], world.Characters!.Select(character => character.Id));

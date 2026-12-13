@@ -294,8 +294,8 @@ public static class WorldEndpoints
             return published is null ? Results.NotFound() : Results.Ok(ToStatus(published));
         });
 
-        // What a world's NPCs remember about the signed-in player (facts and talk counts from
-        // dialogue), so it follows them across devices. Empty before they have any.
+        // What a world remembers about the signed-in player (facts and talk counts from NPC dialogue,
+        // and their journal of encounters), so it follows them across devices. Empty before they have any.
         signedIn.MapGet("/{worldId}/memory", async (
             string worldId,
             HttpContext context,

@@ -1,29 +1,68 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
-
 namespace KingdomStack.World;
-
 /// <summary>
-/// What a world's NPCs remember about one player (saved to their account): facts (named true/false
-/// flags their dialogue set) and how many times they've talked to each NPC (by NPC ID).
+/// What a world remembers about one player (saved to their account): facts (named true/false flags
+/// their NPC dialogue set), how many times they've talked to each NPC (by NPC ID), and their journal
+/// of encounters, from which Explorer rebuilds the facts and talk counts. Facts and Talked are kept
+/// too, for pages from before the journal.
 /// </summary>
-public sealed record WorldMemoryDocument(IReadOnlyList<string> Facts, IReadOnlyDictionary<string, int> Talked)
+public sealed record WorldMemoryDocument(
+    IReadOnlyList<string> Facts,
+    IReadOnlyDictionary<string, int> Talked,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    WorldJournal? Journal = null)
 {
     public static readonly WorldMemoryDocument Empty = new([], new Dictionary<string, int>());
 }
-
-/// <summary>Reads a player's world memory from the browser, within limits.</summary>
+/// <summary>The journal: what was remembered before its entries (Base), then every entry in order.</summary>
+public sealed record WorldJournal(WorldJournalBase Base, IReadOnlyList<JournalEntry> Entries);
+/// <summary>Memory from before the journal, and old entries folded in when it grew too long.</summary>
+public sealed record WorldJournalBase(IReadOnlyList<string> Facts, IReadOnlyDictionary<string, int> Talked);
+/// <summary>
+/// One encounter: Kind "conversation" (Steps said and picked, Facts remembered or forgotten) or
+/// "enemy" (Attacked). At and EndedAt are milliseconds since 1970; X and Y are where the player
+/// stood in Scene when it started.
+/// </summary>
+public sealed record JournalEntry(
+    string Id,
+    string Kind,
+    double At,
+    string Scene,
+    string SceneName,
+    double X,
+    double Y,
+    JournalWho Who,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    double? EndedAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<JournalStep>? Steps = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<NpcFactEffect>? Facts = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    bool? Attacked = null);
+/// <summary>The NPC (its memory ID) or enemy (its placed ID) met, and its name.</summary>
+public sealed record JournalWho(string Id, string Name);
+/// <summary>A line the NPC said (By "npc") or a choice the player picked (By "player").</summary>
+public sealed record JournalStep(string By, string Text);
+/// <summary>Reads a player's world memory from the browser, within the same limits as Explorer (@ks/character JOURNAL_LIMITS).</summary>
 public static partial class WorldMemory
 {
     public const int MaxFacts = 500;
     public const int MaxNpcs = 500;
     public const int MaxTalkedCount = 9999;
-    /// <summary>The largest request accepted: well above what MaxFacts and MaxNpcs need.</summary>
-    public const int MaxBytes = 64 * 1024;
-
+    public const int MaxEntries = 500;
+    public const int MaxSteps = 120;
+    public const int MaxStepLength = 280;
+    public const int MaxEffects = 64;
+    public const int MaxNameLength = 40;
+    public const int MaxSceneNameLength = 80;
+    /// <summary>The largest request accepted (Explorer keeps the journal under about 900 KB).</summary>
+    public const int MaxBytes = 1024 * 1024;
     /// <summary>
     /// The memory from known fields only: valid fact names (deduplicated), NPC IDs with positive
-    /// counts (clamped). Null when the value isn't a memory object.
+    /// counts (clamped), and valid journal entries in time order. Null when the value isn't a memory object.
     /// </summary>
     public static WorldMemoryDocument? Read(JsonElement value)
     {
@@ -31,9 +70,79 @@ public static partial class WorldMemory
         {
             return null;
         }
-        var facts = (value.TryGetProperty("facts", out var rawFacts) && rawFacts.ValueKind == JsonValueKind.Array
-                ? rawFacts.EnumerateArray().ToList()
-                : [])
+        var (facts, talked) = ReadBase(value);
+        var journal = value.TryGetProperty("journal", out var rawJournal) && rawJournal.ValueKind == JsonValueKind.Object
+            ? ReadJournal(rawJournal)
+            : null;
+        return new WorldMemoryDocument(facts, talked, journal);
+    }
+    private static WorldJournal ReadJournal(JsonElement value)
+    {
+        var (facts, talked) = value.TryGetProperty("base", out var rawBase) && rawBase.ValueKind == JsonValueKind.Object
+            ? ReadBase(rawBase)
+            : ([], new Dictionary<string, int>());
+        var entries = new List<JournalEntry>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in Items(value, "entries"))
+        {
+            if (entries.Count >= MaxEntries)
+            {
+                break;
+            }
+            if (ReadEntry(raw) is { } entry && ids.Add(entry.Id))
+            {
+                entries.Add(entry);
+            }
+        }
+        return new WorldJournal(new WorldJournalBase(facts, talked), entries.OrderBy(entry => entry.At).ToList());
+    }
+    private static JournalEntry? ReadEntry(JsonElement raw)
+    {
+        if (raw.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        var id = Text(raw, "id");
+        var kind = Text(raw, "kind");
+        var scene = Text(raw, "scene");
+        var who = raw.TryGetProperty("who", out var rawWho) && rawWho.ValueKind == JsonValueKind.Object ? rawWho : default;
+        var whoId = who.ValueKind == JsonValueKind.Object ? Text(who, "id") : null;
+        if (id is null || !EntryId().IsMatch(id) || kind is not ("conversation" or "enemy") || scene is null || !SceneIds.IsValid(scene)
+            || whoId is null || !NpcKey().IsMatch(whoId) || Number(raw, "at") is not { } at || Number(raw, "x") is not { } x || Number(raw, "y") is not { } y)
+        {
+            return null;
+        }
+        var whoName = Clip(Text(who, "name"), MaxNameLength);
+        var entry = new JournalEntry(
+            id,
+            kind,
+            at,
+            scene,
+            Clip(Text(raw, "sceneName"), MaxSceneNameLength) is { Length: > 0 } sceneName ? sceneName : scene,
+            x,
+            y,
+            new JournalWho(whoId, whoName.Length > 0 ? whoName : "Someone"),
+            EndedAt: Number(raw, "endedAt"));
+        if (kind == "conversation")
+        {
+            var steps = Items(raw, "steps")
+                .Where(step => step.ValueKind == JsonValueKind.Object && Text(step, "by") is "npc" or "player")
+                .Take(MaxSteps)
+                .Select(step => new JournalStep(Text(step, "by")!, Clip(Text(step, "text"), MaxStepLength)))
+                .ToList();
+            var effects = Items(raw, "facts")
+                .Where(effect => effect.ValueKind == JsonValueKind.Object && Text(effect, "fact") is { } fact && FactName().IsMatch(fact)
+                    && effect.TryGetProperty("set", out var set) && set.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                .Take(MaxEffects)
+                .Select(effect => new NpcFactEffect(Text(effect, "fact")!, effect.GetProperty("set").GetBoolean()))
+                .ToList();
+            return entry with { Steps = steps, Facts = effects };
+        }
+        return entry with { Attacked = raw.TryGetProperty("attacked", out var attacked) && attacked.ValueKind == JsonValueKind.True };
+    }
+    private static (IReadOnlyList<string> Facts, IReadOnlyDictionary<string, int> Talked) ReadBase(JsonElement value)
+    {
+        var facts = Items(value, "facts")
             .Where(fact => fact.ValueKind == JsonValueKind.String)
             .Select(fact => fact.GetString()!)
             .Where(fact => FactName().IsMatch(fact))
@@ -55,14 +164,22 @@ public static partial class WorldMemory
                 }
             }
         }
-        return new WorldMemoryDocument(facts, talked);
+        return (facts, talked);
     }
-
+    private static IEnumerable<JsonElement> Items(JsonElement value, string name) =>
+        value.TryGetProperty(name, out var list) && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray() : [];
+    private static string? Text(JsonElement value, string name) =>
+        value.TryGetProperty(name, out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() : null;
+    private static double? Number(JsonElement value, string name) =>
+        value.TryGetProperty(name, out var number) && number.ValueKind == JsonValueKind.Number && number.TryGetDouble(out var result) && double.IsFinite(result) ? result : null;
+    private static string Clip(string? text, int max) => text is null ? "" : text.Length > max ? text[..max] : text;
     [GeneratedRegex("^[A-Za-z0-9_-]{1,32}$")]
     private static partial Regex FactName();
-
+    [GeneratedRegex("^[A-Za-z0-9_-]{1,40}$")]
+    private static partial Regex EntryId();
     /// <summary>
-    /// NPC IDs: a Studio brick ID, or for NPCs published without one, "scene:character:x:y".
+    /// NPC IDs: a Studio brick ID, or for NPCs published without one, "scene:character:x:y". Enemies
+    /// in the journal use their placed ID the same way.
     /// </summary>
     [GeneratedRegex("^[A-Za-z0-9:._-]{1,160}$")]
     private static partial Regex NpcKey();

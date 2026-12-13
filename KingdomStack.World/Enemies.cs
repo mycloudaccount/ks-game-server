@@ -18,7 +18,17 @@ public sealed record PlacedEnemy(
     NpcMovement? Movement = null,
     // The Studio brick's ID, which stays the same across republishes. Left out for older saves without one.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    string? Id = null);
+    string? Id = null,
+    // How it gets around when it can fly. Left out when it only walks.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    EnemyFlight? Flight = null);
+/// <summary>
+/// How an enemy that can fly gets around (Explorer uses it only when the enemy's catalog entry has
+/// flying clips). Mode "fly" or "walk" is how it starts and, without Switching, how it always goes.
+/// It flies Height tiles above the ground; over gaps it holds its height ("hold") or follows the
+/// ground down ("follow"). With Switching on a patrol, each point's Fly says whether it flies there.
+/// </summary>
+public sealed record EnemyFlight(string Mode, double Height, string OverGaps, bool Switching);
 /// <summary>
 /// Turns a scene's enemy bricks into enemies. Studio places an enemy as a character brick whose
 /// character ID is the enemy's catalog ID, so it gets the same placement, Settings and Movement tab.
@@ -57,10 +67,16 @@ public static partial class Enemies
             {
                 // As for NPCs: Studio's direction "right" shows the sprite mirrored, facing left.
                 var facing = string.Equals(brick.Direction, "right", StringComparison.Ordinal) ? -1 : 1;
-                var movement = NpcBehaviors.MovementFromStudio(brick.Behavior, out var dropped);
+                var flight = Flight(brick.Behavior);
+                var movement = NpcBehaviors.MovementFromStudio(brick.Behavior, out var dropped, readFly: flight?.Switching == true);
                 droppedPoints += dropped;
                 var id = brick.Id is { Length: > 0 and <= 64 } brickId && brickId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ? brickId : null;
-                enemies.Add(new PlacedEnemy(brick.CharacterId!, layer, brick.Gx + 0.5, y, facing, movement, id));
+                // Switching only means something on a patrol.
+                if (flight is { Switching: true } && movement?.Kind != "patrol")
+                {
+                    flight = flight.Mode == "fly" ? flight with { Switching = false } : null;
+                }
+                enemies.Add(new PlacedEnemy(brick.CharacterId!, layer, brick.Gx + 0.5, y, facing, movement, id, flight));
             }
         }
         if (otherLayer > 0)
@@ -80,6 +96,26 @@ public static partial class Enemies
             warnings?.Add($"{sceneName}: only the first {MaxPerScene} enemies are published; {tooMany} more {(tooMany == 1 ? "was" : "were")} left out.");
         }
         return enemies.OrderBy(enemy => enemy.X).ThenBy(enemy => enemy.Y).ToList();
+    }
+    public const double MinFlightHeight = 1;
+    public const double MaxFlightHeight = 8;
+    /// <summary>The flight setting from Studio (behavior.flight), or null when it only walks.</summary>
+    private static EnemyFlight? Flight(JsonElement? behavior)
+    {
+        if (behavior is not { ValueKind: JsonValueKind.Object } value || !value.TryGetProperty("flight", out var flight) || flight.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        var mode = flight.TryGetProperty("mode", out var rawMode) && rawMode.ValueKind == JsonValueKind.String && rawMode.GetString() == "fly" ? "fly" : "walk";
+        var switching = flight.TryGetProperty("switching", out var rawSwitching) && rawSwitching.ValueKind == JsonValueKind.True;
+        if (mode == "walk" && !switching)
+        {
+            return null;
+        }
+        var height = flight.TryGetProperty("height", out var rawHeight) && rawHeight.ValueKind == JsonValueKind.Number && rawHeight.TryGetDouble(out var number) && double.IsFinite(number) ? number : 2;
+        height = Math.Round(Math.Clamp(height, MinFlightHeight, MaxFlightHeight) * 2) / 2;
+        var overGaps = flight.TryGetProperty("overGaps", out var rawGaps) && rawGaps.ValueKind == JsonValueKind.String && rawGaps.GetString() == "follow" ? "follow" : "hold";
+        return new EnemyFlight(mode, height, overGaps, switching);
     }
     private static string Count(int count, string one, string many) => count == 1 ? $"1 {one}" : $"{count} {many}";
     [GeneratedRegex("^enemy-[a-z0-9]+(-[a-z0-9]+)*$")]

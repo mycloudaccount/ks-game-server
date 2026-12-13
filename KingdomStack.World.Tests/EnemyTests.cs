@@ -93,4 +93,34 @@ public class EnemyTests
         var world = GameWorldBuilder.Build("enemy-abc123", Game(Brick("e1", Imp, 1, -10)));
         Assert.Null(world.Scenes[0].Enemies);
     }
+    [Fact]
+    public void A_flying_enemy_publishes_its_flight()
+    {
+        var behavior = """{ "movement": { "kind": "wander", "range": 3 }, "flight": { "mode": "fly", "height": 2.7, "overGaps": "follow", "switching": true } }""";
+        var enemy = Assert.Single(GameWorldBuilder.Build("enemy-abc123", Game(Brick("e1", Imp, 7, -40, behavior: behavior)), null, null, NoCharacters).Scenes[0].Enemies!);
+        // Switching only means something on a patrol; the height is in half tiles.
+        Assert.Equal(new EnemyFlight("fly", 2.5, "follow", false), enemy.Flight);
+    }
+    [Fact]
+    public void Switching_keeps_which_patrol_points_are_flown_to()
+    {
+        var behavior = """
+            { "movement": { "kind": "patrol", "points": [ { "gx": 12, "gy": -40, "fly": true }, { "gx": 16, "gy": -40 } ] },
+              "flight": { "mode": "walk", "height": 20, "switching": true } }
+            """;
+        var enemy = Assert.Single(GameWorldBuilder.Build("enemy-abc123", Game(Brick("e1", Imp, 7, -40, behavior: behavior)), null, null, NoCharacters).Scenes[0].Enemies!);
+        Assert.Equal(new EnemyFlight("walk", Enemies.MaxFlightHeight, "hold", true), enemy.Flight);
+        Assert.Equal([new NpcRoutePoint(12.5, 40, true), new NpcRoutePoint(16.5, 40)], enemy.Movement!.Points);
+    }
+    [Fact]
+    public void A_walking_enemy_or_one_without_switching_has_no_flight_or_flown_points()
+    {
+        var walking = """{ "movement": { "kind": "patrol", "points": [ { "gx": 12, "gy": -40, "fly": true } ] }, "flight": { "mode": "walk", "height": 3 } }""";
+        var enemy = Assert.Single(GameWorldBuilder.Build("enemy-abc123", Game(Brick("e1", Imp, 7, -40, behavior: walking)), null, null, NoCharacters).Scenes[0].Enemies!);
+        Assert.Null(enemy.Flight);
+        Assert.Equal([new NpcRoutePoint(12.5, 40)], enemy.Movement!.Points);
+        var json = JsonSerializer.Serialize(enemy, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        Assert.DoesNotContain("flight", json);
+        Assert.DoesNotContain("fly", json);
+    }
 }

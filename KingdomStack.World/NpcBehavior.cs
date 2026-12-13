@@ -34,7 +34,15 @@ public sealed record NpcMovement(
     string? Route = null);
 
 /// <summary>A patrol stop in world coordinates: X the middle of its column, feet at row Y.</summary>
-public sealed record NpcRoutePoint(double X, int Y);
+/// <summary>
+/// A patrol stop in world coordinates: X the middle of its column, feet at row Y. Fly is set (true)
+/// only for enemies that switch between walking and flying, when they fly to this stop.
+/// </summary>
+public sealed record NpcRoutePoint(
+    double X,
+    int Y,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    bool? Fly = null);
 
 /// <summary>
 /// What the NPC says when a player talks to it, starting at Start (a line or a branch). Branches go
@@ -151,17 +159,17 @@ public static partial class NpcBehaviors
     /// Only the movement of a Studio behaviour (enemies have no dialogue), or null when it stands
     /// still. Patrol points outside the world are dropped and counted in <paramref name="droppedPoints"/>.
     /// </summary>
-    public static NpcMovement? MovementFromStudio(JsonElement? value, out int droppedPoints)
+    public static NpcMovement? MovementFromStudio(JsonElement? value, out int droppedPoints, bool readFly = false)
     {
         droppedPoints = 0;
         if (value is not { ValueKind: JsonValueKind.Object } behavior)
         {
             return null;
         }
-        var movement = Movement(behavior.TryGetProperty("movement", out var raw) ? raw : default, ref droppedPoints);
+        var movement = Movement(behavior.TryGetProperty("movement", out var raw) ? raw : default, ref droppedPoints, readFly);
         return movement.Kind == "stand" ? null : movement;
     }
-    private static NpcMovement Movement(JsonElement value, ref int droppedPoints)
+    private static NpcMovement Movement(JsonElement value, ref int droppedPoints, bool readFly = false)
     {
         var kind = Text(value, "kind");
         var speed = Math.Round(Math.Clamp(Number(value, "speed") ?? DefaultSpeed, MinSpeed, MaxSpeed), 2);
@@ -189,7 +197,8 @@ public static partial class NpcBehaviors
                 droppedPoints++;
                 continue;
             }
-            points.Add(new NpcRoutePoint(x + 0.5, y));
+            var fly = readFly && point.TryGetProperty("fly", out var flies) && flies.ValueKind == JsonValueKind.True ? true : (bool?)null;
+            points.Add(new NpcRoutePoint(x + 0.5, y, fly));
         }
         // A patrol without points stands still.
         return points.Count == 0

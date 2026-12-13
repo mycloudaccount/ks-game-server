@@ -38,13 +38,20 @@ public sealed record NpcRoutePoint(double X, int Y);
 
 /// <summary>
 /// What the NPC says when a player talks to it, starting at Start (a line or a branch). Branches go
-/// one way or the other on what the game remembers about the player.
+/// one way or the other on what the game remembers about the player. AfterFirst is what happens once
+/// the player has talked to it: "repeat" (from Start again), "line" (from ReturnTo) or "none" (it no
+/// longer offers to talk). Left out it means "none", or "repeat" when the dialogue checks how many
+/// times the player has talked (it already handles coming back).
 /// </summary>
 public sealed record NpcDialogue(
     string Start,
     IReadOnlyList<NpcDialogueLine> Lines,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<NpcDialogueBranch>? Branches = null);
+    IReadOnlyList<NpcDialogueBranch>? Branches = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? AfterFirst = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? ReturnTo = null);
 
 /// <summary>
 /// A line the NPC says: with choices the player picks one; without, Continue goes to Next or ends.
@@ -240,7 +247,14 @@ public static partial class NpcBehaviors
             .ToList();
         var linkedBranches = branches.Select(branch => branch with { WhenTrue = Keep(branch.WhenTrue), WhenFalse = Keep(branch.WhenFalse) }).ToList();
         var start = Keep(Text(value, "start")) ?? linked[0].Id;
-        return new NpcDialogue(start, linked, linkedBranches.Count > 0 ? linkedBranches : null);
+        // A return line that no longer exists means none (it stops offering to talk).
+        var afterFirst = Text(value, "afterFirst") is "repeat" or "line" or "none" ? Text(value, "afterFirst") : null;
+        var returnTo = afterFirst == "line" ? Keep(Text(value, "returnTo")) : null;
+        if (afterFirst == "line" && returnTo is null)
+        {
+            afterFirst = "none";
+        }
+        return new NpcDialogue(start, linked, linkedBranches.Count > 0 ? linkedBranches : null, afterFirst, returnTo);
     }
 
     /// <summary>Conditions with a valid fact name (or a talked count), or null when there are none.</summary>

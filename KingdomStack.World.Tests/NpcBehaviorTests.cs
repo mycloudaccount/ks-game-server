@@ -91,4 +91,21 @@ public class NpcBehaviorTests
         var plain = Publish("""{ "movement": { "kind": "stand" } }""");
         Assert.DoesNotContain("behavior", JsonSerializer.Serialize(plain, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
     }
+    [Theory]
+    [InlineData("\"repeat\"", null, "repeat", null)]
+    [InlineData("\"none\"", null, "none", null)]
+    [InlineData("\"line\"", "\"l2\"", "line", "l2")]
+    [InlineData("\"line\"", "\"gone\"", "none", null)]
+    [InlineData("\"sometimes\"", null, null, null)]
+    [InlineData(null, null, null, null)]
+    public void What_happens_after_the_first_conversation_is_published(string? afterFirst, string? returnTo, string? expected, string? expectedReturn)
+    {
+        var fields = (afterFirst is null ? "" : $", \"afterFirst\": {afterFirst}") + (returnTo is null ? "" : $", \"returnTo\": {returnTo}");
+        var npc = Publish($$"""
+            { "movement": { "kind": "stand" }, "facePlayers": true,
+              "dialogue": { "start": "l1", "lines": [ { "id": "l1", "text": "Hello!", "choices": [] }, { "id": "l2", "text": "Back again?", "choices": [] } ]{{fields}} } }
+            """);
+        Assert.Equal(expected, npc.Behavior!.Dialogue!.AfterFirst);
+        Assert.Equal(expectedReturn, npc.Behavior.Dialogue.ReturnTo);
+    }
 }

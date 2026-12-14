@@ -12,10 +12,15 @@ public sealed record WorldMemoryDocument(
     IReadOnlyList<string> Facts,
     IReadOnlyDictionary<string, int> Talked,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    WorldJournal? Journal = null)
+    WorldJournal? Journal = null,
+    // Where the player last stood, so coming back puts them there. Left out before they have one.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    WorldPlace? Place = null)
 {
     public static readonly WorldMemoryDocument Empty = new([], new Dictionary<string, int>());
 }
+/// <summary>Where the player last stood in a world: Scene, X (column, any fraction) and the row Y their feet were on.</summary>
+public sealed record WorldPlace(string Scene, double X, double Y);
 /// <summary>The journal: what was remembered before its entries (Base), then every entry in order.</summary>
 public sealed record WorldJournal(WorldJournalBase Base, IReadOnlyList<JournalEntry> Entries);
 /// <summary>Memory from before the journal, and old entries folded in when it grew too long.</summary>
@@ -74,7 +79,21 @@ public static partial class WorldMemory
         var journal = value.TryGetProperty("journal", out var rawJournal) && rawJournal.ValueKind == JsonValueKind.Object
             ? ReadJournal(rawJournal)
             : null;
-        return new WorldMemoryDocument(facts, talked, journal);
+        return new WorldMemoryDocument(facts, talked, journal, ReadPlace(value));
+    }
+    private static WorldPlace? ReadPlace(JsonElement value)
+    {
+        if (!value.TryGetProperty("place", out var place) || place.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        var scene = Text(place, "scene");
+        if (scene is null || !SceneIds.IsValid(scene) || Number(place, "x") is not { } x || Number(place, "y") is not { } y
+            || Math.Abs(x) > SceneGenerationSettings.MaxAbsX + 1 || y < 0 || y >= ChunkLayout.Height)
+        {
+            return null;
+        }
+        return new WorldPlace(scene, Math.Round(x, 2), Math.Round(y, 2));
     }
     private static WorldJournal ReadJournal(JsonElement value)
     {

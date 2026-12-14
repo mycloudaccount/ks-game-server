@@ -71,4 +71,15 @@ public class JournalTests
         Assert.Null(memory.Journal);
         Assert.DoesNotContain("journal", JsonSerializer.Serialize(memory, Web));
     }
+    [Theory]
+    [InlineData("""{ "scene": "overworld", "x": 265.256, "y": 41 }""", true)]
+    [InlineData("""{ "scene": "Bad Scene", "x": 1, "y": 41 }""", false)]
+    [InlineData("""{ "scene": "overworld", "x": 1, "y": 500 }""", false)]
+    [InlineData("""{ "scene": "overworld", "x": 1 }""", false)]
+    [InlineData("\"overworld\"", false)]
+    public void The_last_place_is_kept_when_it_is_in_the_world(string place, bool kept)
+    {
+        var memory = Read($$"""{ "facts": [], "talked": {}, "place": {{place}} }""")!;
+        Assert.Equal(kept ? new WorldPlace("overworld", 265.26, 41) : null, memory.Place);
+    }
 }

@@ -15,7 +15,10 @@ public sealed record WorldMemoryDocument(
     WorldJournal? Journal = null,
     // Where the player last stood, so coming back puts them there. Left out before they have one.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    WorldPlace? Place = null)
+    WorldPlace? Place = null,
+    // The milestone flag (its column) the player last reached in each scene. Left out before they reach one.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyDictionary<string, int>? Checkpoints = null)
 {
     public static readonly WorldMemoryDocument Empty = new([], new Dictionary<string, int>());
 }
@@ -46,7 +49,10 @@ public sealed record JournalEntry(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     IReadOnlyList<NpcFactEffect>? Facts = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    bool? Attacked = null);
+    bool? Attacked = null,
+    // Enemies: it defeated the player.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    bool? Defeated = null);
 /// <summary>The NPC (its memory ID) or enemy (its placed ID) met, and its name.</summary>
 public sealed record JournalWho(string Id, string Name);
 /// <summary>A line the NPC said (By "npc") or a choice the player picked (By "player").</summary>
@@ -79,7 +85,28 @@ public static partial class WorldMemory
         var journal = value.TryGetProperty("journal", out var rawJournal) && rawJournal.ValueKind == JsonValueKind.Object
             ? ReadJournal(rawJournal)
             : null;
-        return new WorldMemoryDocument(facts, talked, journal, ReadPlace(value));
+        return new WorldMemoryDocument(facts, talked, journal, ReadPlace(value), ReadCheckpoints(value));
+    }
+    public const int MaxCheckpointScenes = 200;
+    private static IReadOnlyDictionary<string, int>? ReadCheckpoints(JsonElement value)
+    {
+        if (!value.TryGetProperty("checkpoints", out var raw) || raw.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        var checkpoints = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var entry in raw.EnumerateObject())
+        {
+            if (checkpoints.Count >= MaxCheckpointScenes)
+            {
+                break;
+            }
+            if (SceneIds.IsValid(entry.Name) && entry.Value.ValueKind == JsonValueKind.Number && entry.Value.TryGetInt32(out var x) && Math.Abs((long)x) <= SceneGenerationSettings.MaxAbsX)
+            {
+                checkpoints[entry.Name] = x;
+            }
+        }
+        return checkpoints.Count > 0 ? checkpoints : null;
     }
     private static WorldPlace? ReadPlace(JsonElement value) =>
         value.TryGetProperty("place", out var place) ? ReadPlaceOnly(place) : null;
@@ -160,7 +187,11 @@ public static partial class WorldMemory
                 .ToList();
             return entry with { Steps = steps, Facts = effects };
         }
-        return entry with { Attacked = raw.TryGetProperty("attacked", out var attacked) && attacked.ValueKind == JsonValueKind.True };
+        return entry with
+        {
+            Attacked = raw.TryGetProperty("attacked", out var attacked) && attacked.ValueKind == JsonValueKind.True,
+            Defeated = raw.TryGetProperty("defeated", out var defeated) && defeated.ValueKind == JsonValueKind.True ? true : null,
+        };
     }
     private static (IReadOnlyList<string> Facts, IReadOnlyDictionary<string, int> Talked) ReadBase(JsonElement value)
     {

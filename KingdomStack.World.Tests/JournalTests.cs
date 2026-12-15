@@ -82,4 +82,15 @@ public class JournalTests
         var memory = Read($$"""{ "facts": [], "talked": {}, "place": {{place}} }""")!;
         Assert.Equal(kept ? new WorldPlace("overworld", 265.26, 41) : null, memory.Place);
     }
+    [Fact]
+    public void A_place_on_its_own_is_read_and_kept_with_the_rest_of_the_memory()
+    {
+        var place = WorldMemory.ReadPlaceOnly(JsonDocument.Parse("""{ "scene": "overworld", "x": 12.346, "y": 40 }""").RootElement);
+        Assert.Equal(new WorldPlace("overworld", 12.35, 40), place);
+        Assert.Null(WorldMemory.ReadPlaceOnly(JsonDocument.Parse("""{ "scene": "overworld" }""").RootElement));
+        var memory = Read(Sample)! with { Place = place };
+        var again = WorldMemory.Read(JsonDocument.Parse(JsonSerializer.Serialize(memory, Web)).RootElement)!;
+        Assert.Equal(place, again.Place);
+        Assert.Equal(2, again.Journal!.Entries.Count);
+    }
 }

@@ -369,6 +369,57 @@ public static class WorldEndpoints
             return Results.NoContent();
         });
 
+        // Only where the player stands ({ scene, x, y }), so saving it doesn't send the whole journal.
+        signedIn.MapPut("/{worldId}/memory/place", async (
+            string worldId,
+            HttpContext context,
+            IUserContextProvider users,
+            AzureBlobProxyService storage,
+            CancellationToken cancellationToken) =>
+        {
+            if (!SceneIds.IsValid(worldId))
+            {
+                return Results.BadRequest(new { message = "That isn't a world ID." });
+            }
+            if (context.Request.ContentLength is > 1024)
+            {
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+            StorageUserContext user;
+            try
+            {
+                user = await users.GetUserContextAsync(cancellationToken);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return Results.Unauthorized();
+            }
+            WorldPlace? place;
+            try
+            {
+                using var reader = new StreamReader(context.Request.Body);
+                var text = await reader.ReadToEndAsync(cancellationToken);
+                if (text.Length > 1024)
+                {
+                    return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+                }
+                using var document = JsonDocument.Parse(text);
+                place = WorldMemory.ReadPlaceOnly(document.RootElement);
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { message = "The place must be JSON." });
+            }
+            if (place is null)
+            {
+                return Results.BadRequest(new { message = "The place must be { scene, x, y } inside the world." });
+            }
+            var stored = await storage.GetUserWorldMemoryAsync(user.ScopeKey, worldId, cancellationToken);
+            var memory = (stored is { } value ? WorldMemory.Read(value) : null) ?? WorldMemoryDocument.Empty;
+            await storage.SaveUserWorldMemoryAsync(user.ScopeKey, worldId, JsonSerializer.Serialize(memory with { Place = place }, MemoryJson), cancellationToken);
+            return Results.NoContent();
+        });
+
         signedIn.MapDelete("/{worldId}", async (
             string worldId,
             IUserContextProvider users,

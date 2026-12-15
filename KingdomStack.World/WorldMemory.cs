@@ -81,9 +81,12 @@ public static partial class WorldMemory
             : null;
         return new WorldMemoryDocument(facts, talked, journal, ReadPlace(value));
     }
-    private static WorldPlace? ReadPlace(JsonElement value)
+    private static WorldPlace? ReadPlace(JsonElement value) =>
+        value.TryGetProperty("place", out var place) ? ReadPlaceOnly(place) : null;
+    /// <summary>A place on its own ({ scene, x, y }), or null when it isn't one inside the world.</summary>
+    public static WorldPlace? ReadPlaceOnly(JsonElement place)
     {
-        if (!value.TryGetProperty("place", out var place) || place.ValueKind != JsonValueKind.Object)
+        if (place.ValueKind != JsonValueKind.Object)
         {
             return null;
         }

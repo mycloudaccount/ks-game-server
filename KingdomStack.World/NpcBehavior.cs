@@ -72,7 +72,10 @@ public sealed record NpcDialogueLine(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     string? Next = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<NpcFactEffect>? Effects = null);
+    IReadOnlyList<NpcFactEffect>? Effects = null,
+    // What the NPC does as it says the line: "nod", "shake", "wave", "clap" or "look". Left out: it talks as usual.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Gesture = null);
 
 /// <summary>
 /// A reply the player can pick; without a Target it ends the conversation. Offered only when all of
@@ -228,7 +231,8 @@ public static partial class NpcBehaviors
                     Conditions(choice, "showIf"),
                     Effects(choice)))
                 .ToList();
-            lines.Add(new NpcDialogueLine(id, Limit(Text(line, "text"), MaxLineLength), choices, Text(line, "next"), Effects(line)));
+            var gesture = Text(line, "gesture") is "nod" or "shake" or "wave" or "clap" or "look" ? Text(line, "gesture") : null;
+            lines.Add(new NpcDialogueLine(id, Limit(Text(line, "text"), MaxLineLength), choices, Text(line, "next"), Effects(line), gesture));
         }
         if (lines.Count == 0)
         {

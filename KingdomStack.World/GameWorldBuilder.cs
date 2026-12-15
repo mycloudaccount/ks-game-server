@@ -198,7 +198,8 @@ public static class GameWorldBuilder
             Start: settings.Start,
             Decorations: settings.Decorations ?? BuiltInDecorations.Defaults,
             Npcs: npcs.Count > 0 ? npcs : null,
-            Enemies: enemies.Count > 0 ? enemies : null);
+            Enemies: enemies.Count > 0 ? enemies : null,
+            Checkpoints: settings.Checkpoints);
     }
 
     /// <summary>

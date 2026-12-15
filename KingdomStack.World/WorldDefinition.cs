@@ -62,7 +62,10 @@ public sealed record SceneDefinition(
     IReadOnlyList<PlacedNpc>? Npcs = null,
     // Enemies placed in Studio (catalog IDs like "enemy-imp"). Left out when there are none.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<PlacedEnemy>? Enemies = null);
+    IReadOnlyList<PlacedEnemy>? Enemies = null,
+    // Milestone flags: where players come back after being defeated, once they've reached one. Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<PlayerStart>? Checkpoints = null);
 
 /// <summary>
 /// Where players appear in a scene: world column X, dropping from row Y (or from the top of the scene)

@@ -17,9 +17,11 @@ public sealed record SceneGenerationSettings(
     IReadOnlyList<SuppressedStamp>? Suppressed = null,
     IReadOnlyList<LibraryStamp>? Stamps = null,
     PlayerStart? Start = null,
-    IReadOnlyList<DecorationRule>? Decorations = null)
+    IReadOnlyList<DecorationRule>? Decorations = null,
+    IReadOnlyList<PlayerStart>? Checkpoints = null)
 {
     public const int MaxSeed = 0x3fffffff;
+    public const int MaxCheckpoints = 32;
     public const int MaxRules = 20;
     public const int MaxAbsX = 640_000;
     public const int MaxSpacing = 10_000;
@@ -225,6 +227,33 @@ public sealed record SceneGenerationSettings(
             start = new PlayerStart(s.X!.Value, s.Y);
         }
 
+        // Milestone flags: where defeated players come back once they've reached one. One per column.
+        List<PlayerStart>? checkpoints = null;
+        if (input.Checkpoints is { Count: > 0 } inputCheckpoints)
+        {
+            if (inputCheckpoints.Count > MaxCheckpoints)
+            {
+                Fail($"a scene can have at most {MaxCheckpoints} milestone flags.");
+            }
+            var columns = new HashSet<int>();
+            checkpoints = [];
+            foreach (var c in inputCheckpoints)
+            {
+                if (c.X is not { } checkpointX || Math.Abs((long)checkpointX) > MaxAbsX)
+                {
+                    Fail($"a milestone flag needs a column within {MaxAbsX:N0} tiles of the middle.");
+                }
+                if (c.Y is { } checkpointY && checkpointY is < 0 or >= ChunkLayout.Height)
+                {
+                    Fail($"milestone flags must be inside the world (rows 0 to -{ChunkLayout.Height - 1} in Studio).");
+                }
+                if (columns.Add(c.X!.Value))
+                {
+                    checkpoints.Add(new PlayerStart(c.X!.Value, c.Y));
+                }
+            }
+            checkpoints.Sort((a, b) => a.X.CompareTo(b.X));
+        }
         // Decorations: absent means the defaults; an empty list turns them off.
         List<DecorationRule>? decorations = null;
         if (input.Decorations is { } inputDecorations)
@@ -267,7 +296,7 @@ public sealed record SceneGenerationSettings(
             }
         }
 
-        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library, start, decorations);
+        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library, start, decorations, checkpoints);
     }
 
     private sealed record Input(
@@ -278,7 +307,8 @@ public sealed record SceneGenerationSettings(
         Dictionary<string, List<int[]>?>? Erased,
         List<SuppressedInput>? Suppressed,
         StartInput? Start,
-        List<DecorationInput>? Decorations);
+        List<DecorationInput>? Decorations,
+        List<StartInput>? Checkpoints = null);
 
     private sealed record DecorationInput(string? Decoration, double? Chance, int? Spacing, double? ZMin, double? ZMax, double? ScaleMin, double? ScaleMax, bool? OnGround, int? ClusterMax);
 

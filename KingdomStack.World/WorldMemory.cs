@@ -52,7 +52,10 @@ public sealed record JournalEntry(
     bool? Attacked = null,
     // Enemies: it defeated the player.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    bool? Defeated = null);
+    bool? Defeated = null,
+    // Enemies: the player defeated it.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    bool? Won = null);
 /// <summary>The NPC (its memory ID) or enemy (its placed ID) met, and its name.</summary>
 public sealed record JournalWho(string Id, string Name);
 /// <summary>A line the NPC said (By "npc") or a choice the player picked (By "player").</summary>
@@ -191,6 +194,7 @@ public static partial class WorldMemory
         {
             Attacked = raw.TryGetProperty("attacked", out var attacked) && attacked.ValueKind == JsonValueKind.True,
             Defeated = raw.TryGetProperty("defeated", out var defeated) && defeated.ValueKind == JsonValueKind.True ? true : null,
+            Won = raw.TryGetProperty("won", out var won) && won.ValueKind == JsonValueKind.True ? true : null,
         };
     }
     private static (IReadOnlyList<string> Facts, IReadOnlyDictionary<string, int> Talked) ReadBase(JsonElement value)

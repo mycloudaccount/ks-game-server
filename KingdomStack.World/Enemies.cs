@@ -21,7 +21,18 @@ public sealed record PlacedEnemy(
     string? Id = null,
     // How it gets around when it can fly. Left out when it only walks.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    EnemyFlight? Flight = null);
+    EnemyFlight? Flight = null,
+    // Whether it comes back after a player defeats it. Left out: it never does.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    EnemyRespawn? Respawn = null);
+/// <summary>
+/// When a defeated enemy comes back for the player who defeated it: Mode "after" (Seconds later) or
+/// "return" (when they come back to the scene). Not set means never.
+/// </summary>
+public sealed record EnemyRespawn(
+    string Mode,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    int? Seconds = null);
 /// <summary>
 /// How an enemy that can fly gets around (Explorer uses it only when the enemy's catalog entry has
 /// flying clips). Mode "fly" or "walk" is how it starts and, without Switching, how it always goes.
@@ -76,7 +87,7 @@ public static partial class Enemies
                 {
                     flight = flight.Mode == "fly" ? flight with { Switching = false } : null;
                 }
-                enemies.Add(new PlacedEnemy(brick.CharacterId!, layer, brick.Gx + 0.5, y, facing, movement, id, flight));
+                enemies.Add(new PlacedEnemy(brick.CharacterId!, layer, brick.Gx + 0.5, y, facing, movement, id, flight, Respawn(brick.Behavior)));
             }
         }
         if (otherLayer > 0)
@@ -96,6 +107,27 @@ public static partial class Enemies
             warnings?.Add($"{sceneName}: only the first {MaxPerScene} enemies are published; {tooMany} more {(tooMany == 1 ? "was" : "were")} left out.");
         }
         return enemies.OrderBy(enemy => enemy.X).ThenBy(enemy => enemy.Y).ToList();
+    }
+    public const int MinRespawnSeconds = 10;
+    public const int MaxRespawnSeconds = 3600;
+    /// <summary>The respawn setting from Studio (behavior.respawn), or null when it never comes back.</summary>
+    private static EnemyRespawn? Respawn(JsonElement? behavior)
+    {
+        if (behavior is not { ValueKind: JsonValueKind.Object } value || !value.TryGetProperty("respawn", out var respawn) || respawn.ValueKind != JsonValueKind.Object
+            || !respawn.TryGetProperty("mode", out var rawMode) || rawMode.ValueKind != JsonValueKind.String)
+        {
+            return null;
+        }
+        switch (rawMode.GetString())
+        {
+            case "return":
+                return new EnemyRespawn("return");
+            case "after":
+                var seconds = respawn.TryGetProperty("seconds", out var rawSeconds) && rawSeconds.ValueKind == JsonValueKind.Number && rawSeconds.TryGetDouble(out var number) && double.IsFinite(number) ? (int)Math.Round(number) : 120;
+                return new EnemyRespawn("after", Math.Clamp(seconds, MinRespawnSeconds, MaxRespawnSeconds));
+            default:
+                return null;
+        }
     }
     public const double MinFlightHeight = 1;
     public const double MaxFlightHeight = 8;

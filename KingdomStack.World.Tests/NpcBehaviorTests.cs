@@ -44,6 +44,18 @@ public class NpcBehaviorTests
         Assert.False(npc.Behavior.FacePlayers);
     }
 
+    [Theory]
+    [InlineData("clip", "clip")]
+    [InlineData("step", null)]
+    [InlineData("spin", null)]
+    public void How_it_turns_is_published_only_when_it_plays_the_turn_animation(string turn, string? expected)
+    {
+        var npc = Publish($$"""{ "movement": { "kind": "wander" }, "turn": "{{turn}}" }""");
+        Assert.Equal(expected, npc.Behavior!.Turn);
+        // Standing still with the turn animation still publishes it, so facing a player uses the clip.
+        Assert.Equal(expected, Publish($$"""{ "movement": { "kind": "stand" }, "turn": "{{turn}}" }""").Behavior?.Turn);
+    }
+
     [Fact]
     public void The_defaults_publish_no_behaviour()
     {

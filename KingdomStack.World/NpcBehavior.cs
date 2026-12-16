@@ -7,13 +7,16 @@ namespace KingdomStack.World;
 /// <summary>
 /// How an NPC behaves (Studio's NPC Behavior dialog): how it moves, whether it turns to face a player
 /// who comes near, and what it says. Null on a <see cref="PlacedNpc"/> means the defaults: it stands
-/// still, faces nearby players and says nothing.
+/// still, faces nearby players and says nothing. Turn is how it turns round: left out it steps round
+/// (walks on the spot as it turns smoothly, the turn added to any pause); "clip" plays the turn animation.
 /// </summary>
 public sealed record NpcBehavior(
     NpcMovement Movement,
     bool FacePlayers,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    NpcDialogue? Dialogue = null);
+    NpcDialogue? Dialogue = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Turn = null);
 
 /// <summary>
 /// Kind is "stand", "wander" (to random spots within Range tiles either side of where it was placed)
@@ -151,11 +154,12 @@ public static partial class NpcBehaviors
         var movement = Movement(behavior.TryGetProperty("movement", out var raw) ? raw : default, ref droppedPoints);
         var facePlayers = !(behavior.TryGetProperty("facePlayers", out var face) && face.ValueKind == JsonValueKind.False);
         var dialogue = Dialogue(behavior.TryGetProperty("dialogue", out var rawDialogue) ? rawDialogue : default);
-        if (movement.Kind == "stand" && facePlayers && dialogue is null)
+        string? turn = Text(behavior, "turn") == "clip" ? "clip" : null;
+        if (movement.Kind == "stand" && facePlayers && dialogue is null && turn is null)
         {
             return null;
         }
-        return new NpcBehavior(movement, facePlayers, dialogue);
+        return new NpcBehavior(movement, facePlayers, dialogue, turn);
     }
 
     /// <summary>

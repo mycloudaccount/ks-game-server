@@ -103,6 +103,8 @@ export class KingdomStackApiStack extends cdk.Stack {
     // Published worlds (records and immutable definitions) live in the data bucket under worlds/.
     // The function already has read/write access to that bucket.
     fn.addEnvironment("Worlds__BucketName", props.bucketName);
+    // Nakama is shared by the stages; the API says which one a session is for, so rooms stay apart.
+    fn.addEnvironment("Nakama__Stage", props.stage);
 
     // Settings and secrets (Cognito client secret) loaded at startup.
     fn.addToRolePolicy(

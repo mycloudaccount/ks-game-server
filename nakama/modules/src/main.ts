@@ -19,6 +19,11 @@ const MATCH_MODULE = "ks_positions";
 const DEFAULT_MATCH_LABEL = "experiment-2";
 /** World and scene IDs: lowercase letters, digits and hyphens, as in world definitions. */
 const ROOM_ID_PATTERN = /^[a-z0-9-]{1,64}$/;
+/**
+ * The stage a session was issued for ("dev" or "prod"). Stages share this Nakama server, so rooms are
+ * labelled with it and a dev player and a prod player never meet, even in a world with the same ID.
+ */
+const STAGE_PATTERN = /^[a-z0-9-]{1,16}$/;
 const TICK_RATE = 15;
 const MAX_PLAYERS = 16;
 const EMPTY_TICKS_BEFORE_CLOSE = TICK_RATE * 60;
@@ -101,7 +106,11 @@ function rpcError(message: string, code: nkruntime.Codes): nkruntime.Error {
   return { message, code };
 }
 
-/** Server-only: called by ASP.NET with the runtime http_key. Payload: { sub, displayName? }. */
+/**
+ * Server-only: called by ASP.NET with the runtime http_key. Payload: { sub, displayName?, stage? }.
+ * The stage goes into the session token as a session variable. The token is signed, so the client
+ * cannot change it, and find_match reads it back from the context.
+ */
 function rpcIssueSession(
   ctx: nkruntime.Context,
   logger: nkruntime.Logger,
@@ -115,7 +124,7 @@ function rpcIssueSession(
       nkruntime.Codes.PERMISSION_DENIED,
     );
   }
-  let request: { sub?: unknown; displayName?: unknown };
+  let request: { sub?: unknown; displayName?: unknown; stage?: unknown };
   try {
     request = JSON.parse(payload || "{}");
   } catch (_error) {
@@ -133,6 +142,11 @@ function rpcIssueSession(
       ? request.displayName.slice(0, 64)
       : "";
 
+  // No stage (null or left out) keeps the old behaviour: rooms without a stage prefix.
+  const stage = typeof request.stage === "string" ? request.stage : "";
+  if (stage && !STAGE_PATTERN.test(stage)) {
+    throw rpcError("stage is invalid", nkruntime.Codes.INVALID_ARGUMENT);
+  }
   const account = nk.authenticateCustom(sub, undefined, true);
   if (displayName) {
     nk.accountUpdateId(account.userId, null, displayName);
@@ -142,6 +156,7 @@ function rpcIssueSession(
     account.userId,
     account.username,
     exp,
+    stage ? { stage } : undefined,
   );
   if (account.created) {
     logger.info(
@@ -187,10 +202,15 @@ function rpcFindMatch(
     }
     label = world + "/" + scene;
   }
+  // Rooms belong to the stage the session was issued for ("prod/world/scene").
+  const stage = ctx.vars && typeof ctx.vars.stage === "string" ? ctx.vars.stage : "";
+  if (stage && STAGE_PATTERN.test(stage)) {
+    label = stage + "/" + label;
+  }
   return JSON.stringify({ matchId: roomMatch(nk, label) });
 }
 
-/** Storage collection mapping a room label ("world/scene") to its running match. Server-only. */
+/** Storage collection mapping a room label ("stage/world/scene") to its running match. Server-only. */
 const ROOMS_COLLECTION = "rooms";
 /** Storage records owned by the server use the system user. */
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000000";

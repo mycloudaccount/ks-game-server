@@ -23,6 +23,12 @@ public sealed class NakamaOptions
     /// <summary>Nakama's client server_key. Not secret: game clients embed it.</summary>
     public string ServerKey { get; set; } = string.Empty;
 
+    /// <summary>
+    /// "dev" or "prod" (set by the CDK stack). Sent with every session so Nakama keeps each stage's
+    /// rooms apart; they share one Nakama server. Left empty, rooms have no stage prefix.
+    /// </summary>
+    public string Stage { get; set; } = string.Empty;
+
     public bool IsConfigured =>
         Uri.TryCreate(BaseUrl, UriKind.Absolute, out _) && !string.IsNullOrWhiteSpace(HttpKey);
 }
@@ -56,7 +62,7 @@ public sealed class NakamaSessionIssuer(HttpClient httpClient, IOptions<NakamaOp
 
         using var response = await httpClient.PostAsJsonAsync(
             rpcUri,
-            new { sub, displayName },
+            new { sub, displayName, stage = string.IsNullOrWhiteSpace(settings.Stage) ? null : settings.Stage.Trim().ToLowerInvariant() },
             JsonOptions,
             cancellationToken);
         if (!response.IsSuccessStatusCode)

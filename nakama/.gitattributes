@@ -1,0 +1,4 @@
+# Files that run on the Linux server must keep LF line endings.
+*.sh text eol=lf
+*.yml text eol=lf
+Caddyfile text eol=lf

@@ -6,7 +6,6 @@ $endpoints = @(
     '/api/auth/dev-session',
     '/api/assets/tiles/list',
     '/api/assets/tiles/bundle',
-    '/api/assets/characters/list',
     '/api/assets/sounds/list',
     '/api/assets/character-source-packs/list',
     '/api/games',

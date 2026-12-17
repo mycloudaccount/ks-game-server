@@ -26,3 +26,5 @@ obj/
 artifacts/
 node_modules/
 cdk.out/
+# Nakama module build output (built by deploy-nakama.ps1)
+nakama/modules/build/

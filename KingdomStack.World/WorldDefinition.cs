@@ -1,0 +1,129 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace KingdomStack.World;
+
+/// <summary>
+/// A published world (architecture D14): a set of scenes plus the versions that decide their terrain.
+/// Chunks are a pure function of the definition and the chunk coordinate (D2), so
+/// <see cref="VersionHash"/> goes into chunk URLs: changing anything gives new URLs, and a cached chunk
+/// is never stale.
+/// </summary>
+public sealed record WorldDefinition(
+    string Id,
+    string Name,
+    string GeneratorVersion,
+    string ManifestVersion,
+    string StartingScene,
+    IReadOnlyList<SceneDefinition> Scenes,
+    // The looks of the characters the scenes' NPCs use (step 6). Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<WorldCharacter>? Characters = null)
+{
+    private static readonly JsonSerializerOptions CanonicalJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
+    /// <summary>
+    /// First 16 hex characters of SHA-256 over the definition as JSON. System.Text.Json writes record
+    /// properties in declaration order and lists in order, so the same definition always gives the
+    /// same bytes.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string VersionHash => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this, CanonicalJson)))[..16];
+
+    public SceneDefinition? FindScene(string sceneId) =>
+        Scenes.FirstOrDefault(scene => string.Equals(scene.Id, sceneId, StringComparison.Ordinal));
+}
+
+/// <summary>
+/// One area of a world, like an overworld (D14). Endless horizontally with a fixed height (D15).
+/// </summary>
+public sealed record SceneDefinition(
+    string Id,
+    string Name,
+    int Seed,
+    string Biome,
+    IntendedArea? IntendedArea,
+    IReadOnlyList<StampRule> Rules,
+    IReadOnlyList<HandPlacedStamp> HandPlaced,
+    // Left out of the JSON when there are no edits, so worlds without edits keep their version hash.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    SceneEdits? Edits = null,
+    // Phase 4d: Studio stack stamps the rules place. Left out when there are none, like Edits.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<LibraryStamp>? Stamps = null,
+    // Where players appear. Left out when not set: column 8, on the highest Main-layer ground.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    PlayerStart? Start = null,
+    // Decorations scattered along the ground (grass, shrubs, trees). Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<DecorationRule>? Decorations = null,
+    // Characters placed in Studio, standing in the scene (step 6). Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<PlacedNpc>? Npcs = null,
+    // Enemies placed in Studio (catalog IDs like "enemy-imp"). Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<PlacedEnemy>? Enemies = null,
+    // Milestone flags: where players come back after being defeated, once they've reached one. Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<PlayerStart>? Checkpoints = null);
+
+/// <summary>
+/// Where players appear in a scene: world column X, dropping from row Y (or from the top of the scene)
+/// onto the first solid Main-layer tile below it.
+/// </summary>
+public sealed record PlayerStart(int X, int? Y);
+
+/// <summary>
+/// The part of a scene the creator intends players to stay in (D15). Global tile x from StartX
+/// (inclusive) to EndX (exclusive). Past either side the edge value rises from 0 to 1 over FadeWidth
+/// tiles. Scenes without one are fully open.
+/// </summary>
+public sealed record IntendedArea(int StartX, int EndX, int FadeWidth);
+
+/// <summary>A stamp placed by hand in the Scene Editor (pass 3): exact position, no rules.</summary>
+public sealed record HandPlacedStamp(string Stamp, int X);
+
+/// <summary>Worlds the server knows about. A world registry (architecture section 4) replaces this later.</summary>
+public static class Worlds
+{
+    /// <summary>
+    /// The experiment world. The overworld uses seed 1337, which matches the phone-rendering page's
+    /// local terrain; the valley tests an intended area with soft edges and a reappearing portal.
+    /// </summary>
+    public static readonly WorldDefinition ForgottenKingdom = new(
+        Id: "forgotten-kingdom",
+        Name: "Forgotten Kingdom",
+        GeneratorVersion: SceneGenerator.Version,
+        ManifestVersion: "experiment-1",
+        StartingScene: "overworld",
+        Scenes:
+        [
+            new SceneDefinition(
+                Id: "overworld",
+                Name: "Overworld",
+                Seed: 1337,
+                Biome: "forest",
+                IntendedArea: null,
+                Rules: [TestStamps.BridgeRule, TestStamps.TreeRule],
+                HandPlaced: [],
+                Decorations: BuiltInDecorations.Defaults),
+            new SceneDefinition(
+                Id: "valley",
+                Name: "Misty Valley",
+                Seed: 2024,
+                Biome: "forest",
+                // 8 chunks wide around the start; fog fully in 4 chunks past either side.
+                IntendedArea: new IntendedArea(StartX: -4 * ChunkLayout.Width, EndX: 4 * ChunkLayout.Width, FadeWidth: 4 * ChunkLayout.Width),
+                Rules: [TestStamps.BridgeRule, TestStamps.TreeRule, TestStamps.PortalRule],
+                HandPlaced: [new HandPlacedStamp(TestStamps.TreeId, 40)],
+                Decorations: BuiltInDecorations.Defaults),
+        ]);
+
+    public static IReadOnlyList<WorldDefinition> All { get; } = [ForgottenKingdom];
+
+    public static WorldDefinition? FindById(string id) =>
+        All.FirstOrDefault(world => string.Equals(world.Id, id, StringComparison.Ordinal));
+
+    public static WorldDefinition? FindByVersionHash(string hash) =>
+        All.FirstOrDefault(world => string.Equals(world.VersionHash, hash, StringComparison.Ordinal));
+}

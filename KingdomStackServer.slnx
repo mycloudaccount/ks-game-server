@@ -1,3 +1,5 @@
 <Solution>
+  <Project Path="KingdomStack.World.Tests/KingdomStack.World.Tests.csproj" />
+  <Project Path="KingdomStack.World/KingdomStack.World.csproj" />
   <Project Path="KingdomStackServer.Api/KingdomStackServer.Api.csproj" />
 </Solution>

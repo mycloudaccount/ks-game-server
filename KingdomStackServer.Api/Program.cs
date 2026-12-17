@@ -5,7 +5,9 @@ using Microsoft.AspNetCore.DataProtection;
 using KingdomStackServer.Api;
 using KingdomStackServer.Api.Auth;
 using KingdomStackServer.Api.Hosting;
+using KingdomStackServer.Api.Realtime;
 using KingdomStackServer.Api.Storage;
+using KingdomStackServer.Api.Chunks;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -73,6 +75,8 @@ else
 }
 
 builder.Services.AddSingleton<AzureBlobProxyService>();
+builder.AddNakamaSessions();
+builder.AddWorlds();
 builder.Services.AddControllers(options => options.Filters.Add<AssetFileResultFilter>());
 builder.Services.AddSwaggerGen();
 builder.Services.AddCors(options =>
@@ -136,10 +140,15 @@ if (app.Environment.IsDevelopment())
 }
 
 var controllers = app.MapControllers();
+var realtimeSession = app.MapNakamaSessionEndpoint();
+// World info and chunks of public worlds are open, so CloudFront can cache chunks for everyone.
+var worldPublishing = app.MapWorldEndpoints();
 if (useCognito)
 {
     // Every data and asset route requires a signed-in user; only /api/auth/* and "/" are open.
     controllers.RequireAuthorization();
+    realtimeSession.RequireAuthorization();
+    worldPublishing.RequireAuthorization();
 }
 
 app.MapGet("/", () => Results.Ok(new

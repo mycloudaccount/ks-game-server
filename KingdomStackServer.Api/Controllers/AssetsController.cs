@@ -45,28 +45,6 @@ public class AssetsController : ControllerBase
         return Ok(response);
     }
 
-    [HttpGet("/api/assets/characters/list")]
-    public async Task<IActionResult> ListCharacterAssets(
-        [FromQuery] string? prefix,
-        CancellationToken cancellationToken)
-    {
-        var items = await _azureBlobProxyService.ListCharacterAssetsAsync(prefix, cancellationToken);
-        var normalizedPrefix = prefix?.Trim('/');
-
-        var response = new TileAssetListResponse(
-            normalizedPrefix ?? string.Empty,
-            items.Count,
-            items.Select(item => new TileAssetListResponseItem(
-                Path.GetFileNameWithoutExtension(item.BlobPath),
-                Path.GetFileName(item.BlobPath),
-                item.BlobPath,
-                $"{Request.Scheme}://{Request.Host}/api/assets/characters/{item.BlobPath}",
-                item.ContentLength,
-                item.LastModified))
-                .ToArray());
-
-        return Ok(response);
-    }
 
     [HttpGet("/api/assets/character-source-packs/list")]
     public async Task<IActionResult> ListCharacterSourcePackAssets(
@@ -140,19 +118,9 @@ public class AssetsController : ControllerBase
             return NotFound();
         }
 
-        if (asset.ContentLength.HasValue)
+        if (ApplyAssetHeaders(asset))
         {
-            Response.ContentLength = asset.ContentLength.Value;
-        }
-
-        if (asset.LastModified.HasValue)
-        {
-            Response.Headers.LastModified = asset.LastModified.Value.ToString("R");
-        }
-
-        if (!string.IsNullOrWhiteSpace(asset.ETag))
-        {
-            Response.Headers.ETag = asset.ETag;
+            return StatusCode(StatusCodes.Status304NotModified);
         }
 
         return File(
@@ -162,26 +130,6 @@ public class AssetsController : ControllerBase
             enableRangeProcessing: true);
     }
 
-    [HttpGet("/api/assets/characters/bundle")]
-    public async Task<IActionResult> DownloadCharactersBundle(CancellationToken cancellationToken)
-    {
-        var asset = await _azureBlobProxyService.GetCharacterAssetAsync(
-            _options.CharactersBundleFileName,
-            cancellationToken);
-
-        if (asset is null)
-        {
-            return NotFound();
-        }
-
-        ApplyAssetHeaders(asset);
-
-        return File(
-            asset.Content,
-            "application/zip",
-            fileDownloadName: _options.CharactersBundleFileName,
-            enableRangeProcessing: true);
-    }
 
     [HttpGet("/api/assets/character-source-packs/bundle")]
     public async Task<IActionResult> DownloadCharacterSourcePacksBundle(CancellationToken cancellationToken)
@@ -195,7 +143,13 @@ public class AssetsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(asset);
+        if (ApplyAssetHeaders(asset))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
 
         return File(
             asset.Content,
@@ -218,7 +172,13 @@ public class AssetsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(asset);
+        if (ApplyAssetHeaders(asset))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
 
         var fileName = Path.GetFileName(blobPath);
         var contentType = blobPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
@@ -232,33 +192,6 @@ public class AssetsController : ControllerBase
             enableRangeProcessing: true);
     }
 
-    [HttpGet("/api/assets/characters/{**blobPath}")]
-    public async Task<IActionResult> GetCharacterAsset(string blobPath, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(blobPath))
-        {
-            return BadRequest("A blob path is required.");
-        }
-
-        var asset = await _azureBlobProxyService.GetCharacterAssetAsync(blobPath, cancellationToken);
-        if (asset is null)
-        {
-            return NotFound();
-        }
-
-        ApplyAssetHeaders(asset);
-
-        var fileName = Path.GetFileName(blobPath);
-        var contentType = blobPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
-            ? "application/zip"
-            : asset.ContentType;
-
-        return File(
-            asset.Content,
-            contentType,
-            fileDownloadName: fileName,
-            enableRangeProcessing: true);
-    }
 
     [HttpGet("/api/assets/character-source-packs/{**blobPath}")]
     public async Task<IActionResult> GetCharacterSourcePackAsset(string blobPath, CancellationToken cancellationToken)
@@ -274,7 +207,13 @@ public class AssetsController : ControllerBase
             return NotFound();
         }
 
-        ApplyAssetHeaders(asset);
+        if (ApplyAssetHeaders(asset))
+
+        {
+
+            return StatusCode(StatusCodes.Status304NotModified);
+
+        }
 
         var fileName = Path.GetFileName(blobPath);
         var contentType = blobPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
@@ -286,6 +225,38 @@ public class AssetsController : ControllerBase
             contentType,
             fileDownloadName: fileName,
             enableRangeProcessing: true);
+    }
+
+    /// <summary>
+    /// The shared enemy catalog (catalog.json) and each enemy's files (a GLB with its animations),
+    /// from game-assets/enemies. Studio and Explorer read them; nobody writes them through the API.
+    /// </summary>
+    [HttpGet("/api/assets/enemies/{**blobPath}")]
+    public async Task<IActionResult> GetEnemyAsset(string blobPath, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(blobPath))
+        {
+            return BadRequest("A blob path is required.");
+        }
+
+        var asset = await _azureBlobProxyService.GetEnemyAssetAsync(blobPath, cancellationToken);
+        if (asset is null)
+        {
+            return NotFound();
+        }
+
+        if (ApplyAssetHeaders(asset))
+        {
+            return StatusCode(StatusCodes.Status304NotModified);
+        }
+
+        var contentType = Path.GetExtension(blobPath).ToLowerInvariant() switch
+        {
+            ".glb" => "model/gltf-binary",
+            ".json" => "application/json",
+            _ => asset.ContentType,
+        };
+        return File(asset.Content, contentType, enableRangeProcessing: true);
     }
 
     [HttpPost("/api/assets/games")]
@@ -712,23 +683,8 @@ public class AssetsController : ControllerBase
         return Ok(identity);
     }
 
-    private void ApplyAssetHeaders(AzureBlobContent asset)
-    {
-        if (asset.ContentLength.HasValue)
-        {
-            Response.ContentLength = asset.ContentLength.Value;
-        }
-
-        if (asset.LastModified.HasValue)
-        {
-            Response.Headers.LastModified = asset.LastModified.Value.ToString("R");
-        }
-
-        if (!string.IsNullOrWhiteSpace(asset.ETag))
-        {
-            Response.Headers.ETag = asset.ETag;
-        }
-    }
+    // Caching headers for asset downloads; true means the browser's copy is current (send 304).
+    private bool ApplyAssetHeaders(AzureBlobContent asset) => AssetResponseHeaders.Apply(HttpContext, asset);
 
     private static JsonElement CreateEmptyPreferencesJson()
     {

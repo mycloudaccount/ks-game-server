@@ -90,6 +90,20 @@ export class KingdomStackApiStack extends cdk.Stack {
 
     bucket.grantReadWrite(fn);
 
+    // --- Generated chunks (architecture D2, section 5.2). Chunks never change once written (their URL
+    // holds the world version hash), so the bucket only grows; old world versions can be removed by
+    // prefix. Within the always-free tiers at experiment scale (a chunk is about 33 KB).
+    const chunksBucket = new s3.Bucket(this, "Chunks", {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+    });
+    chunksBucket.grantPut(fn, "chunks/*");
+    fn.addEnvironment("Chunks__BucketName", chunksBucket.bucketName);
+    // Published worlds (records and immutable definitions) live in the data bucket under worlds/.
+    // The function already has read/write access to that bucket.
+    fn.addEnvironment("Worlds__BucketName", props.bucketName);
+
     // Settings and secrets (Cognito client secret) loaded at startup.
     fn.addToRolePolicy(
       new iam.PolicyStatement({
@@ -123,16 +137,23 @@ export class KingdomStackApiStack extends cdk.Stack {
       enforceSSL: true,
     });
 
-    // Same behavior as the old staticwebapp.config.json navigationFallback: paths without a file
-    // extension get index.html. Runs only on the editor behavior, never on /api/*.
+    // App routing (architecture D13). Paths without a file extension are app pages:
+    //   /studio and /studio/...  -> Studio  (/studio/index.html)
+    //   everything else          -> Explorer (/index.html): the world browser at / and /world/*
+    // Files (paths with an extension) are served as they are. Runs only on the site behavior, never
+    // on /api/* or /chunks/*.
     const spaFallback = new cloudfront.Function(this, "SpaFallback", {
       runtime: cloudfront.FunctionRuntime.JS_2_0,
       code: cloudfront.FunctionCode.fromInline(`
 function handler(event) {
   var request = event.request;
-  var lastSegment = request.uri.substring(request.uri.lastIndexOf('/') + 1);
+  var uri = request.uri;
+  if (uri === '/studio') {
+    return { statusCode: 301, statusDescription: 'Moved Permanently', headers: { location: { value: '/studio/' } } };
+  }
+  var lastSegment = uri.substring(uri.lastIndexOf('/') + 1);
   if (lastSegment.indexOf('.') === -1) {
-    request.uri = '/index.html';
+    request.uri = uri.indexOf('/studio/') === 0 ? '/studio/index.html' : '/index.html';
   }
   return request;
 }`),
@@ -143,6 +164,10 @@ function handler(event) {
       this,
       `${configPath}/OriginVerify/Secret`,
     );
+
+    const apiOrigin = new origins.FunctionUrlOrigin(functionUrl, {
+      customHeaders: { "X-Ks-Origin-Verify": originSecret },
+    });
 
     const distribution = new cloudfront.Distribution(this, "Site", {
       comment: `Kingdom Stack ${props.stage}`,
@@ -170,10 +195,23 @@ function handler(event) {
         ],
       },
       additionalBehaviors: {
-        "/api/*": {
-          origin: new origins.FunctionUrlOrigin(functionUrl, {
-            customHeaders: { "X-Ks-Origin-Verify": originSecret },
+        // Stored chunks come straight from S3. A missing chunk makes S3 answer 403 (CloudFront's access
+        // can't list the bucket), and the origin group then asks the API, which generates and stores it.
+        // Responses are cached by CloudFront using the chunk's immutable Cache-Control header.
+        "/chunks/*": {
+          origin: new origins.OriginGroup({
+            primaryOrigin:
+              origins.S3BucketOrigin.withOriginAccessControl(chunksBucket),
+            fallbackOrigin: apiOrigin,
+            fallbackStatusCodes: [403, 404],
           }),
+          viewerProtocolPolicy:
+            cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+          allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+          cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+        },
+        "/api/*": {
+          origin: apiOrigin,
           viewerProtocolPolicy:
             cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
           allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
@@ -193,5 +231,8 @@ function handler(event) {
       value: distribution.distributionId,
     });
     new cdk.CfnOutput(this, "WebBucketName", { value: webBucket.bucketName });
+    new cdk.CfnOutput(this, "ChunksBucketName", {
+      value: chunksBucket.bucketName,
+    });
   }
 }

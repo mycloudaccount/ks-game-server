@@ -1,0 +1,6 @@
+# TLS for the Nakama client API and WebSockets. Caddy gets and renews a Let's Encrypt certificate
+# for the domain automatically (needs ports 80 and 443 open and DNS pointing at this server).
+{$NAKAMA_DOMAIN} {
+	encode gzip
+	reverse_proxy nakama:7350
+}

@@ -1,0 +1,15 @@
+{
+  // Nakama's JavaScript runtime loads a single script and calls the global InitModule,
+  // so the modules compile to one file without a module system.
+  "compilerOptions": {
+    "target": "es2015",
+    "lib": ["es2015"],
+    "module": "none",
+    "outFile": "./build/index.js",
+    "strict": true,
+    "noUnusedLocals": true,
+    "typeRoots": ["./node_modules"],
+    "types": ["nakama-runtime"]
+  },
+  "include": ["src/**/*.ts"]
+}

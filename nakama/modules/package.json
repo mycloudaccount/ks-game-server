@@ -1,0 +1,13 @@
+{
+  "name": "kingdom-stack-nakama-modules",
+  "private": true,
+  "description": "Nakama TypeScript runtime modules for Kingdom Stack (architecture D3, D8). Built into one file, build/index.js.",
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc -p . --noEmit"
+  },
+  "devDependencies": {
+    "nakama-runtime": "github:heroiclabs/nakama-common#v1.49.0",
+    "typescript": "^5.9.3"
+  }
+}

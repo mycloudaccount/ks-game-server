@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace KingdomStackServer.Api;
 
 public sealed record CharacterAttachmentOffsetDto(
@@ -116,3 +118,11 @@ public sealed record UserEditorCharacterSaveResult(
     DateTimeOffset? LastModified,
     string? ETag,
     EditorCharacterDefinitionDto Definition);
+
+/// <summary>
+/// A saved character's baked 2D sprites: the sheet (PNG, base64) and its manifest (frame size,
+/// animations, the definition it was baked from). Studio's Scene Editor makes them in the browser.
+/// </summary>
+public sealed record SaveEditorCharacterSpritesRequest(
+    string? SheetImageBase64,
+    JsonElement? Manifest);

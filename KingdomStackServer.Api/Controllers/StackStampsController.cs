@@ -425,18 +425,16 @@ public sealed class StackStampsController : ControllerBase
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToArray();
 
-                var normalizedChildStackIds = (stack.ChildStackIds ?? [])
-                    .Where(id => !string.IsNullOrWhiteSpace(id))
-                    .Select(id => id.Trim())
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToArray();
-
-                if (normalizedEntryIds.Length == 0 && normalizedChildStackIds.Length == 0)
+                // Stacks are flat: a stack never holds another stack (#119).
+                if ((stack.ChildStackIds ?? []).Any(id => !string.IsNullOrWhiteSpace(id)) || !string.IsNullOrWhiteSpace(stack.ParentStackId))
                 {
-                    return $"Stack '{stack.StackId}' must include at least one entryId or childStackId.";
+                    return $"Stack '{stack.StackId}' cannot hold or belong to another stack. Stacks inside stacks are no longer supported.";
                 }
-
-                if (normalizedEntryIds.Length > 0 && !normalizedEntryIds.Contains(normalizedAnchorEntryId, StringComparer.OrdinalIgnoreCase))
+                if (normalizedEntryIds.Length == 0)
+                {
+                    return $"Stack '{stack.StackId}' must include at least one entryId.";
+                }
+                if (!normalizedEntryIds.Contains(normalizedAnchorEntryId, StringComparer.OrdinalIgnoreCase))
                 {
                     return $"Stack '{stack.StackId}' anchorEntryId must also appear in entryIds.";
                 }
@@ -457,76 +455,6 @@ public sealed class StackStampsController : ControllerBase
                 }
             }
 
-            foreach (var stack in stacks)
-            {
-                foreach (var childStackId in stack.ChildStackIds ?? [])
-                {
-                    if (string.IsNullOrWhiteSpace(childStackId) || !stackIds.Contains(childStackId.Trim()))
-                    {
-                        return $"Stack '{stack.StackId}' references missing childStackId '{childStackId}'.";
-                    }
-                }
-
-                if (!string.IsNullOrWhiteSpace(stack.ParentStackId) && !stackIds.Contains(stack.ParentStackId.Trim()))
-                {
-                    return $"Stack '{stack.StackId}' references missing parentStackId '{stack.ParentStackId}'.";
-                }
-            }
-
-            var cycleError = ValidateStackGraphHasNoCycles(stacks);
-            if (cycleError is not null)
-            {
-                return cycleError;
-            }
-        }
-
-        return null;
-    }
-
-    private static string? ValidateStackGraphHasNoCycles(StackStampGroupDto[] stacks)
-    {
-        var childrenById = stacks.ToDictionary(
-            stack => stack.StackId.Trim(),
-            stack => (stack.ChildStackIds ?? [])
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Select(id => id.Trim())
-                .ToArray(),
-            StringComparer.OrdinalIgnoreCase);
-
-        var visiting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        bool Dfs(string stackId)
-        {
-            if (visited.Contains(stackId))
-            {
-                return false;
-            }
-
-            if (!visiting.Add(stackId))
-            {
-                return true;
-            }
-
-            foreach (var childId in childrenById.GetValueOrDefault(stackId, []))
-            {
-                if (Dfs(childId))
-                {
-                    return true;
-                }
-            }
-
-            visiting.Remove(stackId);
-            visited.Add(stackId);
-            return false;
-        }
-
-        foreach (var stackId in childrenById.Keys)
-        {
-            if (Dfs(stackId))
-            {
-                return $"Stack hierarchy contains a cycle involving '{stackId}'.";
-            }
         }
 
         return null;

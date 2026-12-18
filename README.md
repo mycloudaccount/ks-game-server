@@ -182,9 +182,7 @@ Supported stack stamp query parameters:
         "stackId": "stack-root",
         "name": "Root Stack",
         "anchorEntryId": "a1",
-        "entryIds": ["a1"],
-        "childStackIds": [],
-        "parentStackId": null
+        "entryIds": ["a1"]
       }
     ],
     "metadata": {
@@ -297,8 +295,8 @@ classDiagram
         +string Name
         +string AnchorEntryId
         +string[] EntryIds
-        +string[] ChildStackIds
-        +string? ParentStackId
+        +string[]? ChildStackIds  // legacy, read only
+        +string? ParentStackId    // legacy, read only
     }
 
     class StackStampMetadataDto {
@@ -545,8 +543,8 @@ Schema version `2` additionally enforces:
 - `entryIds` must be non-empty
 - `anchorEntryId` must also appear in `entryIds`
 - entries may belong to only one stack
-- `childStackIds` and `parentStackId` must reference real stacks
-- stack graph must be acyclic
+- stacks are flat (#119): a stack with a non-empty `childStackIds` or a `parentStackId` is refused. The two
+  fields stay in the DTO as optional only so stamps saved before #119 read back as saved (Studio flattens them).
 
 ### Update semantics
 

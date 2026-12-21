@@ -99,6 +99,9 @@ public static class WorldEndpoints
                     start = scene.Start is { } start ? new { x = start.X, y = start.Y } : null,
                     // Milestone flags (blue): where defeated players come back once they've reached one.
                     checkpoints = scene.Checkpoints?.Select(checkpoint => new { x = checkpoint.X, y = checkpoint.Y }),
+                    // Scene links (#92): named arrival points, and invisible exits that lead to one (by scene and arrival ID).
+                    arrivals = scene.Arrivals?.Select(arrival => new { id = arrival.Id, name = arrival.Name, x = arrival.X, y = arrival.Y }),
+                    exits = scene.Exits?.Select(exit => new { id = exit.Id, x = exit.X, to = exit.To is { } to ? new { scene = to.Scene, arrival = to.Arrival } : null }),
                     // Characters standing in the scene; their looks are in characters.
                     npcs = scene.Npcs?.Select(npc => new { id = npc.Id, character = npc.Character, layer = npc.Layer, x = npc.X, y = npc.Y, facing = npc.Facing, behavior = npc.Behavior }),
                     // Enemies; how each looks and acts is in the enemy catalog (/api/assets/enemies/catalog.json).

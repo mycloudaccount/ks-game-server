@@ -8,7 +8,7 @@ namespace KingdomStack.World;
 /// (ks-game-editor schemas/content/scene.schema.json). Every value is checked before publishing, so a
 /// bad save gives the creator a clear message instead of a broken world.
 /// </summary>
-public sealed record SceneGenerationSettings(
+public sealed partial record SceneGenerationSettings(
     int Seed,
     string Biome,
     IntendedArea? IntendedArea,
@@ -18,10 +18,19 @@ public sealed record SceneGenerationSettings(
     IReadOnlyList<LibraryStamp>? Stamps = null,
     PlayerStart? Start = null,
     IReadOnlyList<DecorationRule>? Decorations = null,
-    IReadOnlyList<PlayerStart>? Checkpoints = null)
+    IReadOnlyList<PlayerStart>? Checkpoints = null,
+    IReadOnlyList<ArrivalPoint>? Arrivals = null,
+    IReadOnlyList<SceneExit>? Exits = null)
 {
     public const int MaxSeed = 0x3fffffff;
     public const int MaxCheckpoints = 32;
+    public const int MaxArrivals = 16;
+    public const int MaxExits = 16;
+    public const int MaxLinkNameLength = 40;
+    [System.Text.RegularExpressions.GeneratedRegex("^arrival-[A-Za-z0-9_-]{1,64}$")]
+    private static partial System.Text.RegularExpressions.Regex ArrivalId();
+    [System.Text.RegularExpressions.GeneratedRegex("^exit-[A-Za-z0-9_-]{1,64}$")]
+    private static partial System.Text.RegularExpressions.Regex ExitId();
     public const int MaxRules = 20;
     public const int MaxAbsX = 640_000;
     public const int MaxSpacing = 10_000;
@@ -296,7 +305,79 @@ public sealed record SceneGenerationSettings(
             }
         }
 
-        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library, start, decorations, checkpoints);
+        // Scene links (#92): named arrival points, and exit thresholds that lead to another scene's
+        // arrival point. References are IDs (scene IDs and arrival IDs), never names, so renames are safe.
+        // Whether a link's target exists is checked across scenes when publishing (a warning, not an error).
+        List<ArrivalPoint>? arrivals = null;
+        if (input.Arrivals is { Count: > 0 } inputArrivals)
+        {
+            if (inputArrivals.Count > MaxArrivals)
+            {
+                Fail($"a scene can have at most {MaxArrivals} arrival points.");
+            }
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            arrivals = [];
+            foreach (var arrival in inputArrivals)
+            {
+                if (arrival.Id is not { } arrivalId || !ArrivalId().IsMatch(arrivalId) || !ids.Add(arrivalId))
+                {
+                    Fail("each arrival point needs its own ID (arrival-...).");
+                }
+                var arrivalName = arrival.Name?.Trim();
+                if (string.IsNullOrEmpty(arrivalName) || arrivalName.Length > MaxLinkNameLength)
+                {
+                    Fail($"each arrival point needs a name of 1 to {MaxLinkNameLength} characters.");
+                }
+                if (arrival.X is not { } arrivalX || Math.Abs((long)arrivalX) > MaxAbsX)
+                {
+                    Fail($"an arrival point needs a column within {MaxAbsX:N0} tiles of the middle.");
+                }
+                if (arrival.Y is { } arrivalY && arrivalY is < 0 or >= ChunkLayout.Height)
+                {
+                    Fail($"arrival points must be inside the world (rows 0 to -{ChunkLayout.Height - 1} in Studio).");
+                }
+                arrivals.Add(new ArrivalPoint(arrival.Id!, arrivalName!, arrival.X!.Value, arrival.Y));
+            }
+        }
+        List<SceneExit>? exits = null;
+        if (input.Exits is { Count: > 0 } inputExits)
+        {
+            if (inputExits.Count > MaxExits)
+            {
+                Fail($"a scene can have at most {MaxExits} exits.");
+            }
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            var columns = new HashSet<int>();
+            exits = [];
+            foreach (var e in inputExits)
+            {
+                if (e.Id is not { } exitId || !ExitId().IsMatch(exitId) || !ids.Add(exitId))
+                {
+                    Fail("each exit needs its own ID (exit-...).");
+                }
+                if (e.X is not { } exitX || Math.Abs((long)exitX) > MaxAbsX)
+                {
+                    Fail($"an exit needs a column within {MaxAbsX:N0} tiles of the middle.");
+                }
+                if (!columns.Add(e.X!.Value))
+                {
+                    Fail($"two exits are in column {e.X}; a scene has at most one per column.");
+                }
+                SceneLink? to = null;
+                if (e.To is { } link)
+                {
+                    if (link.Scene is not { } targetScene || !SceneIds.IsValid(targetScene) || link.Arrival is not { } targetArrival || !ArrivalId().IsMatch(targetArrival))
+                    {
+                        Fail("an exit's destination needs a scene ID and an arrival point ID.");
+                    }
+                    to = new SceneLink(link.Scene!, link.Arrival!);
+                }
+                exits.Add(new SceneExit(e.Id!, e.X!.Value, to));
+            }
+            exits.Sort((left, right) => left.X.CompareTo(right.X));
+        }
+
+        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library, start, decorations, checkpoints, arrivals, exits);
     }
 
     private sealed record Input(
@@ -308,7 +389,15 @@ public sealed record SceneGenerationSettings(
         List<SuppressedInput>? Suppressed,
         StartInput? Start,
         List<DecorationInput>? Decorations,
-        List<StartInput>? Checkpoints = null);
+        List<StartInput>? Checkpoints = null,
+        List<ArrivalInput>? Arrivals = null,
+        List<ExitInput>? Exits = null);
+
+    private sealed record ArrivalInput(string? Id, string? Name, int? X, int? Y);
+
+    private sealed record ExitInput(string? Id, int? X, LinkInput? To);
+
+    private sealed record LinkInput(string? Scene, string? Arrival);
 
     private sealed record DecorationInput(string? Decoration, double? Chance, int? Spacing, double? ZMin, double? ZMax, double? ScaleMin, double? ScaleMax, bool? OnGround, int? ClusterMax);
 

@@ -65,7 +65,19 @@ public sealed record SceneDefinition(
     IReadOnlyList<PlacedEnemy>? Enemies = null,
     // Milestone flags: where players come back after being defeated, once they've reached one. Left out when there are none.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<PlayerStart>? Checkpoints = null);
+    IReadOnlyList<PlayerStart>? Checkpoints = null,
+    // Scene links (#92): named arrival points other scenes' exits lead to. Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<ArrivalPoint>? Arrivals = null,
+    // Scene links (#92): invisible exit thresholds, each leading to a scene's arrival point. Left out when there are none.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<SceneExit>? Exits = null);
+/// <summary>A named place in a scene where a scene link arrives: column X, dropping from row Y (or the top).</summary>
+public sealed record ArrivalPoint(string Id, string Name, int X, int? Y);
+/// <summary>Where a scene link leads: a scene and one of its arrival points, by ID.</summary>
+public sealed record SceneLink(string Scene, string Arrival);
+/// <summary>An invisible threshold at column X; crossing it travels to To (null: no destination chosen yet).</summary>
+public sealed record SceneExit(string Id, int X, SceneLink? To);
 
 /// <summary>
 /// Where players appear in a scene: world column X, dropping from row Y (or from the top of the scene)

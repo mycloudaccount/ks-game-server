@@ -77,6 +77,47 @@ await Put("demo/bound-memory/place", 412, token, revision);
 await Put("demo/bound-memory", 204, token, revision);
 await Put("demo/memory/place", 204);
 
+// Force a second HTTP write into the interval between download and conditional upload.
+async Task<HttpResponseMessage> SplitPut(HttpResponseMessage basis, string mode, string json)
+{
+    using var request = new HttpRequestMessage(HttpMethod.Put,
+        mode == "place" ? "demo/bound-memory/place" : "demo/bound-memory");
+    foreach (var name in new[] { "Binding", "Revision", "Progress", "Position" })
+        request.Headers.Add("X-Memory-" + name, Header(basis, "X-Memory-" + name));
+    request.Headers.Add("X-Memory-Mode", mode);
+    request.Headers.Add("X-Memory-Write", Guid.NewGuid().ToString());
+    request.Content = new StringContent(json);
+    return await http.SendAsync(request);
+}
+
+const string checkpoint = """{"facts":[],"talked":{"keeper":1},"checkpoints":{"meadow":33},"place":{"scene":"meadow","x":27,"y":5}}""";
+const string reset = """{"facts":[],"talked":{},"place":{"scene":"meadow","x":27,"y":5}}""";
+foreach (var rival in new[] { "place", "progress", "reset", "competing" })
+{
+    await Put("demo/memory", 204);
+    using var basis = await http.GetAsync("demo/memory");
+    store.BeforeWrite = async () =>
+    {
+        using var result = await SplitPut(basis, rival == "competing" ? "progress" : rival,
+            rival switch { "place" => position, "progress" => checkpoint, "reset" => reset, _ => full });
+        Check((int)result.StatusCode == 204, "interleaved " + rival);
+    };
+    var count = store.Writes;
+    var conflict = rival is "reset" or "competing";
+    using var pending = rival == "progress" ? await SplitPut(basis, "place", position)
+                                            : await SplitPut(basis, "progress", checkpoint);
+    var saved = await http.GetFromJsonAsync<JsonElement>("demo/memory");
+    Check((int)pending.StatusCode == (conflict ? 412 : 204) &&
+          store.Writes == count + (conflict ? 1 : 2), "conditional write after " + rival);
+    if (!conflict)
+        Check(saved.GetProperty("place").GetProperty("x").GetInt32() == 35 &&
+              saved.GetProperty("checkpoints").GetProperty("meadow").GetInt32() == 33,
+              "both changes survive " + rival);
+    else
+        Check(!saved.TryGetProperty("checkpoints", out var flags) || flags.ValueKind == JsonValueKind.Null ||
+              flags.GetProperty("meadow").GetInt32() == 21, "no stale checkpoint after " + rival);
+}
+
 sealed class TestPlayer(IHttpContextAccessor current) : IUserContextProvider
 {
     public Task<StorageUserContext> GetUserContextAsync(CancellationToken ct)
@@ -91,6 +132,7 @@ sealed class TestStore : IBlobStore
 {
     readonly Dictionary<string, StoredBlob> blobs = new();
     public int Writes { get; private set; }
+    public Func<Task>? BeforeWrite { get; set; }
     public bool Race { get; set; }
     public string Location => "memory";
     public Task<StoredBlob?> DownloadAsync(string name, CancellationToken ct)
@@ -99,6 +141,11 @@ sealed class TestStore : IBlobStore
     }
     public async Task<StoredBlobProperties> UploadAsync(string name, Stream stream, BlobWriteOptions options, CancellationToken ct)
     {
+        if (BeforeWrite is { } interleave)
+        {
+            BeforeWrite = null;
+            await interleave();
+        }
         var data = await BinaryData.FromStreamAsync(stream, ct);
         lock (blobs)
         {

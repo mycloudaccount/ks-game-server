@@ -36,6 +36,7 @@ public static class WorldEndpoints
         builder.Services.Configure<ChunkStorageOptions>(builder.Configuration.GetSection(ChunkStorageOptions.SectionName));
         builder.Services.Configure<WorldRegistryOptions>(builder.Configuration.GetSection(WorldRegistryOptions.SectionName));
         builder.Services.AddSingleton<WorldRegistry>();
+        builder.Services.AddDataProtection(); // Player memory bindings use the configured key ring.
     }
 
     /// <summary>Maps the public routes and returns the signed-in routes, so the caller can require sign-in on them.</summary>
@@ -299,131 +300,8 @@ public static class WorldEndpoints
             return published is null ? Results.NotFound() : Results.Ok(ToStatus(published));
         });
 
-        // What a world remembers about the signed-in player (facts and talk counts from NPC dialogue,
-        // and their journal of encounters), so it follows them across devices. Empty before they have any.
-        signedIn.MapGet("/{worldId}/memory", async (
-            string worldId,
-            HttpContext context,
-            IUserContextProvider users,
-            AzureBlobProxyService storage,
-            CancellationToken cancellationToken) =>
-        {
-            if (!SceneIds.IsValid(worldId))
-            {
-                return Results.BadRequest(new { message = "That isn't a world ID." });
-            }
-            StorageUserContext user;
-            try
-            {
-                user = await users.GetUserContextAsync(cancellationToken);
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return Results.Unauthorized();
-            }
-            var stored = await storage.GetUserWorldMemoryAsync(user.ScopeKey, worldId, cancellationToken);
-            context.Response.Headers.CacheControl = "no-store";
-            return Results.Ok((stored is { } value ? WorldMemory.Read(value) : null) ?? WorldMemoryDocument.Empty);
-        });
-
-        signedIn.MapPut("/{worldId}/memory", async (
-            string worldId,
-            HttpContext context,
-            IUserContextProvider users,
-            AzureBlobProxyService storage,
-            CancellationToken cancellationToken) =>
-        {
-            if (!SceneIds.IsValid(worldId))
-            {
-                return Results.BadRequest(new { message = "That isn't a world ID." });
-            }
-            if (context.Request.ContentLength is > WorldMemory.MaxBytes)
-            {
-                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
-            }
-            StorageUserContext user;
-            try
-            {
-                user = await users.GetUserContextAsync(cancellationToken);
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return Results.Unauthorized();
-            }
-            JsonElement body;
-            try
-            {
-                using var reader = new StreamReader(context.Request.Body);
-                var text = await reader.ReadToEndAsync(cancellationToken);
-                if (text.Length > WorldMemory.MaxBytes)
-                {
-                    return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
-                }
-                using var document = JsonDocument.Parse(text);
-                body = document.RootElement.Clone();
-            }
-            catch (JsonException)
-            {
-                return Results.BadRequest(new { message = "The memory must be JSON." });
-            }
-            if (WorldMemory.Read(body) is not { } memory)
-            {
-                return Results.BadRequest(new { message = "The memory must be an object with facts and talked." });
-            }
-            await storage.SaveUserWorldMemoryAsync(user.ScopeKey, worldId, JsonSerializer.Serialize(memory, MemoryJson), cancellationToken);
-            return Results.NoContent();
-        });
-
-        // Only where the player stands ({ scene, x, y }), so saving it doesn't send the whole journal.
-        signedIn.MapPut("/{worldId}/memory/place", async (
-            string worldId,
-            HttpContext context,
-            IUserContextProvider users,
-            AzureBlobProxyService storage,
-            CancellationToken cancellationToken) =>
-        {
-            if (!SceneIds.IsValid(worldId))
-            {
-                return Results.BadRequest(new { message = "That isn't a world ID." });
-            }
-            if (context.Request.ContentLength is > 1024)
-            {
-                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
-            }
-            StorageUserContext user;
-            try
-            {
-                user = await users.GetUserContextAsync(cancellationToken);
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return Results.Unauthorized();
-            }
-            WorldPlace? place;
-            try
-            {
-                using var reader = new StreamReader(context.Request.Body);
-                var text = await reader.ReadToEndAsync(cancellationToken);
-                if (text.Length > 1024)
-                {
-                    return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
-                }
-                using var document = JsonDocument.Parse(text);
-                place = WorldMemory.ReadPlaceOnly(document.RootElement);
-            }
-            catch (JsonException)
-            {
-                return Results.BadRequest(new { message = "The place must be JSON." });
-            }
-            if (place is null)
-            {
-                return Results.BadRequest(new { message = "The place must be { scene, x, y } inside the world." });
-            }
-            var stored = await storage.GetUserWorldMemoryAsync(user.ScopeKey, worldId, cancellationToken);
-            var memory = (stored is { } value ? WorldMemory.Read(value) : null) ?? WorldMemoryDocument.Empty;
-            await storage.SaveUserWorldMemoryAsync(user.ScopeKey, worldId, JsonSerializer.Serialize(memory with { Place = place }, MemoryJson), cancellationToken);
-            return Results.NoContent();
-        });
+        signedIn.MapPlayerMemory((context, owner, world) =>
+            context.RequestServices.GetRequiredService<AzureBlobProxyService>().PlayerMemoryBlob(owner, world));
 
         signedIn.MapDelete("/{worldId}", async (
             string worldId,
@@ -465,8 +343,6 @@ public static class WorldEndpoints
     public sealed record PublishRequest(string GameId);
 
     public sealed record PreviewRequest(string GameId, string SceneId, string? SceneName, System.Text.Json.JsonElement? Generation, List<int>? Cx);
-
-    private static readonly System.Text.Json.JsonSerializerOptions MemoryJson = new(System.Text.Json.JsonSerializerDefaults.Web);
 
     /// <summary>Most chunks one preview request can ask for (about 33 KB each).</summary>
     private const int MaxPreviewChunks = 12;

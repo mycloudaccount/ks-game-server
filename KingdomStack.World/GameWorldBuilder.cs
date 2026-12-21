@@ -138,6 +138,7 @@ public static class GameWorldBuilder
             scenes.Add(BuildScene(game.Id, scene, id, string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim(), warnings, stackStamps, characters));
 
         }
+        ResolveSceneLinks(game, scenes, scenes.Select(scene => scene.Id).ToList(), warnings);
 
         var name = string.IsNullOrWhiteSpace(game.Name) ? "Untitled World" : game.Name.Trim();
         return new WorldDefinition(
@@ -199,7 +200,52 @@ public static class GameWorldBuilder
             Decorations: settings.Decorations ?? BuiltInDecorations.Defaults,
             Npcs: npcs.Count > 0 ? npcs : null,
             Enemies: enemies.Count > 0 ? enemies : null,
-            Checkpoints: settings.Checkpoints);
+            Checkpoints: settings.Checkpoints,
+            Arrivals: settings.Arrivals,
+            Exits: settings.Exits);
+    }
+
+    /// <summary>
+    /// Scene links (#92) across the world: an exit's destination is a Studio scene ID, rewritten to that
+    /// scene's published ID. An exit with no destination, or one whose scene or arrival point isn't in the
+    /// world, is kept (Explorer leaves the player where they are) and reported as a warning.
+    /// </summary>
+    private static void ResolveSceneLinks(StudioGame game, List<SceneDefinition> scenes, IReadOnlyList<string> publishedIds, List<string>? warnings)
+    {
+        var byStudioId = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var i = 0; i < game.Scenes.Count; i++)
+        {
+            byStudioId.TryAdd(game.Scenes[i].Id, i);
+        }
+        for (var i = 0; i < scenes.Count; i++)
+        {
+            if (scenes[i].Exits is not { Count: > 0 } exits)
+            {
+                continue;
+            }
+            var resolved = new List<SceneExit>();
+            foreach (var exit in exits)
+            {
+                if (exit.To is not { } to)
+                {
+                    warnings?.Add($"Scene \"{scenes[i].Name}\": the exit in column {exit.X} has no destination yet, so it does nothing.");
+                    resolved.Add(exit);
+                    continue;
+                }
+                if (!byStudioId.TryGetValue(to.Scene, out var target))
+                {
+                    warnings?.Add($"Scene \"{scenes[i].Name}\": the exit in column {exit.X} leads to a scene that isn't in this game, so it does nothing.");
+                    resolved.Add(exit);
+                    continue;
+                }
+                if (!(scenes[target].Arrivals ?? []).Any(arrival => arrival.Id == to.Arrival))
+                {
+                    warnings?.Add($"Scene \"{scenes[i].Name}\": the exit in column {exit.X} leads to an arrival point that isn't in \"{scenes[target].Name}\", so it does nothing.");
+                }
+                resolved.Add(exit with { To = to with { Scene = publishedIds[target] } });
+            }
+            scenes[i] = scenes[i] with { Exits = resolved };
+        }
     }
 
     /// <summary>

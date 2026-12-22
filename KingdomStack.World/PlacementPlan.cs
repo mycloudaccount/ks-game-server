@@ -7,6 +7,8 @@ internal sealed record TargetResult(int RuleIndex, int Anchor, Site? Site, strin
 /// <summary>Prototype for an explicitly upgraded scene. Input is a validated, immutable scene snapshot.</summary>
 internal sealed partial class PlacementPlan
 {
+    internal const string Version = "planned-v1";
+    private readonly List<(int Left, int Right)> patrols = [];
     internal const int TargetLimit = 8192;
     private const int Radius = SceneGenerator.RequiredSearchRadius;
     private const int Reach = LibraryStamps.MaxWidth + StampTerrain.Shoulder + 2;
@@ -48,15 +50,17 @@ internal sealed partial class PlacementPlan
         spacing = Math.Max(Reach, scene.Rules.Select(r => Math.Max(r.AnyStampSpacing, r.SameStampSpacing)).DefaultIfEmpty().Max());
         cancellation.ThrowIfCancellationRequested();
         if (returnsPerSide < 0) throw new ArgumentOutOfRangeException(nameof(returnsPerSide));
+        if (scene.PlacementVersion is not (null or Version)) throw new PublishException("Unsupported placement version.");
         var targets = Schedule(returnsPerSide);
         ProtectAuthored();
-        if (Blocked)
+        if (Blocked && (scene.PlacementVersion == null || targets.Count == 0))
         {
             if (snapshot != null) throw new InvalidDataException("Cannot replay a rejected schedule.");
             return;
         }
         if (snapshot != null && targets.Count != snapshot.Count)
             throw new InvalidDataException("Incomplete schedule.");
+        if (scene.PlacementVersion == Version && spacing > PageWidth && scene.Rules.Any(r => !r.Required)) pages = new();
         foreach (var t in targets.OrderBy(t => t.Ring).ThenBy(t => t.Side).ThenBy(t => t.Rule))
         {
             cancellation.ThrowIfCancellationRequested();
@@ -103,17 +107,23 @@ internal sealed partial class PlacementPlan
             int before = d > 0 ? Math.Max(0, (a.StartX - w - minX) / d) : 0;
             int after = d > 0 ? Math.Max(0, (maxX - w + 1 - a.EndX) / d) : 0;
             // A requested count changes obligations, never the playable chunk extent.
-            if (returnsPerSide is int requested && d > 0)
+            int? count = scene.PlacementVersion == Version ? rule.GuaranteedRepeatsPerSide : returnsPerSide;
+            if (scene.PlacementVersion == Version && (count is null or < 0 || d <= 0 && (count > 0 || rule.ContinueNaturally)))
+                throw new PublishException("Choose a finite repeat count and interval for each required rule.");
+            if (count is int requested && d > 0)
             {
                 if (requested > before || requested > after)
                 {
                     results.Add(new(i, center, null, "Requested returns exceed the playable extent."));
+                    if (scene.PlacementVersion == Version) continue;
                     return [];
                 }
                 before = after = requested;
             }
             if (targets.Count + 1 + before + after > TargetLimit)
             {
+                if (scene.PlacementVersion == Version)
+                    throw new PublishException("This revision exceeds the local preparation budget. No partial plan was created.");
                 results.Add(new(i, center, null, $"Plan exceeds {TargetLimit} targets. Increase return distance or disable returns."));
                 return [];
             }
@@ -143,8 +153,22 @@ internal sealed partial class PlacementPlan
         foreach (var p in scene.Arrivals ?? []) Guard(p.X);
         foreach (var p in scene.Exits ?? []) Guard(p.X);
         foreach (var p in scene.Checkpoints ?? []) Guard(p.X);
-        foreach (var p in scene.Npcs ?? []) Guard((int)Math.Floor(p.X));
-        foreach (var p in scene.Enemies ?? []) Guard((int)Math.Floor(p.X));
+        void GuardActor(double x, NpcMovement? movement)
+        {
+            int start = (int)Math.Floor(x);
+            Guard(start);
+            if (scene.PlacementVersion != Version || movement is not { Kind: "patrol", Points: { Count: > 0 } points }) return;
+            int left = start, right = start;
+            foreach (var point in points)
+            {
+                int column = (int)Math.Floor(point.X);
+                left = Math.Min(left, column);
+                right = Math.Max(right, column);
+            }
+            patrols.Add((left - 2, right + 2));
+        }
+        foreach (var p in scene.Npcs ?? []) GuardActor(p.X, p.Behavior?.Movement);
+        foreach (var p in scene.Enemies ?? []) GuardActor(p.X, p.Movement);
         // Deliberately conservative until the Studio protection contract is agreed.
         foreach (var p in scene.Edits?.Tiles ?? []) protectedColumns.Add(p.X);
         foreach (var p in scene.Edits?.Erased ?? []) protectedColumns.Add(p.X);
@@ -191,6 +215,8 @@ internal sealed partial class PlacementPlan
     {
         for (int i = left - 1; i <= right + 1; i++)
             if (protectedColumns.Contains(i)) return false;
+        foreach (var path in patrols)
+            if (left - 1 <= path.Right && right + 1 >= path.Left) return false;
         foreach (var r in nearby)
             if ((left <= r.Right + 1 && right >= r.Left - 1) || Math.Abs(x - r.Item.X) < Distance(rule, r.Item.Rule))
                 return false;
@@ -282,11 +308,12 @@ internal sealed partial class PlacementPlan
         }
         // Compare all viable offers, including higher-ranked offers dropped by another neighbor.
         // Only anchors that can touch this chunk need a final decision.
-        if (scene.Rules.Any(r => !r.Required))
+        if (scene.Rules.Any(r => !r.Required || r.ContinueNaturally))
         {
             int start = from - SceneStamps.For(scene).MaxWidth + 1;
             int lo = Math.Max(minX, start - spacing), hi = Math.Min(maxX, to + spacing);
             var offers = pages == null ? Offers(lo, hi) : IndexedOffers(lo, hi);
+            if (scene.PlacementVersion == Version) AddContinuation(offers, lo, hi);
             foreach (var c in offers)
             {
                 if (c.X > to || c.X + c.Stamp.Width <= from) continue;
@@ -326,8 +353,43 @@ internal sealed partial class PlacementPlan
         return offers;
     }
 
+    // Optional repeats use the same exterior grid, only beyond the requested rings.
+    // Their anchors are exact. No grading, fallback, or traversal-dependent reservations.
+    private void AddContinuation(List<PlacementCandidate> offers, int from, int to)
+    {
+        if (scene.IntendedArea is not { } area) return;
+        for (int i = 0; i < scene.Rules.Count; i++)
+        {
+            var rule = scene.Rules[i];
+            if (!rule.Required || !rule.ContinueNaturally || rule.RepeatPastEdge <= 0 ||
+                rule.GuaranteedRepeatsPerSide is not int count || !rule.Biomes.Contains(scene.Biome)) continue;
+            var stamp = SceneStamps.For(scene).Get(rule.Stamp);
+            if (!Supported(rule, stamp)) continue;
+            int step = rule.RepeatPastEdge;
+            var near = Nearby(from - spacing, to + spacing).ToArray();
+            void Side(int origin, int direction)
+            {
+                int low = direction > 0 ? from - origin : origin - to;
+                int high = direction > 0 ? to - origin : origin - from;
+                long first = Math.Max((long)count + 1, (low + step - 1) / step);
+                for (long k = first; k <= high / step; k++)
+                {
+                    int x = origin + direction * (int)(k * step);
+                    int end = x + stamp.Width - 1;
+                    if (end > maxX || !Free(rule, x, x, end, near)) continue;
+                    var ground = new StampTerrain(scene.Seed, rule.Fit, x, end);
+                    if (ground.Natural(rule.Fit, stamp, x) is int y)
+                        offers.Add(new(rule, stamp, x, y, ForestGenerator.Hash(scene.Seed + 700 + i, x), false));
+                }
+            }
+            Side(area.StartX - stamp.Width, -1);
+            Side(area.EndX, 1);
+        }
+    }
+
     internal bool ExcludesDecoration(int x)
     {
-        return protectedColumns.Contains(x) || closedColumns.Contains(x);
+        return protectedColumns.Contains(x) || closedColumns.Contains(x) ||
+            patrols.Any(path => x >= path.Left && x <= path.Right);
     }
 }

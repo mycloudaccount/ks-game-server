@@ -20,7 +20,8 @@ public sealed partial record SceneGenerationSettings(
     IReadOnlyList<DecorationRule>? Decorations = null,
     IReadOnlyList<PlayerStart>? Checkpoints = null,
     IReadOnlyList<ArrivalPoint>? Arrivals = null,
-    IReadOnlyList<SceneExit>? Exits = null)
+    IReadOnlyList<SceneExit>? Exits = null,
+    string? PlacementVersion = null)
 {
     public const int MaxSeed = 0x3fffffff;
     public const int MaxCheckpoints = 32;
@@ -85,6 +86,9 @@ public sealed partial record SceneGenerationSettings(
 
         void Fail(string message) => throw new PublishException($"Scene \"{sceneName}\": {message}");
 
+        if (input.PlacementVersion is not (null or PlacementPlan.Version))
+            Fail("unknown placement version. Choose a supported scene version.");
+        bool upgraded = input.PlacementVersion == PlacementPlan.Version;
         if (input.Seed is not { } seed || seed < 0 || seed > MaxSeed)
         {
             Fail($"the seed must be a whole number from 0 to {MaxSeed}.");
@@ -134,16 +138,18 @@ public sealed partial record SceneGenerationSettings(
                 {
                     Fail($"the stack stamp \"{rule.Stamp}\" isn't in your library. Remove its rule or pick another stamp.");
                 }
-                if (library.Any(stamp => stamp.Id == rule.Stamp))
-                {
-                    Fail($"the stack stamp \"{source!.Name}\" has more than one rule.");
-                }
                 var layer = rule.Layer ?? LibraryStamps.DefaultLayer(fit);
                 if (!SceneEdits.IsLayer(layer))
                 {
                     Fail($"the stack stamp \"{source!.Name}\" names an unknown layer \"{layer}\".");
                 }
-                library.Add(LibraryStamps.FromStackStamp(source!, layer, sceneName));
+                var existing = library.FirstOrDefault(stamp => stamp.Id == rule.Stamp);
+                if (existing == null)
+                    library.Add(LibraryStamps.FromStackStamp(source!, layer, sceneName));
+                else if (!upgraded)
+                    Fail($"the stack stamp \"{source!.Name}\" has more than one rule.");
+                else if (existing.Layer != layer)
+                    Fail($"rules for \"{source!.Name}\" must agree on the stamp layer.");
                 stampId = rule.Stamp;
             }
             if (stampId is null)
@@ -174,6 +180,17 @@ public sealed partial record SceneGenerationSettings(
             {
                 Fail($"{rule.Stamp} is required, so the scene needs an intended area.");
             }
+            if (!upgraded && (rule.GuaranteedRepeatsPerSide != null || rule.ContinueNaturally != null))
+                Fail("choose the planned scene version before configuring guaranteed repeats.");
+            if (upgraded)
+            {
+                if (required && rule.GuaranteedRepeatsPerSide is not >= 0)
+                    Fail($"{rule.Stamp}: choose a nonnegative repeat count per side, including zero for center only.");
+                if (!required && (rule.GuaranteedRepeatsPerSide != null || rule.ContinueNaturally == true))
+                    Fail($"{rule.Stamp}: only required rules have guaranteed or continuing returns.");
+                if (repeat == 0 && (rule.GuaranteedRepeatsPerSide > 0 || rule.ContinueNaturally == true))
+                    Fail($"{rule.Stamp}: choose an interval for repeat placements.");
+            }
             rules.Add(new StampRule(
                 stampId!,
                 [biome],
@@ -184,7 +201,9 @@ public sealed partial record SceneGenerationSettings(
                 edgeMin,
                 edgeMax,
                 required,
-                repeat));
+                repeat,
+                rule.GuaranteedRepeatsPerSide,
+                rule.ContinueNaturally ?? false));
         }
 
         // Phase 4c: cells erased with Erase Generated, and generated stamps removed.
@@ -377,7 +396,7 @@ public sealed partial record SceneGenerationSettings(
             exits.Sort((left, right) => left.X.CompareTo(right.X));
         }
 
-        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library, start, decorations, checkpoints, arrivals, exits);
+        return new SceneGenerationSettings(input.Seed!.Value, biome, area, rules, erased, suppressed, library.Count == 0 ? null : library, start, decorations, checkpoints, arrivals, exits, input.PlacementVersion);
     }
 
     private sealed record Input(
@@ -391,7 +410,8 @@ public sealed partial record SceneGenerationSettings(
         List<DecorationInput>? Decorations,
         List<StartInput>? Checkpoints = null,
         List<ArrivalInput>? Arrivals = null,
-        List<ExitInput>? Exits = null);
+        List<ExitInput>? Exits = null,
+        string? PlacementVersion = null);
 
     private sealed record ArrivalInput(string? Id, string? Name, int? X, int? Y);
 
@@ -417,5 +437,7 @@ public sealed partial record SceneGenerationSettings(
         double? EdgeMax,
         bool? Required,
         int? RepeatPastEdge,
-        string? Layer);
+        string? Layer,
+        int? GuaranteedRepeatsPerSide,
+        bool? ContinueNaturally);
 }

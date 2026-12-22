@@ -36,9 +36,11 @@ public static class SceneGenerator
     public static Chunk Generate(WorldDefinition world, SceneDefinition scene, int cx) =>
         Generate(world, scene, cx, null);
 
-    // Review prototype only. Existing published generators always pass null.
+    // An upgraded scene must never fall back to the legacy placement pass.
     internal static Chunk Generate(WorldDefinition world, SceneDefinition scene, int cx, PlacementPlan? plan)
     {
+        if (scene.PlacementVersion != null && plan == null)
+            throw new InvalidOperationException("Prepare this scene before generating chunks.");
         if (plan != null && !ReferenceEquals(plan.Scene, scene)) throw new ArgumentException(nameof(plan));
         if (!SupportedVersions.Contains(world.GeneratorVersion))
         {

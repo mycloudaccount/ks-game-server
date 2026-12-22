@@ -17,7 +17,20 @@ internal sealed partial class PlacementPlan
 
         internal Prepared(WorldDefinition source, string sceneId, int? returnsPerSide = null)
         {
-            world = JsonSerializer.Deserialize<WorldDefinition>(JsonSerializer.SerializeToUtf8Bytes(source))!;
+            // Edit leaves are sealed immutable records of strings and integers. Copy every
+            // list, but share the leaves. Round-trip the remaining nested graph privately.
+            var scenes = source.Scenes.ToArray();
+            var shell = source with { Scenes = scenes.Select(s => s with { Edits = null }).ToArray() };
+            var owned = JsonSerializer.Deserialize<WorldDefinition>(JsonSerializer.SerializeToUtf8Bytes(shell))!;
+            world = owned with
+            {
+                Scenes = owned.Scenes.Select((s, i) => s with
+                {
+                    Edits = scenes[i].Edits is { } e
+                        ? new SceneEdits(e.Tiles?.ToArray(), e.Erased?.ToArray(), e.Suppressed?.ToArray())
+                        : null
+                }).ToArray()
+            };
             definition = world.FindScene(sceneId) ?? throw new ArgumentException(nameof(sceneId));
             Version = world.VersionHash;
             plan = new PlacementPlan(definition, returnsPerSide: returnsPerSide);

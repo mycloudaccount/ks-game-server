@@ -50,6 +50,29 @@ public class PreparedRevisionTests
     }
 
     [Fact]
+    public void SnapshotOwnsEveryEditListAcrossScenes()
+    {
+        var tiles = new[] { new PlacedTile("main", 3, 80, "minecraft_stone") };
+        var erased = new[] { new ErasedCell("main", 11, 38) };
+        var suppressed = new[] { new SuppressedStamp(TestStamps.TreeId, 47) };
+        var scene = Scene with { Edits = new(tiles, erased, suppressed) };
+        var other = Scene with { Id = "other", Edits = new([], null, []) };
+        var world = World(scene) with { Scenes = [other, scene] };
+        var original = new PlacementPlan.Prepared(world, scene.Id, 0);
+        var prior = new PlacementPlan(scene, returnsPerSide: 0);
+        var expected = JsonSerializer.Serialize(ChunkJson.ToDocument(SceneGenerator.Generate(world, scene, 0, prior), world));
+        Assert.Equal(world.VersionHash, original.Version);
+        tiles[0] = new("main", 4, 82, "minecraft_dirt");
+        erased[0] = new("main", 3, 80);
+        suppressed[0] = new(TestStamps.TreeId, 63);
+        Assert.Equal(expected, JsonSerializer.Serialize(original.Chunk(0)));
+        var next = new PlacementPlan.Prepared(world, scene.Id, 0);
+        Assert.NotEqual(original.Version, next.Version);
+        Assert.Equal(world.VersionHash, next.Version);
+        Assert.NotEqual(original.Chunk(0).Hash, next.Chunk(0).Hash);
+    }
+
+    [Fact]
     public void ParallelReadsAndEvictionMatchUnindexedDocuments()
     {
         var world = World(Scene);

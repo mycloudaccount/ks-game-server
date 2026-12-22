@@ -5,7 +5,7 @@ namespace KingdomStack.World;
 internal sealed record TargetResult(int RuleIndex, int Anchor, Site? Site, string? Problem);
 
 /// <summary>Prototype for an explicitly upgraded scene. Input is a validated, immutable scene snapshot.</summary>
-internal sealed class PlacementPlan
+internal sealed partial class PlacementPlan
 {
     internal const int TargetLimit = 8192;
     private const int Radius = SceneGenerator.RequiredSearchRadius;
@@ -285,7 +285,8 @@ internal sealed class PlacementPlan
         if (scene.Rules.Any(r => !r.Required))
         {
             int start = from - SceneStamps.For(scene).MaxWidth + 1;
-            var offers = Offers(Math.Max(minX, start - spacing), Math.Min(maxX, to + spacing));
+            int lo = Math.Max(minX, start - spacing), hi = Math.Min(maxX, to + spacing);
+            var offers = pages == null ? Offers(lo, hi) : IndexedOffers(lo, hi);
             foreach (var c in offers)
             {
                 if (c.X > to || c.X + c.Stamp.Width <= from) continue;
@@ -298,10 +299,10 @@ internal sealed class PlacementPlan
         return kept.OrderBy(c => c.Priority).ThenBy(c => c.X).ToArray();
     }
 
-    private List<PlacementCandidate> Offers(int from, int to)
+    private List<PlacementCandidate> Offers(int from, int to, bool deferProtection = false)
     {
         var offers = new List<PlacementCandidate>();
-        var near = Nearby(from - spacing, to + spacing).ToArray();
+        var near = deferProtection ? [] : Nearby(from - spacing, to + spacing).ToArray();
         for (int r = 0; r < scene.Rules.Count; r++)
         {
             var rule = scene.Rules[r];
@@ -316,7 +317,7 @@ internal sealed class PlacementPlan
                 int end = x + stamp.Width - 1;
                 if (x < from || x > to || end > maxX) continue;
                 double edge = SceneGenerator.Edge(scene, x);
-                if (edge < rule.EdgeMin || edge > rule.EdgeMax || !Free(rule, x, x, end, near)) continue;
+                if (edge < rule.EdgeMin || edge > rule.EdgeMax || (!deferProtection && !Free(rule, x, x, end, near))) continue;
                 var surface = new StampTerrain(scene.Seed, rule.Fit, x, end);
                 if (surface.Natural(rule.Fit, stamp, x) is int y)
                     offers.Add(new(rule, stamp, x, y, ForestGenerator.Hash(scene.Seed + 600 + r, slot), false));

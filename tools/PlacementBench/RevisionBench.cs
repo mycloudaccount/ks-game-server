@@ -10,7 +10,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 
 // Local measurement harness. A blocked plan can be replayed for comparison, never published.
-internal static class RevisionBench
+internal static partial class RevisionBench
 {
     internal sealed record Revision(SceneDefinition Scene, int? Returns, int Format = 1);
     internal sealed record Snapshot(Revision Input, TargetResult[] Targets);
@@ -295,6 +295,11 @@ internal static class RevisionBench
 
     internal static async Task Run(string[] args)
     {
+        if (args is ["--compare"])
+        {
+            ComparePaths();
+            return;
+        }
         if (args is ["--reload", var file, var revision, var digest, var expected])
         {
             var cached = new Lazy<View>(() => Read(file, revision, digest));

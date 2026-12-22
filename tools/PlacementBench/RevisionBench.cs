@@ -295,6 +295,11 @@ internal static partial class RevisionBench
 
     internal static async Task Run(string[] args)
     {
+        if (args is ["--verify-hint"])
+        {
+            await VerifyHint();
+            return;
+        }
         if (args is ["--verify-active"])
         {
             VerifyActive();

@@ -12,7 +12,8 @@ var protection = new EphemeralDataProtectionProvider();
 builder.Services.AddSingleton<IDataProtectionProvider>(protection);
 builder.Services.AddSingleton<IUserContextProvider, TestPlayer>();
 builder.Services.AddHttpContextAccessor();
-var store = new TestStore();
+var contentEtags = args.Contains("--content-etags");
+var store = new TestStore(contentEtags);
 await using var app = builder.Build();
 app.Urls.Add("http://127.0.0.1:0");
 app.MapGroup("/api/worlds").MapPlayerMemory((_, owner, world) => (store, owner + "/" + world));
@@ -92,6 +93,68 @@ async Task<HttpResponseMessage> SplitPut(HttpResponseMessage basis, string mode,
 
 const string checkpoint = """{"facts":[],"talked":{"keeper":1},"checkpoints":{"meadow":33},"place":{"scene":"meadow","x":27,"y":5}}""";
 const string reset = """{"facts":[],"talked":{},"place":{"scene":"meadow","x":27,"y":5}}""";
+if (contentEtags)
+{
+    // Exercise the same HTTP routes as the controls. No production serializer changes.
+    store.SeedLegacy("a/demo", full);
+    using var old = await http.GetAsync("demo/memory");
+    var legacy = await old.Content.ReadFromJsonAsync<JsonElement>();
+    Check(legacy.GetProperty("checkpoints").GetProperty("meadow").GetInt32() == 21 &&
+          legacy.GetProperty("talked").GetProperty("keeper").GetInt32() == 1 &&
+          legacy.GetProperty("place").GetProperty("x").GetInt32() == 27, "metadata-free document loads");
+    using var firstEdit = await SplitPut(old, "progress", checkpoint);
+    Check((int)firstEdit.StatusCode == 204, "bound edit of legacy document");
+    await Put("demo/memory/place", 204);
+    var roundTrip = await http.GetFromJsonAsync<JsonElement>("demo/memory");
+    Check(roundTrip.GetProperty("place").GetProperty("x").GetInt32() == 35 &&
+          roundTrip.GetProperty("checkpoints").GetProperty("meadow").GetInt32() == 33 &&
+          !roundTrip.TryGetProperty("memoryrevision", out _), "legacy place and GET preserve progress and public shape");
+
+    // A takes a snapshot. B resets before A's conditional upload reaches the store.
+    // For ABA, B first changes the body, then resets to the original bytes.
+    foreach (var kind in new[] { "different-body", "identical-reset", "legacy-reset", "ABA" })
+    {
+        async Task LegacyFull(string json)
+        {
+            using var reply = await http.PutAsync("demo/memory", new StringContent(json));
+            Check((int)reply.StatusCode == 204, kind + " legacy full PUT");
+        }
+        await LegacyFull(kind == "different-body" ? full : reset);
+        using var basis = await http.GetAsync("demo/memory");
+        var original = await store.DownloadAsync("a/demo", default) ?? throw new Exception();
+        string? resetRevision = null;
+        store.BeforeWrite = async () =>
+        {
+            if (kind == "ABA")
+            {
+                await LegacyFull(full);
+                var middle = await store.DownloadAsync("a/demo", default) ?? throw new Exception();
+                Check(middle.Properties.ETag != original.Properties.ETag, "ABA intermediate body differs");
+            }
+            if (kind is "legacy-reset" or "ABA") await LegacyFull(reset);
+            else
+            {
+                using var cleared = await SplitPut(basis, "reset", reset);
+                Check((int)cleared.StatusCode == 204, kind + " bound reset");
+            }
+            using var afterReset = await http.GetAsync("demo/memory");
+            resetRevision = Header(afterReset, "X-Memory-Progress");
+            var stored = await store.DownloadAsync("a/demo", default) ?? throw new Exception();
+            var same = original.Content.ToMemory().Span.SequenceEqual(stored.Content.ToMemory().Span);
+            Check(resetRevision != Header(basis, "X-Memory-Progress"), kind + " progress revision changed");
+            Console.WriteLine($"{kind}: same bytes={same}, same ETag={original.Properties.ETag == stored.Properties.ETag}");
+        };
+        using var stale = await SplitPut(basis, "progress", checkpoint);
+        using var final = await http.GetAsync("demo/memory");
+        var saved = await final.Content.ReadFromJsonAsync<JsonElement>();
+        var kept = resetRevision != null && Header(final, "X-Memory-Progress") == resetRevision &&
+            (!saved.TryGetProperty("checkpoints", out var flags) || flags.ValueKind == JsonValueKind.Null);
+        var ok = (int)stale.StatusCode == 412 && kept;
+        Console.WriteLine($"{(ok ? "PASS" : "FAIL")} {kind}: stale PUT {(int)stale.StatusCode}, reset preserved={kept}");
+        if (!ok) Environment.ExitCode = 1;
+    }
+    return;
+}
 foreach (var rival in new[] { "place", "progress", "reset", "competing" })
 {
     await Put("demo/memory", 204);
@@ -128,7 +191,7 @@ sealed class TestPlayer(IHttpContextAccessor current) : IUserContextProvider
     public Task<AzureStorageIdentityInfo> GetIdentityInfoAsync(CancellationToken ct) => throw new NotSupportedException();
 }
 
-sealed class TestStore : IBlobStore
+sealed class TestStore(bool contentEtags) : IBlobStore
 {
     readonly Dictionary<string, StoredBlob> blobs = new();
     public int Writes { get; private set; }
@@ -156,11 +219,25 @@ sealed class TestStore : IBlobStore
                 Race = false;
                 throw new BlobConditionFailedException(412, "Concurrent write");
             }
-            var props = new StoredBlobProperties((++Writes).ToString(), data.ToMemory().Length, "application/json",
-                DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, options.Metadata!);
+            Writes++;
+            var props = Properties(data, options.Metadata!);
             blobs[name] = new(data, props);
             return props;
         }
+    }
+    // Model equality of object bytes only. No attempt to predict a provider's literal ETag.
+    private StoredBlobProperties Properties(BinaryData data, IReadOnlyDictionary<string, string> metadata)
+    {
+        var tag = contentEtags
+            ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data.ToMemory().Span))
+            : Writes.ToString();
+        return new(tag, data.ToMemory().Length, "application/json",
+            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, metadata);
+    }
+    public void SeedLegacy(string name, string json)
+    {
+        var data = BinaryData.FromString(json);
+        blobs[name] = new(data, Properties(data, new Dictionary<string, string>()));
     }
     public string GetUri(string name) => throw new NotSupportedException();
     public Task<StoredBlobStream?> OpenReadAsync(string name, CancellationToken ct) => throw new NotSupportedException();

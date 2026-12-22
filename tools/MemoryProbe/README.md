@@ -14,6 +14,14 @@ node tools/save-integrity/account-isolation.mjs
 
 The two-tab fixture runs Explorer's WorldMemory module in Edge. One tab's PUT waits while a second tab commits. It checks both orders, concurrent checkpoint changes, resets, older clients, draft download and account/world isolation. The server probe also interleaves writes between reading a blob and conditionally replacing it.
 
+## Storage review gate
+
+Run `dotnet run --project tools/MemoryProbe -- --content-etags` separately. The default test store gives every write a new ETag. The extra mode derives equality from the bytes only, using SHA-256 as a deterministic stand-in. It makes no live S3 calls and does not predict literal ETag values.
+
+The test holds a conditional progress upload after it reads a blob. Another request resets the journal, then the held PUT resumes. A fourth case goes from empty to populated to empty again. Every reset should cause the held PUT to return 412 and leave the reset intact. The command exits nonzero if a stale write succeeds. On the metadata-only implementation the changed-body control passes and the identical bound reset, identical legacy reset and ABA cases fail. Keep the release on hold until the storage change is reviewed and these failures are fixed.
+
+The data bucket is imported in `infra/aws/cdk/lib/api-stack.ts`. Its live encryption configuration was not inspected. [AWS documents how ETags depend on content and encryption](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html). Metadata is insufficient to guarantee a different ETag on each write.
+
 ## Contract and deployment order
 
 1. Ship the API first. All instances need the same ASP.NET Data Protection key ring and application name. On AWS the existing DataProtection SSM path provides this. Verify forwarding of the X-Memory-* headers and both bound paths through the dev proxy before releasing the client.

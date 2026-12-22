@@ -1,0 +1,287 @@
+using System.Runtime.CompilerServices;
+
+namespace KingdomStack.World;
+
+internal sealed record TargetResult(int RuleIndex, int Anchor, Site? Site, string? Problem);
+
+/// <summary>Prototype for an explicitly upgraded scene. Input is a validated, immutable scene snapshot.</summary>
+internal sealed class PlacementPlan
+{
+    internal const int TargetLimit = 8192;
+    private const int Radius = SceneGenerator.RequiredSearchRadius;
+    private const int Reach = LibraryStamps.MaxWidth + StampTerrain.Shoulder + 2;
+    private readonly SceneDefinition scene;
+    private readonly int minX, maxX, spacing;
+    private readonly HashSet<int> closedColumns = [];
+    private readonly HashSet<int> protectedColumns = [];
+    private readonly HashSet<(string Stamp, int X)> suppressed = [];
+    private readonly Dictionary<int, List<Reservation>> buckets = [];
+    private readonly List<TargetResult> results = [];
+    private readonly record struct Target(int Ring, int Side, int Rule, int Anchor, int First, int Last);
+    private sealed record Reservation(PlacementCandidate Item, int Left, int Right, Site Site);
+
+    public IReadOnlyList<TargetResult> Results => results.AsReadOnly();
+    public bool Blocked => results.Any(result => result.Problem != null);
+    public SceneDefinition Scene => scene;
+
+    // One plan per live snapshot. No cross-scene cache keyed by IDs, seeds or mutable editor state.
+    private static readonly ConditionalWeakTable<SceneDefinition, Lazy<PlacementPlan>> Plans = new();
+    public static PlacementPlan For(SceneDefinition scene) =>
+        Plans.GetValue(scene, key => new Lazy<PlacementPlan>(() => new PlacementPlan(key))).Value;
+
+    internal PlacementPlan(SceneDefinition scene, int maxChunk = 10_000)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxChunk);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maxChunk, 10_000);
+        this.scene = scene;
+        minX = -maxChunk * ChunkLayout.Width;
+        maxX = maxChunk * ChunkLayout.Width + ChunkLayout.Width - 1;
+        spacing = Math.Max(Reach, scene.Rules.Select(r => Math.Max(r.AnyStampSpacing, r.SameStampSpacing)).DefaultIfEmpty().Max());
+        var targets = Schedule();
+        ProtectAuthored();
+        if (Blocked) return;
+        foreach (var t in targets.OrderBy(t => t.Ring).ThenBy(t => t.Side).ThenBy(t => t.Rule))
+            Place(t);
+    }
+
+    private List<Target> Schedule()
+    {
+        var targets = new List<Target>();
+        for (int i = 0; i < scene.Rules.Count; i++)
+        {
+            var rule = scene.Rules[i];
+            if (!rule.Required) continue;
+            if (scene.IntendedArea is not { } a)
+            {
+                results.Add(new(i, 0, null, "Choose an intended area for this required stamp."));
+                continue;
+            }
+            if (a.StartX < minX || a.EndX > maxX + 1)
+            {
+                results.Add(new(i, 0, null, "Keep the intended area inside the playable extent."));
+                continue;
+            }
+            int w = SceneStamps.For(scene).Get(rule.Stamp).Width;
+            int d = rule.RepeatPastEdge;
+            int left = Math.Max(a.StartX, minX), right = Math.Min(a.EndX - 1, maxX);
+            int center = (a.StartX + a.EndX) / 2 - w / 2;
+            int before = d > 0 ? Math.Max(0, (a.StartX - w - minX) / d) : 0;
+            int after = d > 0 ? Math.Max(0, (maxX - w + 1 - a.EndX) / d) : 0;
+            if (targets.Count + 1 + before + after > TargetLimit)
+            {
+                results.Add(new(i, center, null, $"Plan exceeds {TargetLimit} targets. Increase return distance or disable returns."));
+                return [];
+            }
+            targets.Add(new(0, 0, i, center, Math.Max(left, center - Radius), Math.Min(right - w + 1, center + Radius)));
+            int shift = Math.Min(Radius, Math.Max(0, (d - 1) / 2));
+            for (int k = 1; k <= before; k++)
+            {
+                int x = a.StartX - w - k * d;
+                targets.Add(new(k, -1, i, x, Math.Max(minX, x - shift), x + shift));
+            }
+            for (int k = 1; k <= after; k++)
+            {
+                int x = a.EndX + k * d;
+                targets.Add(new(k, 1, i, x, x - shift, Math.Min(maxX - w + 1, x + shift)));
+            }
+        }
+        return targets;
+    }
+
+    private void ProtectAuthored()
+    {
+        void Guard(int x)
+        {
+            for (int dx = -2; dx <= 2; dx++) protectedColumns.Add(x + dx);
+        }
+        Guard(scene.Start?.X ?? 8);
+        foreach (var p in scene.Arrivals ?? []) Guard(p.X);
+        foreach (var p in scene.Exits ?? []) Guard(p.X);
+        foreach (var p in scene.Checkpoints ?? []) Guard(p.X);
+        foreach (var p in scene.Npcs ?? []) Guard((int)Math.Floor(p.X));
+        foreach (var p in scene.Enemies ?? []) Guard((int)Math.Floor(p.X));
+        // Deliberately conservative until the Studio protection contract is agreed.
+        foreach (var p in scene.Edits?.Tiles ?? []) protectedColumns.Add(p.X);
+        foreach (var p in scene.Edits?.Erased ?? []) protectedColumns.Add(p.X);
+        foreach (var p in scene.Edits?.Suppressed ?? []) suppressed.Add((p.Stamp, p.X));
+        foreach (var h in scene.HandPlaced)
+        {
+            var stamp = SceneStamps.For(scene).Get(h.Stamp);
+            var rule = scene.Rules.FirstOrDefault(r => r.Stamp == h.Stamp)
+                ?? new StampRule(h.Stamp, [scene.Biome], StampFit.FlatMain, 0, 12, 1);
+            int y = stamp.Layer == "background" ? ForestGenerator.BackgroundSurfaceHeight(scene.Seed, h.X)
+                : ForestGenerator.MainSurfaceHeight(scene.Seed, h.X);
+            Reserve(rule, stamp, new Site(h.X, y, []), 3);
+        }
+    }
+
+    private static int Bucket(int x) => ForestGenerator.FloorDiv(x, 128);
+    private void Reserve(StampRule rule, Stamp stamp, Site site, int priority)
+    {
+        var item = new PlacementCandidate(rule, stamp, site.X, site.Y, priority, true);
+        int bucket = Bucket(site.X);
+        if (!buckets.TryGetValue(bucket, out var entries)) buckets.Add(bucket, entries = []);
+        int left = site.X, right = site.X + stamp.Width - 1;
+        foreach (var change in site.Changes)
+        {
+            left = Math.Min(left, change.X);
+            right = Math.Max(right, change.X);
+        }
+        entries.Add(new(item, left, right, site));
+        for (int i = left; i <= right; i++) closedColumns.Add(i);
+    }
+
+    private IEnumerable<Reservation> Nearby(int from, int to)
+    {
+        for (int b = Bucket(from); b <= Bucket(to); b++)
+            if (buckets.TryGetValue(b, out var items))
+                foreach (var item in items)
+                    if (item.Item.X >= from && item.Item.X <= to) yield return item;
+    }
+
+    private static int Distance(StampRule a, StampRule b) => a.Stamp == b.Stamp
+        ? Math.Max(a.SameStampSpacing, b.SameStampSpacing) : Math.Max(a.AnyStampSpacing, b.AnyStampSpacing);
+
+    private bool Free(StampRule rule, int x, int left, int right, Reservation[] nearby)
+    {
+        for (int i = left - 1; i <= right + 1; i++)
+            if (protectedColumns.Contains(i)) return false;
+        foreach (var r in nearby)
+            if ((left <= r.Right + 1 && right >= r.Left - 1) || Math.Abs(x - r.Item.X) < Distance(rule, r.Item.Rule))
+                return false;
+        return true;
+    }
+
+    private static bool Supported(StampRule rule, Stamp stamp)
+    {
+        if (rule.Fit == StampFit.Gap)
+            return stamp.Layer == "main" && stamp.Width >= 3 && stamp.Height == 1 && stamp.Cells.Count == stamp.Width;
+        // A solid Main wall can sever a walking route. Only allow a single step until
+        // explicit doorway/path metadata is available. Non-collision layers can use Main ground.
+        if (stamp.Layer == "main" && (rule.Fit != StampFit.FlatMain || stamp.Height > 1)) return false;
+        if (rule.Fit == StampFit.FlatBackground && stamp.Layer != "background") return false;
+        return stamp.Cells.Any(c => c.Dy == 0);
+    }
+
+    private void Place(Target t)
+    {
+        var rule = scene.Rules[t.Rule];
+        var stamp = SceneStamps.For(scene).Get(rule.Stamp);
+        void Fail(string reason) => results.Add(new(t.Rule, t.Anchor, null, reason));
+        if (t.First > t.Last) { Fail("Widen the intended area to fit the full footprint."); return; }
+        if (!rule.Biomes.Contains(scene.Biome)) { Fail("Choose a compatible biome."); return; }
+        if (!Supported(rule, stamp)) { Fail("Check support and fit. Move tall solid structures off the collision layer."); return; }
+        var near = Nearby(t.First - spacing, t.Last + spacing).ToArray();
+        var ground = new StampTerrain(scene.Seed, rule.Fit, t.First, t.Last + stamp.Width - 1);
+        Site? best = null;
+        bool free = false;
+        for (int x = t.First; x <= t.Last; x++)
+        {
+            if (suppressed.Contains((rule.Stamp, x)))
+            {
+                Fail("A suppressed instance is in this search window. Restore it or change the rule.");
+                return;
+            }
+            if (!Free(rule, x, x, x + stamp.Width - 1, near)) continue;
+            free = true;
+            if (ground.Natural(rule.Fit, stamp, x) is int y &&
+                (best == null || Rank(x).CompareTo(Rank(best.X)) < 0)) best = new Site(x, y, []);
+        }
+        if (!free) { Fail("Protected content or stamp spacing blocks all sites. Move the target or widen the area."); return; }
+        if (best == null && rule.Fit != StampFit.FlatBackground)
+        {
+            bool gap = rule.Fit == StampFit.Gap;
+            var area = scene.IntendedArea!;
+            int first = t.Side < 0 ? minX : t.Side == 0 ? area.StartX : area.EndX;
+            int last = t.Side > 0 ? maxX : t.Side == 0 ? area.EndX - 1 : area.StartX - 1;
+            for (int x = t.First; x <= t.Last; x++)
+            {
+                if (!Free(rule, x, x, x + stamp.Width - 1, near)) continue;
+                int level = ground.BaseLevel(x, stamp.Width, gap);
+                for (int h = level - 2; h <= level + 2; h++)
+                {
+                    var candidate = ground.Prepare(stamp, x, gap, h, first, last);
+                    if (candidate == null || best != null && Score(candidate).CompareTo(Score(best)) >= 0) continue;
+                    int left = x, right = x + stamp.Width - 1;
+                    foreach (var c in candidate.Changes)
+                    {
+                        left = Math.Min(left, c.X);
+                        right = Math.Max(right, c.X);
+                    }
+                    if (Free(rule, x, left, right, near)) best = candidate;
+                }
+            }
+        }
+        if (best == null) { Fail("No safe fit within the grading and water limits. Change fit, area or seed."); return; }
+        Reserve(rule, stamp, best, 2);
+        results.Add(new(t.Rule, t.Anchor, best, null));
+
+        (int, int) Rank(int x) => (Math.Abs(x - t.Anchor), -x);
+        (int, int, (int, int), int) Score(Site p) => (p.Cost, p.Peak, Rank(p.X), p.Y);
+    }
+
+    internal IReadOnlyList<PlacementCandidate> ApplyTo(Dictionary<string, byte[]> layers, int from, int to)
+    {
+        if (from < minX || to > maxX) throw new ArgumentOutOfRangeException(nameof(from));
+        var kept = new List<PlacementCandidate>();
+        foreach (var r in Nearby(from - Reach, to + Reach))
+        {
+            foreach (var c in r.Site.Changes)
+            {
+                if (c.X < from || c.X > to) continue;
+                for (int y = Math.Min(c.Before, c.After) - 1; y < Math.Max(c.Before, c.After); y++)
+                    layers["main"][ChunkLayout.Index(c.X - from, y)] = y >= c.After ? ForestGenerator.Empty
+                        : y == c.After - 1 ? ForestGenerator.Grass : ForestGenerator.Dirt;
+            }
+            if (r.Item.X <= to && r.Item.X + r.Item.Stamp.Width > from) kept.Add(r.Item);
+        }
+        // Compare all viable offers, including higher-ranked offers dropped by another neighbor.
+        // Only anchors that can touch this chunk need a final decision.
+        if (scene.Rules.Any(r => !r.Required))
+        {
+            int start = from - SceneStamps.For(scene).MaxWidth + 1;
+            var offers = Offers(Math.Max(minX, start - spacing), Math.Min(maxX, to + spacing));
+            foreach (var c in offers)
+            {
+                if (c.X > to || c.X + c.Stamp.Width <= from) continue;
+                if (offers.Any(other => SceneGenerator.Outranks(other, c) &&
+                    (Math.Abs(c.X - other.X) < Distance(c.Rule, other.Rule) ||
+                     other.X < c.X + c.Stamp.Width && c.X < other.X + other.Stamp.Width))) continue;
+                if (!suppressed.Contains((c.Rule.Stamp, c.X))) kept.Add(c);
+            }
+        }
+        return kept.OrderBy(c => c.Priority).ThenBy(c => c.X).ToArray();
+    }
+
+    private List<PlacementCandidate> Offers(int from, int to)
+    {
+        var offers = new List<PlacementCandidate>();
+        var near = Nearby(from - spacing, to + spacing).ToArray();
+        for (int r = 0; r < scene.Rules.Count; r++)
+        {
+            var rule = scene.Rules[r];
+            if (rule.Required || !rule.Biomes.Contains(scene.Biome) || rule.Chance == 0) continue;
+            var stamp = SceneStamps.For(scene).Get(rule.Stamp);
+            if (!Supported(rule, stamp)) continue;
+            const int size = SceneGenerator.SlotSize;
+            for (int slot = ForestGenerator.FloorDiv(from, size); slot <= ForestGenerator.FloorDiv(to, size); slot++)
+            {
+                if (ForestGenerator.Hash(scene.Seed + 500 + r, slot) >= rule.Chance) continue;
+                int x = slot * size + (int)(ForestGenerator.Hash(scene.Seed + 400 + r, slot) * size);
+                int end = x + stamp.Width - 1;
+                if (x < from || x > to || end > maxX) continue;
+                double edge = SceneGenerator.Edge(scene, x);
+                if (edge < rule.EdgeMin || edge > rule.EdgeMax || !Free(rule, x, x, end, near)) continue;
+                var surface = new StampTerrain(scene.Seed, rule.Fit, x, end);
+                if (surface.Natural(rule.Fit, stamp, x) is int y)
+                    offers.Add(new(rule, stamp, x, y, ForestGenerator.Hash(scene.Seed + 600 + r, slot), false));
+            }
+        }
+        return offers;
+    }
+
+    internal bool ExcludesDecoration(int x)
+    {
+        return protectedColumns.Contains(x) || closedColumns.Contains(x);
+    }
+}

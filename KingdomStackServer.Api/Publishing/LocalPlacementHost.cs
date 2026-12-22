@@ -26,17 +26,17 @@ internal sealed class LocalPlacementHost : IDisposable
     private const int ResidentMiB = 3 * 32 + 64;
     private const int RequestMiB = 40;
     private bool disposed;
-    private static bool TryReserve(int amount)
+    internal static bool TryReserve(int amount, int minimumFree = 0)
     {
         lock (BudgetLock)
         {
-            if (availableMiB < amount) return false;
+            if (availableMiB < amount + minimumFree) return false;
             availableMiB -= amount;
             return true;
         }
     }
 
-    private static void ReturnBudget(int amount)
+    internal static void ReturnBudget(int amount)
     {
         lock (BudgetLock) availableMiB += amount;
     }
@@ -62,7 +62,7 @@ internal sealed class LocalPlacementHost : IDisposable
         file = Path.Combine(directory, "input.json");
         writer = new FileStream(Path.Combine(directory, "writer.lock"), FileMode.OpenOrCreate,
             FileAccess.ReadWrite, FileShare.None);
-        if (!TryReserve(ResidentMiB))
+        if (!TryReserve(ResidentMiB, RequestMiB))
         {
             writer.Dispose();
             throw new IOException("Local worker full.");
@@ -164,6 +164,13 @@ internal sealed class LocalPlacementHost : IDisposable
                 slots.Release();
                 return Results.StatusCode(503);
             }
+            // Endpoint filters finish before IResult writes the response.
+            context.HttpContext.Response.OnCompleted(() =>
+            {
+                ReturnBudget(RequestMiB);
+                slots.Release();
+                return Task.CompletedTask;
+            });
             try { return await next(context); }
             catch (PublishException e) { return Results.BadRequest(new { message = e.Message }); }
             catch (InvalidDataException) { return Results.StatusCode(503); }
@@ -173,7 +180,6 @@ internal sealed class LocalPlacementHost : IDisposable
             catch (KeyNotFoundException) { return Results.NotFound(); }
             catch (ArgumentException) { return Results.NotFound(); }
             catch (InvalidOperationException) { return Results.Conflict(); }
-            finally { ReturnBudget(RequestMiB); slots.Release(); }
         });
         var signed = routes.MapGroup("/api/worlds/placement").RequireAuthorization();
         signed.AddEndpointFilter(async (context, next) =>
@@ -199,7 +205,12 @@ internal sealed class LocalPlacementHost : IDisposable
         }).AllowAnonymous();
         routes.MapGet("/chunks/{version}/{scene}/{cx:int}.json", (HttpContext context, string version, string scene, int cx) =>
         {
-            var bytes = session.PublicChunk(version, scene, cx);
+            var bytes = session.PublicChunk(version, scene, cx, revision =>
+                context.Response.OnCompleted(() =>
+                {
+                    GC.KeepAlive(revision);
+                    return Task.CompletedTask;
+                }));
             context.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
             return Results.Bytes(bytes, "application/json");
         }).AllowAnonymous();

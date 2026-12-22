@@ -91,10 +91,21 @@ public static class WorldEndpoints
             HttpContext context,
             WorldRegistry registry,
             IOptions<ChunkStorageOptions> options,
-            IAmazonS3 s3,
             ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
+            if (registry.Verified is { } verified && Worlds.FindByVersionHash(version) == null)
+            {
+                if (Math.Abs((long)cx) > options.Value.MaxAbsChunkX) return Results.NotFound();
+                var selected = verified.Resolve(version);
+                if (selected == null || !selected.Describe((w, _) => w.FindScene(sceneId) != null))
+                    return Results.NotFound();
+                context.Response.OnCompleted(() => { GC.KeepAlive(selected); return Task.CompletedTask; });
+                var bytes = selected.Chunk(sceneId, cx);
+                context.Response.Headers.CacheControl = ImmutableCacheControl;
+                context.Response.Headers["X-Ks-Chunk-Source"] = "generated";
+                return Results.Bytes(bytes, "application/json");
+            }
             var world = await registry.FindByVersionAsync(version, cancellationToken);
             var scene = world?.FindScene(sceneId);
             if (world is null || scene is null || Math.Abs((long)cx) > options.Value.MaxAbsChunkX)
@@ -113,7 +124,7 @@ public static class WorldEndpoints
                 try
                 {
                     using var body = new MemoryStream(json, writable: false);
-                    await s3.PutObjectAsync(new PutObjectRequest
+                    await context.RequestServices.GetRequiredService<IAmazonS3>().PutObjectAsync(new PutObjectRequest
                     {
                         BucketName = bucket,
                         Key = $"chunks/{version}/{scene.Id}/{cx}.json",
@@ -142,7 +153,7 @@ public static class WorldEndpoints
         signedIn.MapPost("/publish", async (
             PublishRequest request,
             IUserContextProvider users,
-            AzureBlobProxyService games,
+            HttpContext context,
             WorldRegistry registry,
             CancellationToken cancellationToken) =>
         {
@@ -165,6 +176,14 @@ public static class WorldEndpoints
                 return Results.Unauthorized();
             }
 
+            if (registry.Verified is { } verified)
+            {
+                if (string.IsNullOrEmpty(request.PlacementTicket)) return Results.Conflict();
+                var record = verified.Publish(user.ScopeKey, request.GameId, user.DisplayName,
+                    request.PlacementTicket, cancellationToken);
+                return Results.Ok(ToStatus(record));
+            }
+            var games = context.RequestServices.GetRequiredService<AzureBlobProxyService>();
             var saved = await games.GetUserGameJsonAsync(user.ScopeKey, request.GameId, cancellationToken);
             var game = saved is null ? null : GameWorldBuilder.Read((saved.Document ?? saved.Game) ?? default);
             if (game is null)
@@ -200,9 +219,10 @@ public static class WorldEndpoints
         // which may not be saved or published yet. Nothing is stored or cached.
         signedIn.MapPost("/preview-chunks", async (
             PreviewRequest request,
+            WorldRegistry registry,
             IOptions<ChunkStorageOptions> options,
             IUserContextProvider users,
-            AzureBlobProxyService games,
+            HttpContext context,
             CancellationToken cancellationToken) =>
         {
             if (string.IsNullOrWhiteSpace(request.GameId) || string.IsNullOrWhiteSpace(request.SceneId)
@@ -216,6 +236,21 @@ public static class WorldEndpoints
                 return Results.BadRequest(new { message = $"Ask for 1 to {MaxPreviewChunks} chunks within the scene's limits." });
             }
 
+            if (registry.Verified is { } verified)
+            {
+                context.Response.Headers.CacheControl = "private, no-store";
+                var owner = await users.GetUserContextAsync(cancellationToken);
+                // The isolated saved-document contract refuses unsaved overrides.
+                if (request.Generation != null) return Results.BadRequest(new { message = "Save settings before verified preview." });
+                var preview = verified.Prepare(verified.Index(), owner.ScopeKey, request.GameId, cancellationToken);
+                int index = Array.IndexOf(preview.StudioIds, request.SceneId);
+                if (index < 0) return Results.NotFound();
+                var selected = preview.Revision;
+                context.Response.OnCompleted(() => { GC.KeepAlive(selected); return Task.CompletedTask; });
+                var documents = cxs.Select(x => ChunkJson.Deserialize(selected.Chunk(preview.SceneIds[index], x))).ToList();
+                return Results.Ok(new { chunks = documents, placementTicket = preview.Ticket, selected.Issues, preview.Warnings });
+            }
+            var games = context.RequestServices.GetRequiredService<AzureBlobProxyService>();
             // Phase 4d: stack stamps come from the signed-in creator's library, as when publishing.
             IReadOnlyDictionary<string, StackStampSource>? stackStamps = null;
             var stampIds = request.Generation is { } generation ? SceneGenerationSettings.StackStampIds(generation) : [];
@@ -343,7 +378,7 @@ public static class WorldEndpoints
         warnings = warnings ?? [],
     };
 
-    public sealed record PublishRequest(string GameId);
+    public sealed record PublishRequest(string GameId, string? PlacementTicket = null);
 
     public sealed record PreviewRequest(string GameId, string SceneId, string? SceneName, System.Text.Json.JsonElement? Generation, List<int>? Cx);
 

@@ -28,6 +28,19 @@ internal static class SessionBench
         var tiles = Enumerable.Range(0, wide ? 0 : 50000)
             .Select(i => new StudioTile("details", 512 + i / 25, -30 - i % 25, "minecraft_stone")).ToArray();
         var game = new StudioGame("game", "Game", "valley", [new StudioScene("valley", "Valley", settings, tiles)]);
+        var model = GameWorldBuilder.BuildCore("world", game, new List<string>(), new Dictionary<string, StackStampSource>(),
+            new Dictionary<string, WorldCharacter>(), true);
+        long reservation = PlacementSession.Admit(model);
+        int copies = 1;
+        while (copies <= 32)
+        {
+            var scenes = Enumerable.Range(0, copies + 1).Select(i => model.Scenes[0] with { Id = $"s{i}" }).ToArray();
+            try { PlacementSession.Admit(model with { Scenes = scenes }); }
+            catch (IOException) { break; }
+            copies++;
+        }
+        if (copies > 32) throw new InvalidOperationException("Expected bounded revision admission");
+        Console.WriteLine($"estimated bytes={reservation} scenes admitted={copies} refused={copies + 1}");
         long live = GC.GetTotalMemory(true);
         long start = GC.GetAllocatedBytesForCurrentThread();
         var sw = Stopwatch.StartNew();

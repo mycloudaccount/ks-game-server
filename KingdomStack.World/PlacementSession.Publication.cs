@@ -9,7 +9,11 @@ internal sealed partial class PlacementSession
     // Keep only the active revision and one historical revision hot. Readers hold their
     // selected object through serialization even if another request replaces that slot.
     private readonly PublicationArchive? archive;
+    private readonly object readers = new();
     private Revision? historical;
+    private readonly Dictionary<string, Lazy<Revision>> loading = new(StringComparer.Ordinal);
+    private int restores;
+    internal int RestoreCount => Volatile.Read(ref restores);
     internal string? Head => Volatile.Read(ref published)?.Version;
 
     internal T Describe<T>(Func<WorldDefinition, string, T> project, T missing)
@@ -20,13 +24,20 @@ internal sealed partial class PlacementSession
 
     private void Activate(Revision revision)
     {
-        if (published?.Key != revision.Key) historical = published;
-        Volatile.Write(ref published, revision);
+        lock (readers)
+        {
+            if (published?.Key != revision.Key) historical = published;
+            Volatile.Write(ref published, revision);
+        }
     }
 
     private Revision? FindPublished(string key)
     {
-        if (historical?.Key == key) return historical;
+        lock (readers)
+        {
+            if (published?.Key == key) return published;
+            if (historical?.Key == key) return historical;
+        }
         if (archive == null) return null;
         string? version = archive.Find(key);
         return version == null ? null : Resolve(version);
@@ -34,22 +45,42 @@ internal sealed partial class PlacementSession
 
     private Revision Resolve(string version)
     {
-        if (published?.Version == version) return published;
-        if (historical?.Version == version) return historical;
-        if (archive == null) throw new KeyNotFoundException();
-        var found = archive.Load(version);
-        historical = found;
-        return found;
+        Lazy<Revision> load;
+        lock (readers)
+        {
+            if (published?.Version == version) return published;
+            if (historical?.Version == version) return historical;
+            if (archive == null) throw new KeyNotFoundException();
+            if (!loading.TryGetValue(version, out load!))
+                loading.Add(version, load = new Lazy<Revision>(() =>
+                {
+                    Interlocked.Increment(ref restores);
+                    return archive.Load(version);
+                }));
+        }
+        try
+        {
+            var found = load.Value;
+            lock (readers)
+                if (published?.Version != version) historical = found;
+            return found;
+        }
+        finally
+        {
+            lock (readers)
+                if (loading.GetValueOrDefault(version) == load) loading.Remove(version);
+        }
     }
 
     // Public requests never consult draft or take an owner credential.
-    internal byte[] PublicChunk(string version, string scene, int cx)
+    internal byte[] PublicChunk(string version, string scene, int cx, Action<object>? pin = null)
     {
         var selected = Volatile.Read(ref published);
         if (selected?.Version != version)
         {
-            lock (gate) selected = Resolve(version);
+            selected = Resolve(version);
         }
+        pin?.Invoke(selected);
         return selected.Chunk(scene, cx);
     }
 
@@ -66,7 +97,7 @@ internal sealed partial class PlacementSession
         }
     }
 
-    private sealed partial class Revision
+    internal sealed partial class Revision
     {
         private sealed record Artifact(WorldDefinition World, Dictionary<string, TargetResult[]> Plans);
         internal string Version => version;
@@ -94,7 +125,7 @@ internal sealed partial class PlacementSession
         private sealed record Entry(string Key, string Digest, int Length);
         private sealed record Catalog(string? Head, Dictionary<string, Entry> Versions);
         private readonly string root, index, id;
-        private Catalog catalog;
+        private volatile Catalog catalog;
         private const int MaxBlob = 8 * 1024 * 1024;
         private const long MaxDisk = 128L * 1024 * 1024;
         internal string? Head => catalog.Head;

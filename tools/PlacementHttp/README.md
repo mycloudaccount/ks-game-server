@@ -10,7 +10,9 @@ dotnet run -c Release --project tools/PlacementHttp
 dotnet run -c Release --project tools/PlacementBench -- --continuation
 ```
 
-225 world tests passed. The second command runs real Kestrel on an ephemeral loopback port with temporary directories, ephemeral ASP.NET bearer tickets and no cloud storage. It starts three successive hosts over the same files. The isolated API mapper is only registered by the harness. Production registration, credentials and remote services are untouched.
+227 world tests passed. The second command runs real Kestrel on an ephemeral loopback port with temporary directories, ephemeral ASP.NET bearer tickets and no cloud storage. It starts three successive hosts over the same files. The isolated API mapper is only registered by the harness. Production registration, credentials and remote services are untouched.
+
+See [the conditional registry proof](RegistryProof.md) for the separate two-worker exercise against the API routes.
 
 ## Contract and controls
 

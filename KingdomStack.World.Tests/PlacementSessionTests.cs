@@ -268,4 +268,66 @@ public class PlacementSessionTests
         Assert.Throws<PublishException>(() => Prepare(session, Game(repeats: 5000, interval: 16)));
         Assert.Throws<InvalidOperationException>(() => session.Publish(Owner, next.Revision));
     }
+
+    private sealed class PausedScenes(StudioScene scene, TaskCompletionSource entered, ManualResetEventSlim resume)
+        : IReadOnlyList<StudioScene>
+    {
+        public int Count
+        {
+            get
+            {
+                entered.TrySetResult();
+                if (!resume.Wait(TimeSpan.FromSeconds(20))) throw new TimeoutException();
+                return 1;
+            }
+        }
+
+        public StudioScene this[int index] => index == 0 ? scene : throw new ArgumentOutOfRangeException();
+        public IEnumerator<StudioScene> GetEnumerator() { yield return scene; }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HistoricalReadersFinishWhileCreatorIsPausedInsideNormalization(bool cold)
+    {
+        var folder = Directory.CreateTempSubdirectory("placement-reader-");
+        using var resume = new ManualResetEventSlim();
+        try
+        {
+            var writer = new PlacementSession(Owner, "game", "world", folder.FullName);
+            var a = Prepare(writer, Game(more: true));
+            var expected = writer.PreviewChunk(Owner, a.Revision, "valley", -760);
+            writer.Publish(Owner, a.Revision);
+            var version = writer.Head!;
+            var b = Prepare(writer, Game());
+            writer.Publish(Owner, b.Revision);
+            var session = cold ? new PlacementSession(Owner, "game", "world", folder.FullName) : writer;
+            int initial = session.RestoreCount;
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var c = Game(interval: 256);
+            var planning = Task.Factory.StartNew(() => Prepare(session, c with
+            {
+                Scenes = new PausedScenes(c.Scenes[0], entered, resume)
+            }), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            try
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var clients = Enumerable.Range(0, 8).Select(_ =>
+                    Task.Run(() => session.PublicChunk(version, "valley", -760)));
+                var bytes = await Task.WhenAll(clients).WaitAsync(TimeSpan.FromSeconds(8));
+                Assert.All(bytes, result => Assert.Equal(expected, result));
+                Assert.Equal(expected, session.PublishedChunk(Owner, a.Revision, "valley", -760));
+                Assert.Equal(cold ? 1 : 0, session.RestoreCount - initial);
+                Assert.False(planning.IsCompleted);
+            }
+            finally
+            {
+                resume.Set();
+                await planning;
+            }
+        }
+        finally { folder.Delete(recursive: true); }
+    }
 }

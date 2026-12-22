@@ -36,7 +36,7 @@ internal sealed partial class PlacementSession
 
     // A local capacity estimate, not an RSS guarantee. Include the maximum retained
     // page set for each wide scene, cold edits, resolved stamp cells and reservations.
-    private static void Admit(WorldDefinition world)
+    internal static long Admit(WorldDefinition world)
     {
         long estimate = RevisionChunks.ByteBudget;
         foreach (var scene in world.Scenes)
@@ -52,6 +52,7 @@ internal sealed partial class PlacementSession
                 estimate += 2048L * (1 + 2L * rule.GuaranteedRepeatsPerSide.GetValueOrDefault());
         }
         if (estimate > 32L * 1024 * 1024) throw new IOException("Local revision reservation exceeded.");
+        return estimate;
     }
 
     // Normalize once on entry or edit. All scene IDs, linked markers, referenced stamps and
@@ -122,7 +123,7 @@ internal sealed partial class PlacementSession
         var selected = Volatile.Read(ref published);
         if (selected?.Key != revision)
         {
-            lock (gate) selected = FindPublished(revision);
+            selected = FindPublished(revision);
         }
         return Require(selected, revision).Chunk(scene, cx);
     }
@@ -133,7 +134,7 @@ internal sealed partial class PlacementSession
         return Require(Volatile.Read(ref published), revision).Prefetch(scene, cx);
     }
 
-    private sealed partial class Revision
+    internal sealed partial class Revision
     {
         private readonly RevisionChunks chunks;
         private readonly WorldDefinition world;

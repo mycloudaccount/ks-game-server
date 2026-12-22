@@ -1,3 +1,7 @@
+using KingdomStackServer.Api.Auth;
+using KingdomStackServer.Api.Chunks;
+using KingdomStackServer.Api.Storage;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Claims;
@@ -16,10 +20,9 @@ try
     string a, b, token;
     using (var one = new LocalPlacementHost(folder.FullName, "one", "game", "world"))
     using (var two = new LocalPlacementHost(folder.FullName, "two", "game", "world"))
-    using (var three = new LocalPlacementHost(folder.FullName, "three", "game", "world"))
     {
         bool rejected = false;
-        try { using var extra = new LocalPlacementHost(folder.FullName, "four", "game", "world"); }
+        try { using var extra = new LocalPlacementHost(folder.FullName, "three", "game", "world"); }
         catch (IOException) { rejected = true; }
         Check(rejected, "aggregate worker admission");
     }
@@ -63,6 +66,7 @@ try
             details.GetProperty("chunkUrlTemplate").GetString() == $"/chunks/{a}/{{scene}}/{{cx}}.json",
             "Explorer-facing public metadata");
         Check(Enumerable.SequenceEqual(original, await anonymous.GetByteArrayAsync(Url(a, 0))), "preview/publish parity");
+        await host.CheckResponseAdmission(Url(a, 0));
         var fixture = Input();
         var world = GameWorldBuilder.BuildCore("world", GameWorldBuilder.Read(fixture.Document)!,
             null, fixture.Stamps, fixture.Characters, true);
@@ -135,6 +139,7 @@ try
     Console.WriteLine("PASS cold A/B restore, corrupt artifact rejection, retry and durable rollback");
 }
 finally { folder.Delete(recursive: true); }
+await RegistryChecks.Run(Input());
 
 static LocalPlacementHost.Inputs Input(bool patrol = false, string tile = "minecraft_stone")
 {
@@ -190,16 +195,19 @@ static async Task<string> Head(HttpClient client) =>
 sealed class Fixture : IAsyncDisposable
 {
     private readonly WebApplication app;
-    internal readonly LocalPlacementHost Store;
+    private readonly LocalPlacementHost? local;
+    private readonly ConditionalRegistry? adapter;
+    internal LocalPlacementHost Store => local!;
     internal readonly HttpClient Api;
-    private Fixture(WebApplication app, LocalPlacementHost store)
+    private Fixture(WebApplication app, LocalPlacementHost? store, ConditionalRegistry? adapter)
     {
         this.app = app;
-        Store = store;
+        local = store;
+        this.adapter = adapter;
         Api = Client("owner");
     }
 
-    internal static async Task<Fixture> Start(string root)
+    internal static async Task<Fixture> Start(string root, IPlacementObjects? objects = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -207,13 +215,72 @@ sealed class Fixture : IAsyncDisposable
         builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
         builder.Services.AddAuthentication("local").AddBearerToken("local");
         builder.Services.AddAuthorization();
+        var adapter = objects == null ? null : new ConditionalRegistry(objects);
+        builder.Services.AddHttpContextAccessor();
+        builder.Services.AddSingleton<IUserContextProvider, CognitoUserContextProvider>();
+        builder.Services.AddOptions<ChunkStorageOptions>();
+        builder.Services.AddSingleton(new WorldRegistry(null!, Options.Create(new WorldRegistryOptions()),
+            NullLogger<WorldRegistry>.Instance) { Verified = adapter });
         var app = builder.Build();
         app.UseAuthentication();
         app.UseAuthorization();
-        var store = new LocalPlacementHost(root, "owner", "game", "world");
-        store.Map(app);
+        var responses = new ResponseBarrier();
+        app.Use(async (context, next) =>
+        {
+            if (context.Request.Headers.ContainsKey("X-Test-Hold"))
+            {
+                context.Response.OnCompleted(responses.Finished);
+                context.Response.OnStarting(responses.Wait);
+            }
+            await next();
+        });
+        var store = adapter != null ? null : new LocalPlacementHost(root, "owner", "game", "world");
+        if (adapter == null) store!.Map(app);
+        else
+        {
+            app.Use((HttpContext context, RequestDelegate next) => adapter.Dispatch(context, next));
+            app.MapWorldEndpoints().RequireAuthorization();
+        }
         await app.StartAsync();
-        return new(app, store);
+        return new(app, store, adapter) { barrier = responses };
+    }
+
+    private ResponseBarrier barrier = null!;
+    private sealed class ResponseBarrier
+    {
+        private int started, finished;
+        internal readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task Finished()
+        {
+            if (Interlocked.Increment(ref finished) == 8) Done.TrySetResult();
+            return Task.CompletedTask;
+        }
+        internal readonly TaskCompletionSource All = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task Wait()
+        {
+            if (Interlocked.Increment(ref started) == 8) All.TrySetResult();
+            return Release.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        }
+    }
+
+    internal async Task CheckResponseAdmission(string url)
+    {
+        using var client = Client(null);
+        client.DefaultRequestHeaders.Add("X-Test-Hold", "true");
+        var held = Enumerable.Range(0, 8).Select(_ => client.GetAsync(url)).ToArray();
+        try
+        {
+            await barrier.All.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            using var overflow = await Api.GetAsync(url);
+            if ((int)overflow.StatusCode != 503) throw new InvalidDataException("Response pin released too early");
+        }
+        finally { barrier.Release.TrySetResult(); }
+        foreach (var response in await Task.WhenAll(held)) response.EnsureSuccessStatusCode().Dispose();
+        await barrier.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        using var retry = await Api.GetAsync(url);
+        retry.EnsureSuccessStatusCode();
+        Console.WriteLine("PASS 8 blocked response writes hold admission, ninth refused, retry succeeds");
     }
 
     internal HttpClient Client(string? scope)
@@ -223,7 +290,7 @@ sealed class Fixture : IAsyncDisposable
         {
             var options = app.Services.GetRequiredService<IOptionsMonitor<BearerTokenOptions>>().Get("local");
             var ticket = new AuthenticationTicket(new ClaimsPrincipal(new ClaimsIdentity(
-                [new Claim(ClaimTypes.NameIdentifier, scope)], "local")),
+                [new Claim(ClaimTypes.NameIdentifier, adapter == null ? scope : "shared"), new Claim("sub", scope.ToUpperInvariant())], "local")),
                 new AuthenticationProperties { ExpiresUtc = DateTimeOffset.UtcNow.AddMinutes(5) }, "local");
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", options.BearerTokenProtector!.Protect(ticket));
         }
@@ -235,6 +302,7 @@ sealed class Fixture : IAsyncDisposable
         Api.Dispose();
         await app.StopAsync();
         await app.DisposeAsync();
-        Store.Dispose();
+        local?.Dispose();
+        adapter?.Dispose();
     }
 }

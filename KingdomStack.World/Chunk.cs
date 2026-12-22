@@ -126,6 +126,9 @@ public static class ChunkJson
     public static byte[] Serialize(Chunk chunk, WorldDefinition world) =>
         JsonSerializer.SerializeToUtf8Bytes(ToDocument(chunk, world), Options);
 
+    internal static byte[] Serialize(Chunk chunk, WorldDefinition world, string version) =>
+        JsonSerializer.SerializeToUtf8Bytes(ToDocument(chunk, world, version), Options);
+
     public static ChunkDocument ToDocument(Chunk chunk, WorldDefinition world) =>
         ToDocument(chunk, world, world.VersionHash);
 

@@ -1,6 +1,12 @@
 using System.Diagnostics;
 using KingdomStack.World;
 
+if (args is ["--session"])
+{
+    SessionBench.Run();
+    return;
+}
+
 if (args.Length > 0)
 {
     await RevisionBench.Run(args);

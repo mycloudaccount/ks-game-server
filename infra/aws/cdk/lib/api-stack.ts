@@ -171,6 +171,42 @@ function handler(event) {
       customHeaders: { "X-Ks-Origin-Verify": originSecret },
     });
 
+    // Temporary dev-only guard. Keep it in both API versions until verification finishes.
+    const saveGuard = props.stage === "dev" && id === "KingdomStackApiDev"
+      ? new cloudfront.Function(this, "DevSaveGuard139", {
+          runtime: cloudfront.FunctionRuntime.JS_2_0,
+          code: cloudfront.FunctionCode.fromInline(String.raw`
+function handler(event) {
+    var request = event.request;
+    if (request.method !== "PUT") return request;
+    var path = request.uri;
+    try {
+        path = decodeURIComponent(path);
+    } catch (e) {
+        return { statusCode: 400 };
+    }
+    var parts = path.split("/");
+    var clean = [];
+    for (var i = 0; i < parts.length; i++) {
+        var part = parts[i];
+        if (!part || part === ".") continue;
+        if (part === "..") clean.pop();
+        else clean.push(part);
+    }
+    if (!/^api\/worlds\/[^/]+\/(bound-)?memory(\/place)?$/i.test(clean.join("/"))) return request;
+    return {
+        statusCode: 503,
+        statusDescription: "Service Unavailable",
+        headers: {
+            "retry-after": { value: "60" },
+            "cache-control": { value: "no-store" }
+        }
+    };
+}
+`),
+        })
+      : undefined;
+
     const distribution = new cloudfront.Distribution(this, "Site", {
       comment: `Kingdom Stack ${props.stage}`,
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
@@ -214,6 +250,9 @@ function handler(event) {
         },
         "/api/*": {
           origin: apiOrigin,
+          functionAssociations: saveGuard
+            ? [{ function: saveGuard, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }]
+            : undefined,
           viewerProtocolPolicy:
             cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
           allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,

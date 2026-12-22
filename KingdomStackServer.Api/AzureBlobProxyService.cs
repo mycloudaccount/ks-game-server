@@ -27,12 +27,22 @@ public class AzureBlobProxyService
     private readonly IBlobStore _stackStampsStore;
     private readonly IBlobStore _particleEffectsStore;
 
+    private readonly Publishing.WorldRegistry? registry;
+
+    // Fail closed in the isolated registry. A legacy write would bypass its source fences.
+    private void RequireLegacyWriter()
+    {
+        if (registry?.Verified != null) throw new Publishing.PublicationConflict();
+    }
+
     public AzureBlobProxyService(
         IOptions<AzureBlobProxyOptions> options,
         ILogger<AzureBlobProxyService> logger,
         BlobStoreFactory blobStoreFactory,
-        IUserContextProvider userContextProvider)
+        IUserContextProvider userContextProvider,
+        Publishing.WorldRegistry? registry = null)
     {
+        this.registry = registry;
         _options = options.Value;
         _logger = logger;
         _userContextProvider = userContextProvider;
@@ -200,6 +210,7 @@ public class AzureBlobProxyService
         string contentType,
         CancellationToken cancellationToken)
     {
+        RequireLegacyWriter();
         var normalizedBlobPath = NormalizeBlobPath(blobPath);
         var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), normalizedBlobPath);
         var properties = await _userGamesStore.UploadAsync(
@@ -272,6 +283,7 @@ public class AzureBlobProxyService
         int? storedVersion,
         CancellationToken cancellationToken)
     {
+        RequireLegacyWriter();
         var normalizedGameId = NormalizeGameId(gameId);
         var relativeBlobPath = $"{normalizedGameId}.json";
         var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), relativeBlobPath);
@@ -504,6 +516,7 @@ public class AzureBlobProxyService
         string gameId,
         CancellationToken cancellationToken)
     {
+        RequireLegacyWriter();
         var normalizedGameId = NormalizeGameId(gameId);
         var relativeBlobPath = $"{normalizedGameId}.json";
         var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), relativeBlobPath);
@@ -648,6 +661,7 @@ public class AzureBlobProxyService
         bool createOnly,
         CancellationToken cancellationToken)
     {
+        RequireLegacyWriter();
         var normalizedStackStampId = NormalizeStackStampId(stackStampId);
         var relativeBlobPath = BuildStackStampDefinitionRelativePath(normalizedStackStampId);
         var rootPrefix = BuildUserStackStampsRootPrefix(scopeKey);
@@ -731,6 +745,7 @@ public class AzureBlobProxyService
         string stackStampId,
         CancellationToken cancellationToken)
     {
+        RequireLegacyWriter();
         var normalizedStackStampId = NormalizeStackStampId(stackStampId);
         var rootPrefix = BuildUserStackStampsRootPrefix(scopeKey);
 
@@ -875,6 +890,7 @@ public class AzureBlobProxyService
         bool createOnly,
         CancellationToken cancellationToken)
     {
+        RequireLegacyWriter();
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var relativeBlobPath = BuildEditorCharacterDefinitionRelativePath(normalizedCharacterId);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
@@ -955,6 +971,7 @@ public class AzureBlobProxyService
         string characterId,
         CancellationToken cancellationToken)
     {
+        RequireLegacyWriter();
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
 
@@ -988,6 +1005,7 @@ public class AzureBlobProxyService
         string manifestJson,
         CancellationToken cancellationToken)
     {
+        RequireLegacyWriter();
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
         var definitionBlobName = BuildBlobName(rootPrefix, BuildEditorCharacterDefinitionRelativePath(normalizedCharacterId));

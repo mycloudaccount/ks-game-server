@@ -179,8 +179,10 @@ public static class WorldEndpoints
             if (registry.Verified is { } verified)
             {
                 if (string.IsNullOrEmpty(request.PlacementTicket)) return Results.Conflict();
+                if (string.IsNullOrWhiteSpace(request.OperationId) || request.OperationId.Length > 128)
+                    return Results.BadRequest(new { message = "A stable publish operation ID is required." });
                 var record = verified.Publish(user.ScopeKey, request.GameId, user.DisplayName,
-                    request.PlacementTicket, cancellationToken);
+                    request.PlacementTicket, cancellationToken, request.OperationId);
                 return Results.Ok(ToStatus(record));
             }
             var games = context.RequestServices.GetRequiredService<AzureBlobProxyService>();
@@ -240,14 +242,17 @@ public static class WorldEndpoints
             {
                 context.Response.Headers.CacheControl = "private, no-store";
                 var owner = await users.GetUserContextAsync(cancellationToken);
-                // The isolated saved-document contract refuses unsaved overrides.
-                if (request.Generation != null) return Results.BadRequest(new { message = "Save settings before verified preview." });
-                var preview = verified.Prepare(verified.Index(), owner.ScopeKey, request.GameId, cancellationToken);
+                if (request.Generation != null) return Results.BadRequest(new { message = "Preview unsaved settings through a full world draft." });
+                var preview = request.DraftToken is { } token
+                    ? verified.Open(owner.ScopeKey, request.GameId, token, request.EditEpoch, cancellationToken)
+                    : verified.Prepare(verified.Index(), owner.ScopeKey, request.GameId, cancellationToken);
                 int index = Array.IndexOf(preview.StudioIds, request.SceneId);
                 if (index < 0) return Results.NotFound();
                 var selected = preview.Revision;
                 context.Response.OnCompleted(() => { GC.KeepAlive(selected); return Task.CompletedTask; });
                 var documents = cxs.Select(x => ChunkJson.Deserialize(selected.Chunk(preview.SceneIds[index], x))).ToList();
+                if (request.DraftToken != null)
+                    return Results.Ok(new { chunks = documents, request.EditEpoch, selected.Issues, preview.Warnings });
                 return Results.Ok(new { chunks = documents, placementTicket = preview.Ticket, selected.Issues, preview.Warnings });
             }
             var games = context.RequestServices.GetRequiredService<AzureBlobProxyService>();
@@ -378,9 +383,9 @@ public static class WorldEndpoints
         warnings = warnings ?? [],
     };
 
-    public sealed record PublishRequest(string GameId, string? PlacementTicket = null);
+    public sealed record PublishRequest(string GameId, string? PlacementTicket = null, string? OperationId = null);
 
-    public sealed record PreviewRequest(string GameId, string SceneId, string? SceneName, System.Text.Json.JsonElement? Generation, List<int>? Cx);
+    public sealed record PreviewRequest(string GameId, string SceneId, string? SceneName, System.Text.Json.JsonElement? Generation, List<int>? Cx, string? DraftToken = null, long? EditEpoch = null);
 
     /// <summary>Most chunks one preview request can ask for (about 33 KB each).</summary>
     private const int MaxPreviewChunks = 12;

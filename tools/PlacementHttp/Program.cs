@@ -198,6 +198,7 @@ sealed class Fixture : IAsyncDisposable
     private readonly LocalPlacementHost? local;
     private readonly ConditionalRegistry? adapter;
     internal LocalPlacementHost Store => local!;
+    internal IServiceProvider Services => app.Services;
     internal readonly HttpClient Api;
     private Fixture(WebApplication app, LocalPlacementHost? store, ConditionalRegistry? adapter)
     {
@@ -217,6 +218,7 @@ sealed class Fixture : IAsyncDisposable
         builder.Services.AddAuthorization();
         var adapter = objects == null ? null : new ConditionalRegistry(objects);
         builder.Services.AddHttpContextAccessor();
+        builder.Services.AddSingleton(System.Reflection.DispatchProxy.Create<Amazon.S3.IAmazonS3, LegacyReader>());
         builder.Services.AddSingleton<IUserContextProvider, CognitoUserContextProvider>();
         builder.Services.AddOptions<ChunkStorageOptions>();
         builder.Services.AddSingleton(new WorldRegistry(null!, Options.Create(new WorldRegistryOptions()),
@@ -240,6 +242,7 @@ sealed class Fixture : IAsyncDisposable
         {
             app.Use((HttpContext context, RequestDelegate next) => adapter.Dispatch(context, next));
             app.MapWorldEndpoints().RequireAuthorization();
+            adapter.MapDrafts(app);
         }
         await app.StartAsync();
         return new(app, store, adapter) { barrier = responses };

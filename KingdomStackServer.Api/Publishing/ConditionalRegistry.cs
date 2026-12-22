@@ -8,32 +8,20 @@ namespace KingdomStackServer.Api.Publishing;
 // source revisions AND visibility. Staging an immutable object never grants read access.
 internal interface IPlacementObjects
 {
+    DateTimeOffset Now { get; }
     PublicationIndex Read();
     byte[] Fetch(BlobRef reference, int maxBytes);
     BlobRef Stage(byte[] data);
-    bool CompareExchange(long expectedGeneration, PublicationIndex next);
+    bool Commit(CatalogWrite write);
 }
 
 internal sealed record BlobRef(string Digest, int Length);
-internal sealed record SourceRef(string Revision, BlobRef Blob);
 internal sealed record CommittedVersion(string World, string Key, BlobRef Artifact);
 internal sealed record WorldLink(string Owner, string Game, string World);
 
-internal sealed class PublicationIndex
-{
-    public long Generation { get; set; }
-    public Dictionary<string, SourceRef> Sources { get; init; } = new();
-    public Dictionary<string, WorldLink> Games { get; init; } = new();
-    public Dictionary<string, PublishedWorld> Heads { get; init; } = new();
-    public Dictionary<string, CommittedVersion> Versions { get; init; } = new();
-
-    internal static string Id(string owner, string kind, string id) =>
-        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new[] { owner, kind, id })));
-}
-
 internal sealed class PublicationConflict : Exception;
 
-internal sealed class ConditionalRegistry : IDisposable
+internal sealed partial class ConditionalRegistry : IDisposable
 {
     private readonly IPlacementObjects objects;
     private const int ResidentMiB = 160, RequestMiB = 40;
@@ -71,6 +59,12 @@ internal sealed class ConditionalRegistry : IDisposable
             return Task.CompletedTask;
         });
         try { await next(context); }
+        catch (CatalogLimit limit) when (!response.HasStarted)
+        {
+            response.Headers.CacheControl = "no-store";
+            response.StatusCode = 422;
+            await response.WriteAsJsonAsync(new { message = limit.Message });
+        }
         catch (Exception error) when (!response.HasStarted &&
             error is PublicationConflict or PublishException or KeyNotFoundException or
             UnauthorizedAccessException or JsonException or InvalidDataException or IOException)
@@ -88,11 +82,10 @@ internal sealed class ConditionalRegistry : IDisposable
     }
 
     internal sealed record Candidate(string Ticket, PlacementSession.Revision Revision,
-        string[] SceneIds, string[] StudioIds, IReadOnlyList<string> Warnings);
+        string[] Keys, string[] SceneIds, string[] StudioIds, IReadOnlyList<string> Warnings);
     private readonly object creators = new();
     private readonly object readers = new();
     private Candidate? draft;
-    private (string Owner, string Game, long Generation) draftSource;
     private readonly Dictionary<CommittedVersion, Lazy<PlacementSession.Revision>> cache = new();
     private const int MaxArtifact = 8 * 1024 * 1024;
     private const int MaxSource = 4 * 1024 * 1024;
@@ -140,56 +133,61 @@ internal sealed class ConditionalRegistry : IDisposable
         }
     }
 
-    // This proof uses saved full inputs only. The catalog generation is a conservative
-    // fence: unrelated writes can force a fresh preview. Never trust metadata alone.
     internal Candidate Prepare(PublicationIndex state, string owner, string gameId, CancellationToken ct,
-        bool verifyAgain = false)
+        JsonElement? overlay = null)
     {
-        lock (creators)
-        {
-            ct.ThrowIfCancellationRequested();
-            var identity = (owner, gameId, state.Generation);
-            if (!verifyAgain && draft != null && draftSource == identity) return draft;
-            var prepared = Build(state, owner, gameId, ct);
-            draftSource = identity;
-            return draft = prepared;
-        }
+        lock (creators) return draft = Build(state, owner, gameId, ct, overlay);
     }
 
-    private Candidate Build(PublicationIndex state, string owner, string gameId, CancellationToken ct)
+    private Candidate Build(PublicationIndex state, string owner, string gameId, CancellationToken ct, JsonElement? overlay)
     {
         int remaining = MaxSource;
-        var inputs = new List<SourceRef>();
+        var inputs = new SortedDictionary<string, SourceRef?>(StringComparer.Ordinal);
         T Load<T>(string kind, string id)
         {
-            var name = PublicationIndex.Id(owner, kind, id);
-            if (!state.Sources.TryGetValue(name, out var source)) throw new KeyNotFoundException();
+            var name = RevisionSources.Key(owner, kind, id);
+            var source = state.Get<SourceRef>(name);
+            if (source?.Blob == null) throw new KeyNotFoundException();
             var bytes = Verified(source.Blob, remaining);
             remaining -= bytes.Length;
-            inputs.Add(source);
+            inputs[name] = source;
             return JsonSerializer.Deserialize<T>(bytes) ?? throw new InvalidDataException();
         }
         ct.ThrowIfCancellationRequested();
-        var game = GameWorldBuilder.Read(Load<JsonElement>("save", gameId));
+        var saveKey = RevisionSources.Key(owner, "save", gameId);
+        inputs[saveKey] = state.Get<SourceRef>(saveKey);
+        if (overlay.HasValue)
+        {
+            remaining -= JsonSerializer.SerializeToUtf8Bytes(overlay.Value).Length;
+            if (remaining < 0) throw new CatalogLimit("Draft exceeds 4 MiB.");
+        }
+        var game = GameWorldBuilder.Read(overlay ?? Load<JsonElement>("save", gameId));
         if (game == null || game.Id != gameId) throw new InvalidDataException();
-        var stamps = GameWorldBuilder.StackStampIds(game).ToDictionary(id => id, id =>
+        var stampIds = GameWorldBuilder.StackStampIds(game);
+        var characterIds = GameWorldBuilder.CharacterIds(game);
+        // The builder deduplicates references across scenes within each library namespace.
+        var libraries = stampIds.Count + characterIds.Count;
+        if (libraries + 6 > 100)
+            throw new CatalogLimit($"Planned publication needs {libraries + 6} actions for {libraries} library references. The atomic limit is 100.");
+        var stamps = stampIds.ToDictionary(id => id, id =>
         {
             var stamp = Load<StackStampSource>("stamp", id);
             return stamp.Id == id ? stamp : throw new InvalidDataException();
         });
-        var characters = GameWorldBuilder.CharacterIds(game).ToDictionary(id => id, id =>
+        var characters = characterIds.ToDictionary(id => id, id =>
         {
             var character = Load<WorldCharacter>("character", id);
             return character.Id == id ? character : throw new InvalidDataException();
         });
-        var link = state.Games.GetValueOrDefault(PublicationIndex.Id(owner, "game", gameId));
+        var link = state.Get<WorldLink>("game/" + PublicationIndex.Id(owner, "game", gameId));
         var id = link?.World ?? GameWorldBuilder.NewWorldId(owner, gameId, game.Name);
-        if (Worlds.FindById(id) != null ||
-            state.Games.Values.Any(g => g.World == id && (g.Owner != owner || g.Game != gameId)))
+        var head = state.Get<HeadRow>("head/" + id);
+        if (Worlds.FindById(id) != null || (head != null && (head.Owner != owner || head.Game != gameId)) ||
+            (link != null && (link.Owner != owner || link.Game != gameId)))
             throw new PublicationConflict();
 
         var ticket = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            new { owner, gameId, id, state.Generation, inputs, schema = PlacementPlan.Version, ChunkJson.FormatVersion })));
+            new { owner, gameId, id, link, head, overlay, inputs, schema = PlacementPlan.Version, ChunkJson.FormatVersion })));
         if (draft?.Ticket == ticket) return draft;
         var warnings = new List<string>();
         var world = GameWorldBuilder.BuildCore(id, game, warnings, stamps, characters, true);
@@ -198,15 +196,19 @@ internal sealed class ConditionalRegistry : IDisposable
         var key = $"{PlacementPlan.Version}/{ChunkJson.FormatVersion}/{digest}";
         var revision = new PlacementSession.Revision(world, digest[..16], key, ct);
         ct.ThrowIfCancellationRequested();
-        return new(ticket, revision, world.Scenes.Select(s => s.Id).ToArray(),
+        return new(ticket, revision, inputs.Keys.ToArray(), world.Scenes.Select(s => s.Id).ToArray(),
             game.Scenes.Select(s => s.Id).ToArray(), warnings.AsReadOnly());
     }
 
     internal PublishedWorld Publish(string owner, string gameId, string? creator, string ticket,
-        CancellationToken ct)
+        CancellationToken ct, string operationId)
     {
         var state = Index();
-        var candidate = Prepare(state, owner, gameId, ct, verifyAgain: true);
+        var operation = "receipt/" + PublicationIndex.Id(owner, "publish", operationId);
+        var request = PublicationIndex.Id(owner, gameId, ticket);
+        if (state.Get<Receipt>(operation) is { } prior)
+            return prior.Request == request ? prior.Result : throw new PublicationConflict();
+        var candidate = Prepare(state, owner, gameId, ct);
         if (candidate.Ticket != ticket) throw new PublicationConflict();
         var revision = candidate.Revision;
         if (revision.Issues.Count != 0) throw new PublishException("Resolve blocked placements before publishing.");
@@ -220,19 +222,21 @@ internal sealed class ConditionalRegistry : IDisposable
         var entry = new CommittedVersion(head.WorldId, revision.Key, artifact);
         if (state.Versions.TryGetValue(head.Version, out var existing) && existing != entry)
             throw new PublicationConflict();
-        state.Versions[head.Version] = entry;
-        state.Heads[head.WorldId] = head;
-        state.Games[PublicationIndex.Id(owner, "game", gameId)] = new(owner, gameId, head.WorldId);
-        Commit(state, ct);
+        var write = new CatalogWrite();
+        foreach (var key in candidate.Keys) state.Check(write, key);
+        state.Put(write, "version/" + head.Version, entry);
+        state.Put(write, "head/" + head.WorldId, new HeadRow(Guid.NewGuid().ToString("N"), owner, gameId, head));
+        state.Put(write, "game/" + PublicationIndex.Id(owner, "game", gameId), new WorldLink(owner, gameId, head.WorldId));
+        state.Put(write, operation, new Receipt(request, head));
+        Commit(write, ct);
         return head;
     }
 
-    private void Commit(PublicationIndex state, CancellationToken ct)
+    private void Commit(CatalogWrite write, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (state.Versions.Count > 2048 || JsonSerializer.SerializeToUtf8Bytes(state).Length > 1024 * 1024)
-            throw new IOException("Catalog exceeds local budget.");
-        if (!objects.CompareExchange(state.Generation, state)) throw new PublicationConflict();
+        write.Preflight();
+        if (!objects.Commit(write)) throw new PublicationConflict();
     }
 
     internal UnpublishResult Unpublish(string owner, string id, CancellationToken ct)
@@ -240,8 +244,9 @@ internal sealed class ConditionalRegistry : IDisposable
         var state = Index();
         if (!state.Heads.TryGetValue(id, out var head)) return UnpublishResult.NotFound;
         if (head.OwnerKey != owner) return UnpublishResult.NotOwner;
-        state.Heads.Remove(id);
-        Commit(state, ct);
+        var write = new CatalogWrite();
+        state.Put(write, "head/" + id, new HeadRow(Guid.NewGuid().ToString("N"), owner, head.GameId, null));
+        Commit(write, ct);
         return UnpublishResult.Removed;
     }
 }

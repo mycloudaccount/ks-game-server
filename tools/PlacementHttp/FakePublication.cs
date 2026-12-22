@@ -12,41 +12,41 @@ internal sealed class FakePublication : IPlacementObjects
 {
     private readonly object gate = new();
     private readonly Dictionary<string, byte[]> blobs = new();
-    private byte[] catalog = JsonSerializer.SerializeToUtf8Bytes(new PublicationIndex());
+    public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+    private readonly LocalDynamo db = new();
     internal Action? BeforeCommit;
     internal Barrier? Race;
     internal bool Corrupt, LoseAck;
 
-    public PublicationIndex Read()
-    {
-        lock (gate) return JsonSerializer.Deserialize<PublicationIndex>(catalog)!;
-    }
+    public PublicationIndex Read() => db.Read();
 
-    public bool CompareExchange(long expectedGeneration, PublicationIndex next)
+    public bool Commit(CatalogWrite write)
     {
+        var request = LocalDynamo.Build(write);
         Interlocked.Exchange(ref BeforeCommit, null)?.Invoke();
         if (Race?.SignalAndWait(TimeSpan.FromSeconds(10)) == false) throw new TimeoutException();
-        lock (gate)
-        {
-            if (Read().Generation != expectedGeneration) return false;
-            next.Generation = checked(expectedGeneration + 1);
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(next);
-            if (bytes.Length > 1024 * 1024) throw new IOException();
-            catalog = bytes;
-            if (LoseAck) throw new IOException("Lost acknowledgement");
-            return true;
-        }
+        var committed = db.Execute(request);
+        if (committed && LoseAck) throw new IOException("Lost acknowledgement");
+        return committed;
     }
 
     public BlobRef Stage(byte[] data)
     {
         var hash = Convert.ToHexString(SHA256.HashData(data));
+        using var stream = new MemoryStream(data, writable: false);
+        var request = new PutObjectRequest
+        {
+            BucketName = "private-local", Key = "private/revisions/" + hash,
+            IfNoneMatch = "*", InputStream = stream
+        };
+        if (request.BucketName != "private-local" || !request.Key.StartsWith("private/revisions/", StringComparison.Ordinal)
+            || request.IfNoneMatch != "*") throw new InvalidDataException("Unsafe staging path");
         lock (gate)
         {
-            if (!blobs.ContainsKey(hash))
+            if (!blobs.ContainsKey(request.Key))
             {
                 if (blobs.Values.Sum(b => b.Length) + data.Length > 128 * 1024 * 1024) throw new IOException();
-                blobs.Add(hash, data.ToArray());
+                blobs.Add(request.Key, ((MemoryStream)request.InputStream).ToArray());
             }
         }
         return new(hash, data.Length);
@@ -56,7 +56,7 @@ internal sealed class FakePublication : IPlacementObjects
     {
         lock (gate)
         {
-            var bytes = blobs[reference.Digest];
+            var bytes = blobs["private/revisions/" + reference.Digest];
             if (bytes.Length > maxBytes) throw new IOException();
             var result = bytes.ToArray();
             if (Corrupt) result[0] ^= 1;
@@ -66,14 +66,13 @@ internal sealed class FakePublication : IPlacementObjects
 
     internal void Save(string kind, string id, object data)
     {
-        var state = Read();
-        state.Sources[PublicationIndex.Id("owner", kind, id)] =
-            new(Guid.NewGuid().ToString("N"), Stage(JsonSerializer.SerializeToUtf8Bytes(data)));
-        if (!CompareExchange(state.Generation, state)) throw new IOException();
+        var key = RevisionSources.Key("owner", kind, id);
+        RevisionSources.Write(this, "owner", kind, id, Read().Get<SourceRef>(key)?.Revision,
+            JsonSerializer.SerializeToUtf8Bytes(data));
     }
 }
 
-internal static class RegistryChecks
+internal static partial class RegistryChecks
 {
     private const string Root = "/api/worlds";
     private static async Task<JsonElement> Reply(Task<HttpResponseMessage> task, int expected = 200)
@@ -102,8 +101,9 @@ internal static class RegistryChecks
         var key = $"{PlacementPlan.Version}/{ChunkJson.FormatVersion}/{old.CanonicalDigest()}";
         var revision = new PlacementSession.Revision(old, version, key, default);
         var state = storage.Read();
-        state.Versions.Add(version, new(old.Id, key, storage.Stage(revision.Freeze())));
-        if (!storage.CompareExchange(state.Generation, state)) throw new InvalidDataException();
+        var import = new CatalogWrite();
+        state.Put(import, "version/" + version, new CommittedVersion(old.Id, key, storage.Stage(revision.Freeze())));
+        if (!storage.Commit(import)) throw new InvalidDataException();
         storage.Corrupt = true;
         await Reply(guest.GetAsync(url), 503);
         storage.Corrupt = false;
@@ -113,19 +113,21 @@ internal static class RegistryChecks
 
     internal static async Task Run(LocalPlacementHost.Inputs input)
     {
+        LocalDynamo.CheckLimits();
         var storage = new FakePublication();
         await using var first = await Fixture.Start("", storage);
         await using var second = await Fixture.Start("", storage);
         using var other = second.Client("other");
         using var guest = first.Client(null);
         await CheckLegacy(storage, guest);
+        await CheckWriters(first.Services);
         var a = first.Api;
         var b = second.Api;
         var query = new { gameId = "game", sceneId = "valley", cx = new[] { 0 } };
         Task<JsonElement> Preview(HttpClient client, int expected = 200) =>
             Reply(client.PostAsJsonAsync(Root + "/preview-chunks", query), expected);
         Task<HttpResponseMessage> Publish(HttpClient client, JsonElement draft) =>
-            client.PostAsJsonAsync(Root + "/publish", new { gameId = "game", placementTicket = draft.GetProperty("placementTicket") });
+            client.PostAsJsonAsync(Root + "/publish", new { gameId = "game", operationId = Guid.NewGuid().ToString("N"), placementTicket = draft.GetProperty("placementTicket") });
         const string status = Root + "/published-game/game";
         const string stamp = "stack-accent";
         const string character = "char-0123456789abcdef0123456789abcdef";
@@ -199,14 +201,18 @@ internal static class RegistryChecks
         await Reply(guest.GetAsync(thirdUrl), 404);
         if ((await Reply(a.GetAsync(status))).GetProperty("version").GetString() != next.GetProperty("version").GetString())
             throw new InvalidDataException("Failed replacement displaced head");
+        var lost = new { gameId = "game", placementTicket = replacement.GetProperty("placementTicket"), operationId = "lost-1" };
         storage.LoseAck = true;
-        await Reply(Publish(b, replacement), 503);
+        await Reply(b.PostAsJsonAsync(Root + "/publish", lost), 503);
         storage.LoseAck = false;
         if ((await Reply(a.GetAsync(status))).GetProperty("version").GetString() != third)
             throw new InvalidDataException("Lost commit");
+        var receipt = await Reply(a.PostAsJsonAsync(Root + "/publish", lost));
+        if (receipt.GetProperty("version").GetString() != third) throw new InvalidDataException();
         await Reply(Publish(a, replacement), 409);
         await Reply(guest.GetAsync(thirdUrl));
         Console.WriteLine("PASS prior head survives interruption, lost acknowledgement reconciled from another worker");
+        await CheckDrafts(storage, input, a, b, other, guest);
         storage.Save("save", "game", new string('x', 4 * 1024 * 1024));
         await Preview(a, 503);
         if (!Enumerable.SequenceEqual(bytes, await guest.GetByteArrayAsync(url))) throw new InvalidDataException();

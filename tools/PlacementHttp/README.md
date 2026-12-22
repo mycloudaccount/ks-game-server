@@ -1,5 +1,7 @@
 # #155 local publication and streaming review
 
+The [scoped transaction and draft checkpoint](ScopedTransactions.md) supersedes the previous global catalog proof.
+
 ## Run the evidence
 
 From the server root on .NET 10:

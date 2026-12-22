@@ -1,6 +1,12 @@
 using System.Diagnostics;
 using KingdomStack.World;
 
+if (args is ["--continuation"])
+{
+    ContinuationBench.Run();
+    return;
+}
+
 if (args is ["--session"])
 {
     SessionBench.Run();

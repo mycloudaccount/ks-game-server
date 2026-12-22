@@ -35,7 +35,7 @@ internal sealed partial class PlacementPlan
         int? returnsPerSide = null, CancellationToken cancellation = default)
         : this(scene, maxChunk, returnsPerSide, cancellation, null) { }
 
-    // The benchmark only restores its own revision-checked local artifacts.
+    // Only for trusted, integrity-checked artifacts. Never accept a plan from a client.
     internal static PlacementPlan Restore(SceneDefinition scene, int? returnsPerSide,
         IReadOnlyList<TargetResult> snapshot) => new(scene, 10_000, returnsPerSide, default, snapshot);
 
@@ -60,7 +60,7 @@ internal sealed partial class PlacementPlan
         }
         if (snapshot != null && targets.Count != snapshot.Count)
             throw new InvalidDataException("Incomplete schedule.");
-        if (scene.PlacementVersion == Version && spacing > PageWidth && scene.Rules.Any(r => !r.Required)) pages = new();
+        if (scene.PlacementVersion == Version && spacing > PageWidth && scene.Rules.Any(r => !r.Required || r.ContinueNaturally)) pages = new();
         foreach (var t in targets.OrderBy(t => t.Ring).ThenBy(t => t.Side).ThenBy(t => t.Rule))
         {
             cancellation.ThrowIfCancellationRequested();
@@ -313,7 +313,6 @@ internal sealed partial class PlacementPlan
             int start = from - SceneStamps.For(scene).MaxWidth + 1;
             int lo = Math.Max(minX, start - spacing), hi = Math.Min(maxX, to + spacing);
             var offers = pages == null ? Offers(lo, hi) : IndexedOffers(lo, hi);
-            if (scene.PlacementVersion == Version) AddContinuation(offers, lo, hi);
             foreach (var c in offers)
             {
                 if (c.X > to || c.X + c.Stamp.Width <= from) continue;
@@ -350,12 +349,13 @@ internal sealed partial class PlacementPlan
                     offers.Add(new(rule, stamp, x, y, ForestGenerator.Hash(scene.Seed + 600 + r, slot), false));
             }
         }
+        if (scene.PlacementVersion == Version) AddContinuation(offers, from, to, deferProtection, near);
         return offers;
     }
 
     // Optional repeats use the same exterior grid, only beyond the requested rings.
     // Their anchors are exact. No grading, fallback, or traversal-dependent reservations.
-    private void AddContinuation(List<PlacementCandidate> offers, int from, int to)
+    private void AddContinuation(List<PlacementCandidate> offers, int from, int to, bool deferProtection, Reservation[] near)
     {
         if (scene.IntendedArea is not { } area) return;
         for (int i = 0; i < scene.Rules.Count; i++)
@@ -366,7 +366,6 @@ internal sealed partial class PlacementPlan
             var stamp = SceneStamps.For(scene).Get(rule.Stamp);
             if (!Supported(rule, stamp)) continue;
             int step = rule.RepeatPastEdge;
-            var near = Nearby(from - spacing, to + spacing).ToArray();
             void Side(int origin, int direction)
             {
                 int low = direction > 0 ? from - origin : origin - to;
@@ -376,7 +375,7 @@ internal sealed partial class PlacementPlan
                 {
                     int x = origin + direction * (int)(k * step);
                     int end = x + stamp.Width - 1;
-                    if (end > maxX || !Free(rule, x, x, end, near)) continue;
+                    if (end > maxX || !deferProtection && !Free(rule, x, x, end, near)) continue;
                     var ground = new StampTerrain(scene.Seed, rule.Fit, x, end);
                     if (ground.Natural(rule.Fit, stamp, x) is int y)
                         offers.Add(new(rule, stamp, x, y, ForestGenerator.Hash(scene.Seed + 700 + i, x), false));

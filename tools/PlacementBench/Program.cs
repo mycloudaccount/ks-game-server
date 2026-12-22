@@ -1,6 +1,12 @@
 using System.Diagnostics;
 using KingdomStack.World;
 
+if (args.Length > 0)
+{
+    await RevisionBench.Run(args);
+    return;
+}
+
 var world = Worlds.ForgottenKingdom;
 var basis = world.FindScene("valley")! with { HandPlaced = [], IntendedArea = new(0, 128, 16) };
 var portal = TestStamps.PortalRule;

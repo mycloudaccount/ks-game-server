@@ -29,7 +29,16 @@ internal sealed class PlacementPlan
     public static PlacementPlan For(SceneDefinition scene) =>
         Plans.GetValue(scene, key => new Lazy<PlacementPlan>(() => new PlacementPlan(key))).Value;
 
-    internal PlacementPlan(SceneDefinition scene, int maxChunk = 10_000)
+    internal PlacementPlan(SceneDefinition scene, int maxChunk = 10_000,
+        int? returnsPerSide = null, CancellationToken cancellation = default)
+        : this(scene, maxChunk, returnsPerSide, cancellation, null) { }
+
+    // The benchmark only restores its own revision-checked local artifacts.
+    internal static PlacementPlan Restore(SceneDefinition scene, int? returnsPerSide,
+        IReadOnlyList<TargetResult> snapshot) => new(scene, 10_000, returnsPerSide, default, snapshot);
+
+    private PlacementPlan(SceneDefinition scene, int maxChunk, int? returnsPerSide,
+        CancellationToken cancellation, IReadOnlyList<TargetResult>? snapshot)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(maxChunk);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maxChunk, 10_000);
@@ -37,14 +46,40 @@ internal sealed class PlacementPlan
         minX = -maxChunk * ChunkLayout.Width;
         maxX = maxChunk * ChunkLayout.Width + ChunkLayout.Width - 1;
         spacing = Math.Max(Reach, scene.Rules.Select(r => Math.Max(r.AnyStampSpacing, r.SameStampSpacing)).DefaultIfEmpty().Max());
-        var targets = Schedule();
+        cancellation.ThrowIfCancellationRequested();
+        if (returnsPerSide < 0) throw new ArgumentOutOfRangeException(nameof(returnsPerSide));
+        var targets = Schedule(returnsPerSide);
         ProtectAuthored();
-        if (Blocked) return;
+        if (Blocked)
+        {
+            if (snapshot != null) throw new InvalidDataException("Cannot replay a rejected schedule.");
+            return;
+        }
+        if (snapshot != null && targets.Count != snapshot.Count)
+            throw new InvalidDataException("Incomplete schedule.");
         foreach (var t in targets.OrderBy(t => t.Ring).ThenBy(t => t.Side).ThenBy(t => t.Rule))
-            Place(t);
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (snapshot == null)
+            {
+                Place(t);
+                continue;
+            }
+            var saved = snapshot[results.Count];
+            if (saved.RuleIndex != t.Rule || saved.Anchor != t.Anchor ||
+                (saved.Problem == null) != (saved.Site != null))
+                throw new InvalidDataException("Mismatched target.");
+            if (saved.Site is { } site)
+            {
+                var rule = scene.Rules[t.Rule];
+                if (site.X < t.First || site.X > t.Last) throw new InvalidDataException("Outside search window.");
+                Reserve(rule, SceneStamps.For(scene).Get(rule.Stamp), site, 2);
+            }
+            results.Add(saved);
+        }
     }
 
-    private List<Target> Schedule()
+    private List<Target> Schedule(int? returnsPerSide)
     {
         var targets = new List<Target>();
         for (int i = 0; i < scene.Rules.Count; i++)
@@ -67,6 +102,16 @@ internal sealed class PlacementPlan
             int center = (a.StartX + a.EndX) / 2 - w / 2;
             int before = d > 0 ? Math.Max(0, (a.StartX - w - minX) / d) : 0;
             int after = d > 0 ? Math.Max(0, (maxX - w + 1 - a.EndX) / d) : 0;
+            // A requested count changes obligations, never the playable chunk extent.
+            if (returnsPerSide is int requested && d > 0)
+            {
+                if (requested > before || requested > after)
+                {
+                    results.Add(new(i, center, null, "Requested returns exceed the playable extent."));
+                    return [];
+                }
+                before = after = requested;
+            }
             if (targets.Count + 1 + before + after > TargetLimit)
             {
                 results.Add(new(i, center, null, $"Plan exceeds {TargetLimit} targets. Increase return distance or disable returns."));

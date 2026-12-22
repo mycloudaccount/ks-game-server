@@ -173,6 +173,8 @@ public class PlacementSessionTests
         Assert.Equal(saved, session.PublishedChunk(Owner, info.Revision, "valley", 750));
         var next = Prepare(session, Game());
         session.Publish(Owner, next.Revision);
+        Assert.Equal(saved, session.PublishedChunk(Owner, info.Revision, "valley", 750));
+        Assert.NotEmpty(session.PublishedChunk(Owner, info.Revision, "valley", -903));
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             session.PrefetchDestination(Owner, info.Revision, "valley", 750));
         Assert.Equal(2, session.BuildCount);

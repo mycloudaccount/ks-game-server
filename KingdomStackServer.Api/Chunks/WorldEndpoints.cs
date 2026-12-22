@@ -81,39 +81,7 @@ public static class WorldEndpoints
             }
 
             context.Response.Headers.CacheControl = "public, max-age=30";
-            return Results.Ok(new
-            {
-                id = world.Id,
-                name = world.Name,
-                version = world.VersionHash,
-                generator = world.GeneratorVersion,
-                startingScene = world.StartingScene,
-                scenes = world.Scenes.Select(scene => new
-                {
-                    id = scene.Id,
-                    name = scene.Name,
-                    biome = scene.Biome,
-                    intendedArea = scene.IntendedArea is { } area
-                        ? new { startX = area.StartX, endX = area.EndX, fadeWidth = area.FadeWidth }
-                        : null,
-                    // Where players appear; null means column 8 on the highest ground.
-                    start = scene.Start is { } start ? new { x = start.X, y = start.Y } : null,
-                    // Milestone flags (blue): where defeated players come back once they've reached one.
-                    checkpoints = scene.Checkpoints?.Select(checkpoint => new { x = checkpoint.X, y = checkpoint.Y }),
-                    // Scene links (#92): named arrival points, and invisible exits that lead to one (by scene and arrival ID).
-                    arrivals = scene.Arrivals?.Select(arrival => new { id = arrival.Id, name = arrival.Name, x = arrival.X, y = arrival.Y }),
-                    exits = scene.Exits?.Select(exit => new { id = exit.Id, x = exit.X, to = exit.To is { } to ? new { scene = to.Scene, arrival = to.Arrival } : null }),
-                    // Characters standing in the scene; their looks are in characters.
-                    npcs = scene.Npcs?.Select(npc => new { id = npc.Id, character = npc.Character, layer = npc.Layer, x = npc.X, y = npc.Y, facing = npc.Facing, behavior = npc.Behavior }),
-                    // Enemies; how each looks and acts is in the enemy catalog (/api/assets/enemies/catalog.json).
-                    enemies = scene.Enemies?.Select(enemy => new { id = enemy.Id, enemy = enemy.Enemy, layer = enemy.Layer, x = enemy.X, y = enemy.Y, facing = enemy.Facing, movement = enemy.Movement, flight = enemy.Flight, respawn = enemy.Respawn }),
-                }),
-                characters = world.Characters?.Select(character => new { id = character.Id, name = character.Name, definition = character.Definition }),
-                chunkWidth = ChunkLayout.Width,
-                chunkHeight = ChunkLayout.Height,
-                layers = ChunkLayout.Layers.Select(layer => new { name = layer.Name, depth = layer.Depth }),
-                chunkUrlTemplate = $"/chunks/{world.VersionHash}/{{scene}}/{{cx}}.json",
-            });
+            return Details(world, world.VersionHash);
         }).AllowAnonymous();
 
         app.MapGet("/chunks/{version}/{sceneId}/{cx:int}.json", async (
@@ -328,6 +296,41 @@ public static class WorldEndpoints
 
         return signedIn;
     }
+
+    internal static IResult Details(WorldDefinition world, string version) =>
+        Results.Ok(new
+        {
+            id = world.Id,
+            name = world.Name,
+            version = version,
+            generator = world.GeneratorVersion,
+            startingScene = world.StartingScene,
+            scenes = world.Scenes.Select(scene => new
+            {
+                id = scene.Id,
+                name = scene.Name,
+                biome = scene.Biome,
+                intendedArea = scene.IntendedArea is { } area
+                    ? new { startX = area.StartX, endX = area.EndX, fadeWidth = area.FadeWidth }
+                    : null,
+                // Where players appear; null means column 8 on the highest ground.
+                start = scene.Start is { } start ? new { x = start.X, y = start.Y } : null,
+                // Milestone flags (blue): where defeated players come back once they've reached one.
+                checkpoints = scene.Checkpoints?.Select(checkpoint => new { x = checkpoint.X, y = checkpoint.Y }),
+                // Scene links (#92): named arrival points, and invisible exits that lead to one (by scene and arrival ID).
+                arrivals = scene.Arrivals?.Select(arrival => new { id = arrival.Id, name = arrival.Name, x = arrival.X, y = arrival.Y }),
+                exits = scene.Exits?.Select(exit => new { id = exit.Id, x = exit.X, to = exit.To is { } to ? new { scene = to.Scene, arrival = to.Arrival } : null }),
+                // Characters standing in the scene; their looks are in characters.
+                npcs = scene.Npcs?.Select(npc => new { id = npc.Id, character = npc.Character, layer = npc.Layer, x = npc.X, y = npc.Y, facing = npc.Facing, behavior = npc.Behavior }),
+                // Enemies; how each looks and acts is in the enemy catalog (/api/assets/enemies/catalog.json).
+                enemies = scene.Enemies?.Select(enemy => new { id = enemy.Id, enemy = enemy.Enemy, layer = enemy.Layer, x = enemy.X, y = enemy.Y, facing = enemy.Facing, movement = enemy.Movement, flight = enemy.Flight, respawn = enemy.Respawn }),
+            }),
+            characters = world.Characters?.Select(character => new { id = character.Id, name = character.Name, definition = character.Definition }),
+            chunkWidth = ChunkLayout.Width,
+            chunkHeight = ChunkLayout.Height,
+            layers = ChunkLayout.Layers.Select(layer => new { name = layer.Name, depth = layer.Depth }),
+            chunkUrlTemplate = $"/chunks/{version}/{{scene}}/{{cx}}.json",
+        });
 
     private static object ToStatus(PublishedWorld world, IReadOnlyList<string>? warnings = null) => new
     {

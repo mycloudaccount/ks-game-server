@@ -1,10 +1,10 @@
 namespace KingdomStack.World;
 
 /// <summary>
-/// Local, in-process boundary for one authorized owner and saved game. The caller supplies the
-/// authenticated scope and resolved libraries, never a client plan. No HTTP or storage registration.
+/// Local single-writer boundary for one authorized owner and saved game. The caller supplies the
+/// authenticated scope and resolved libraries, never a client plan. Optional local storage is server-owned.
 /// </summary>
-internal sealed class PlacementSession
+internal sealed partial class PlacementSession
 {
     internal sealed record Issue(string Scene, int Rule, string Side, int Occurrence, int Anchor, string Message);
     internal sealed record Preview(string Revision, IReadOnlyList<Issue> Issues, IReadOnlyList<string> Warnings);
@@ -14,7 +14,7 @@ internal sealed class PlacementSession
     private Revision? draft, published;
     internal int BuildCount { get; private set; }
 
-    internal PlacementSession(string ownerScope, string gameId, string worldId)
+    internal PlacementSession(string ownerScope, string gameId, string worldId, string? directory = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ownerScope);
         ArgumentException.ThrowIfNullOrWhiteSpace(gameId);
@@ -22,11 +22,36 @@ internal sealed class PlacementSession
         owner = ownerScope;
         this.gameId = gameId;
         this.worldId = worldId;
+        if (directory != null)
+        {
+            archive = new PublicationArchive(directory, ownerScope, gameId, worldId);
+            if (archive.Head != null) published = Resolve(archive.Head);
+        }
     }
 
     private void Authorize(string scope)
     {
         if (owner != scope) throw new UnauthorizedAccessException();
+    }
+
+    // A local capacity estimate, not an RSS guarantee. Include the maximum retained
+    // page set for each wide scene, cold edits, resolved stamp cells and reservations.
+    private static void Admit(WorldDefinition world)
+    {
+        long estimate = RevisionChunks.ByteBudget;
+        foreach (var scene in world.Scenes)
+        {
+            estimate += 64 * 1024L;
+            estimate += 256L * ((scene.Edits?.Tiles?.Count ?? 0) + (scene.Edits?.Erased?.Count ?? 0)
+                + (scene.Edits?.Suppressed?.Count ?? 0));
+            estimate += 192L * (scene.Stamps ?? []).Sum(s => s.Cells.Count);
+            if (scene.PlacementVersion == null) continue;
+            if (scene.Rules.Any(r => r.SameStampSpacing > 512 || r.AnyStampSpacing > 512))
+                estimate += 128L * PlacementPlan.MaxCandidates;
+            foreach (var rule in scene.Rules.Where(r => r.Required))
+                estimate += 2048L * (1 + 2L * rule.GuaranteedRepeatsPerSide.GetValueOrDefault());
+        }
+        if (estimate > 32L * 1024 * 1024) throw new IOException("Local revision reservation exceeded.");
     }
 
     // Normalize once on entry or edit. All scene IDs, linked markers, referenced stamps and
@@ -45,6 +70,7 @@ internal sealed class PlacementSession
             cancellation.ThrowIfCancellationRequested();
             var warnings = new List<string>();
             var world = GameWorldBuilder.BuildCore(worldId, game, warnings, stamps, characters, preparing: true);
+            if (archive != null) Admit(world);
             var digest = world.CanonicalDigest();
             string key = $"{PlacementPlan.Version}/{ChunkJson.FormatVersion}/{digest}";
             var next = previous?.Key == key ? previous : published?.Key == key ? published : null;
@@ -67,7 +93,8 @@ internal sealed class PlacementSession
             var current = Require(draft, expectedRevision);
             if (current.Issues.Count != 0)
                 throw new PublishException("Resolve every blocked required placement before publishing.");
-            Volatile.Write(ref published, current);
+            archive?.Commit(current);
+            Activate(current);
         }
     }
 
@@ -92,7 +119,12 @@ internal sealed class PlacementSession
     internal byte[] PublishedChunk(string scope, string revision, string scene, int cx)
     {
         Authorize(scope);
-        return Require(Volatile.Read(ref published), revision).Chunk(scene, cx);
+        var selected = Volatile.Read(ref published);
+        if (selected?.Key != revision)
+        {
+            lock (gate) selected = FindPublished(revision);
+        }
+        return Require(selected, revision).Chunk(scene, cx);
     }
 
     internal Task<bool> PrefetchDestination(string scope, string revision, string scene, int cx)
@@ -101,7 +133,7 @@ internal sealed class PlacementSession
         return Require(Volatile.Read(ref published), revision).Prefetch(scene, cx);
     }
 
-    private sealed class Revision
+    private sealed partial class Revision
     {
         private readonly RevisionChunks chunks;
         private readonly WorldDefinition world;
@@ -110,7 +142,8 @@ internal sealed class PlacementSession
         internal string Key { get; }
         internal IReadOnlyList<Issue> Issues { get; }
 
-        internal Revision(WorldDefinition world, string version, string key, CancellationToken cancellation)
+        internal Revision(WorldDefinition world, string version, string key, CancellationToken cancellation,
+            Dictionary<string, TargetResult[]>? restored = null)
         {
             this.world = world;
             chunks = new RevisionChunks(Generate);
@@ -121,7 +154,9 @@ internal sealed class PlacementSession
             {
                 if (scene.PlacementVersion == null) continue;
                 ValidatePalette(scene);
-                var plan = new PlacementPlan(scene, cancellation: cancellation);
+                var plan = restored == null ? new PlacementPlan(scene, cancellation: cancellation)
+                    : restored.TryGetValue(scene.Id, out var results) ? PlacementPlan.Restore(scene, null, results)
+                    : throw new InvalidDataException("Missing scene plan.");
                 plans.Add(scene.Id, plan);
                 foreach (var result in plan.Results)
                 {

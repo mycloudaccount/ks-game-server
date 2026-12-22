@@ -143,7 +143,12 @@ public static class PlayerMemoryEndpoints
                     : new BlobWriteOptions("application/json", metadata, BlobWriteCondition.IfMatch, properties.ETag);
                 try
                 {
-                    await store.UploadAsync(path, JsonSerializer.Serialize(memory, Json), options, ct);
+                    // Identical saves and ABA resets must change a content-derived ETag.
+                    // Only the stored copy gets this nonce. WorldMemory.Read projects
+                    // both requests and stored blobs onto the public fields.
+                    var stored = JsonSerializer.SerializeToNode(memory, Json)!.AsObject();
+                    stored["_storageRevision"] = Guid.NewGuid();
+                    await store.UploadAsync(path, stored.ToJsonString(Json), options, ct);
                 }
                 catch (BlobConditionFailedException)
                 {

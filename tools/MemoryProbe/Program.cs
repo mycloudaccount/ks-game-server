@@ -95,23 +95,31 @@ const string checkpoint = """{"facts":[],"talked":{"keeper":1},"checkpoints":{"m
 const string reset = """{"facts":[],"talked":{},"place":{"scene":"meadow","x":27,"y":5}}""";
 if (contentEtags)
 {
-    // Exercise the same HTTP routes as the controls. No production serializer changes.
+    // Legacy blobs are upgraded only on write.
     store.SeedLegacy("a/demo", full);
     using var old = await http.GetAsync("demo/memory");
     var legacy = await old.Content.ReadFromJsonAsync<JsonElement>();
     Check(legacy.GetProperty("checkpoints").GetProperty("meadow").GetInt32() == 21 &&
           legacy.GetProperty("talked").GetProperty("keeper").GetInt32() == 1 &&
           legacy.GetProperty("place").GetProperty("x").GetInt32() == 27, "metadata-free document loads");
-    using var firstEdit = await SplitPut(old, "progress", checkpoint);
+    var untouched = await store.DownloadAsync("a/demo", default);
+    Check(untouched?.Content.ToString() == full, "legacy GET leaves stored bytes unchanged");
+    const string spoof = "11111111-1111-4111-8111-111111111111";
+    var injected = checkpoint.Insert(1, $"\"_storageRevision\":\"{spoof}\",");
+    using var firstEdit = await SplitPut(old, "progress", injected);
     Check((int)firstEdit.StatusCode == 204, "bound edit of legacy document");
+    var upgraded = await store.DownloadAsync("a/demo", default) ?? throw new Exception();
+    using var document = JsonDocument.Parse(upgraded.Content.ToMemory());
+    var marker = document.RootElement.GetProperty("_storageRevision").GetGuid().ToString();
+    Check(marker != spoof && marker != Header(firstEdit, "X-Memory-Revision"), "server owns the storage revision");
     await Put("demo/memory/place", 204);
     var roundTrip = await http.GetFromJsonAsync<JsonElement>("demo/memory");
     Check(roundTrip.GetProperty("place").GetProperty("x").GetInt32() == 35 &&
           roundTrip.GetProperty("checkpoints").GetProperty("meadow").GetInt32() == 33 &&
-          !roundTrip.TryGetProperty("memoryrevision", out _), "legacy place and GET preserve progress and public shape");
+          !roundTrip.TryGetProperty("_storageRevision", out _) && !roundTrip.TryGetProperty("memoryrevision", out _), "legacy place and GET preserve progress and public shape");
 
     // A takes a snapshot. B resets before A's conditional upload reaches the store.
-    // For ABA, B first changes the body, then resets to the original bytes.
+    // For ABA, B first changes the body, then resets to the original public state.
     foreach (var kind in new[] { "different-body", "identical-reset", "legacy-reset", "ABA" })
     {
         async Task LegacyFull(string json)
@@ -142,7 +150,9 @@ if (contentEtags)
             var stored = await store.DownloadAsync("a/demo", default) ?? throw new Exception();
             var same = original.Content.ToMemory().Span.SequenceEqual(stored.Content.ToMemory().Span);
             Check(resetRevision != Header(basis, "X-Memory-Progress"), kind + " progress revision changed");
-            Console.WriteLine($"{kind}: same bytes={same}, same ETag={original.Properties.ETag == stored.Properties.ETag}");
+            Check((await basis.Content.ReadAsStringAsync() == await afterReset.Content.ReadAsStringAsync()) ==
+                (kind != "different-body"), kind + " public state matches scenario");
+            Check(!same && original.Properties.ETag != stored.Properties.ETag, kind + " stored bytes and ETag changed");
         };
         using var stale = await SplitPut(basis, "progress", checkpoint);
         using var final = await http.GetAsync("demo/memory");
@@ -194,6 +204,7 @@ sealed class TestPlayer(IHttpContextAccessor current) : IUserContextProvider
 sealed class TestStore(bool contentEtags) : IBlobStore
 {
     readonly Dictionary<string, StoredBlob> blobs = new();
+    readonly HashSet<Guid> storageRevisions = new();
     public int Writes { get; private set; }
     public Func<Task>? BeforeWrite { get; set; }
     public bool Race { get; set; }
@@ -219,6 +230,11 @@ sealed class TestStore(bool contentEtags) : IBlobStore
                 Race = false;
                 throw new BlobConditionFailedException(412, "Concurrent write");
             }
+            using var document = JsonDocument.Parse(data.ToMemory());
+            var marker = document.RootElement.GetProperty("_storageRevision").GetGuid();
+            if (marker == Guid.Empty || !storageRevisions.Add(marker) ||
+                options.Metadata!.Values.Contains(marker.ToString()))
+                throw new InvalidOperationException("Expected an independent fresh storage revision on every write.");
             Writes++;
             var props = Properties(data, options.Metadata!);
             blobs[name] = new(data, props);

@@ -4,6 +4,8 @@ The [scoped transaction and draft checkpoint](ScopedTransactions.md) supersedes 
 
 The [offline cutover checklist](Cutover.md) covers writer fencing, persisted recovery and rollback.
 
+See the [disabled integration proposal](IntegrationProposal.md) for the remaining code, local acceptance tests, permissions, cost assumptions and approval sequence.
+
 ## Run the evidence
 
 From the server root on .NET 10:

@@ -52,31 +52,33 @@ internal sealed class CatalogWrite
     }
 }
 
-// A snapshot is convenient in the harness. An adapter may project just the rows
-// required by a request. Only explicitly named rows participate in a transaction.
-internal sealed class PublicationIndex(IReadOnlyDictionary<string, string> rows)
+// Request-scoped. Pin each exact serialized body (including absence) until CAS.
+internal sealed class PublicationIndex(Func<string, string?> fetch)
 {
+    private readonly Dictionary<string, string?> rows = new(StringComparer.Ordinal);
+    internal string? Body(string key)
+    {
+        if (!rows.TryGetValue(key, out var body)) rows[key] = body = fetch(key);
+        return body;
+    }
+
     internal static string Id(string owner, string kind, string id) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new[] { owner, kind, id })));
 
-    internal PublicationIndex With<T>(string key, T value) =>
-        new(new Dictionary<string, string>(rows) { [key] = JsonSerializer.Serialize(value) });
+    internal PublicationIndex With<T>(string key, T value)
+    {
+        var next = new PublicationIndex(fetch);
+        foreach (var row in rows) next.rows.Add(row.Key, row.Value);
+        next.rows[key] = JsonSerializer.Serialize(value);
+        return next;
+    }
 
     internal T? Get<T>(string key) where T : class =>
-        rows.TryGetValue(key, out var body) ? JsonSerializer.Deserialize<T>(body) ?? throw new InvalidDataException() : null;
+        Body(key) is { } body ? JsonSerializer.Deserialize<T>(body) ?? throw new InvalidDataException() : null;
 
-    internal Dictionary<string, T> Select<T>(string prefix) where T : class =>
-        rows.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal))
-            .ToDictionary(k => k[prefix.Length..], k => Get<T>(k)!);
-
-    internal Dictionary<string, PublishedWorld> Heads => Select<HeadRow>("head/").Where(p => p.Value.Active != null)
-        .ToDictionary(p => p.Key, p => p.Value.Active!);
-    internal Dictionary<string, WorldLink> Games => Select<WorldLink>("game/");
-    internal Dictionary<string, CommittedVersion> Versions => Select<CommittedVersion>("version/");
-
-    internal void Check(CatalogWrite write, string key) => write.Add(key, rows.GetValueOrDefault(key));
+    internal void Check(CatalogWrite write, string key) => write.Add(key, Body(key));
     internal void Put<T>(CatalogWrite write, string key, T value) =>
-        write.Add(key, rows.GetValueOrDefault(key), JsonSerializer.Serialize(value));
+        write.Add(key, Body(key), JsonSerializer.Serialize(value));
 }
 
 internal static class RevisionSources

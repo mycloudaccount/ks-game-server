@@ -57,7 +57,7 @@ public sealed class WorldRegistry(IAmazonS3 s3, IOptions<WorldRegistryOptions> o
     /// <summary>Every published world, newest first. Cached for 30 seconds per Lambda instance.</summary>
     public async Task<IReadOnlyList<PublishedWorld>> ListAsync(CancellationToken cancellationToken)
     {
-        if (Verified != null) return Verified.Index().Heads.Values.OrderByDescending(h => h.PublishedAt).ToList();
+        if (Verified != null) return Verified.ListPublished();
         if (!IsConfigured)
         {
             return [];
@@ -94,7 +94,7 @@ public sealed class WorldRegistry(IAmazonS3 s3, IOptions<WorldRegistryOptions> o
     }
 
     public Task<PublishedWorld?> GetPublishedAsync(string worldId, CancellationToken cancellationToken) =>
-        Verified != null ? Task.FromResult(Verified.Index().Heads.GetValueOrDefault(worldId)) :
+        Verified != null ? Task.FromResult(Verified.Index().Get<HeadRow>("head/" + worldId)?.Active) :
         IsConfigured && IsWorldId(worldId)
             ? ReadAsync<PublishedWorld>(Key($"published/{worldId}.json"), cancellationToken)
             : Task.FromResult<PublishedWorld?>(null);
@@ -148,7 +148,7 @@ public sealed class WorldRegistry(IAmazonS3 s3, IOptions<WorldRegistryOptions> o
             return null;
         }
         if (Verified != null)
-            return Verified.Index().Games.GetValueOrDefault(PublicationIndex.Id(ownerKey, "game", gameId))?.World;
+            return Verified.Index().Get<WorldLink>("game/" + PublicationIndex.Id(ownerKey, "game", gameId))?.World;
         var mapping = await ReadAsync<GameWorldLink>(Key($"games/{ownerKey}/{gameId}.json"), cancellationToken);
         return mapping?.WorldId;
     }

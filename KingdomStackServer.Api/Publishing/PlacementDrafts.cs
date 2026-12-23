@@ -13,7 +13,16 @@ internal sealed partial class ConditionalRegistry
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record DraftAction(string GameId, string DraftToken, long EditEpoch, JsonElement? Document = null);
     private sealed record Manifest(string Game, long EditEpoch, string Binding, BlobRef Document,
-        DateTimeOffset Expires, bool Closed = false);
+        DateTimeOffset Expires, string[] Fences, string FenceHash, CommittedVersion Plan,
+        string Version, string[] StudioIds, string[] Warnings, bool Closed = false);
+
+    private readonly Dictionary<string, Lazy<Candidate>> plans = new();
+    private int restores;
+    internal int DraftRestores => Volatile.Read(ref restores);
+
+    private static string Fingerprint(PublicationIndex state, string[] keys) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            keys.Select(k => new { key = k, body = state.Body(k) }))));
 
     private static string DraftKey(string owner, string token) => "draft/" + PublicationIndex.Id(owner, "draft", token);
 
@@ -38,7 +47,14 @@ internal sealed partial class ConditionalRegistry
             var preview = Prepare(state, owner, input.GameId, ct, input.Document);
             var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
             var blob = objects.Stage(JsonSerializer.SerializeToUtf8Bytes(input.Document));
-            var row = new Manifest(input.GameId, input.EditEpoch, preview.Ticket, blob, objects.Now.AddMinutes(10));
+            var world = preview.Revision.Describe((w, _) => w.Id);
+            string[] fences = [CatalogWrite.Epoch, .. preview.Keys, "head/" + world,
+                "game/" + PublicationIndex.Id(owner, "game", input.GameId)];
+            var frozen = preview.Revision.Freeze();
+            if (frozen.Length > MaxArtifact) throw new CatalogLimit("Draft plan exceeds 8 MiB.");
+            var plan = new CommittedVersion(world, preview.Revision.Key, objects.Stage(frozen));
+            var row = new Manifest(input.GameId, input.EditEpoch, preview.Ticket, blob, objects.Now.AddMinutes(10),
+                fences, Fingerprint(state, fences), plan, preview.Revision.Version, preview.StudioIds, preview.Warnings.ToArray());
             var write = new CatalogWrite();
             foreach (var source in preview.Keys) state.Check(write, source);
             FenceWorld(state, owner, input.GameId, preview, write);
@@ -96,12 +112,56 @@ internal sealed partial class ConditionalRegistry
 
     internal Candidate Open(string owner, string game, string token, long? epoch, CancellationToken ct)
     {
-        var state = Index();
-        var row = Lookup(state, owner, game, token, epoch);
-        var doc = JsonSerializer.Deserialize<JsonElement>(Verified(row.Document, MaxSource));
-        var candidate = Prepare(state, owner, game, ct, doc);
-        if (row.Binding != candidate.Ticket) throw new PublicationConflict();
-        return candidate;
+        ct.ThrowIfCancellationRequested();
+        var key = DraftKey(owner, token);
+        var first = Index();
+        var row = Lookup(first, owner, game, token, epoch);
+        // Confirm the handle and all its fences in one transactional read, including warm hits.
+        var snapshot = objects.Snapshot([key, .. row.Fences]);
+        if (first.Body(key) != snapshot.Body(key) || Fingerprint(snapshot, row.Fences) != row.FenceHash)
+            throw new PublicationConflict();
+        var result = Cached(row.Binding, () =>
+        {
+            Interlocked.Increment(ref restores);
+            var plan = row.Plan;
+            var revision = KingdomStack.World.PlacementSession.Revision.Thaw(
+                Verified(plan.Artifact, MaxArtifact), plan.World, plan.Key, row.Version, privateDraft: true);
+            return new Candidate(row.Binding, revision, row.Fences.Where(k => k.StartsWith("source/", StringComparison.Ordinal)).ToArray(),
+                revision.Describe((world, _) => world.Scenes.Select(s => s.Id).ToArray()), row.StudioIds, row.Warnings);
+        });
+        if (row.Expires <= objects.Now) throw new PublicationConflict();
+        return result;
+    }
+
+    private string? recent;
+
+    private Candidate Cached(string binding, Func<Candidate> factory)
+    {
+        Lazy<Candidate> load;
+        lock (plans)
+        {
+            if (!plans.TryGetValue(binding, out load!))
+            {
+                if (plans.Count >= 2)
+                {
+                    var old = plans.FirstOrDefault(p => p.Value.IsValueCreated && p.Key != recent);
+                    if (old.Key == null) old = plans.FirstOrDefault(p => p.Value.IsValueCreated);
+                    if (old.Key == null) throw new IOException("Draft cache busy.");
+                    plans.Remove(old.Key);
+                }
+                plans.Add(binding, load = new(factory));
+            }
+            recent = binding;
+        }
+        Candidate result;
+        try { result = load.Value; }
+        catch
+        {
+            lock (plans)
+                if (plans.GetValueOrDefault(binding) == load) plans.Remove(binding);
+            throw;
+        }
+        return result;
     }
 
     private IResult Promote(string owner, DraftAction action, CancellationToken ct)

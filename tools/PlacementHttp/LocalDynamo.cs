@@ -7,9 +7,59 @@ internal sealed class LocalDynamo
     private const string Table = "placement-local";
     private readonly Dictionary<string, string> rows = new() { [CatalogWrite.Epoch] = CatalogWrite.Schema };
 
-    internal PublicationIndex Read()
+    private readonly HashSet<string> activeHeads = new();
+    internal int PointReads, TransactionReads, ReadFaults;
+    internal PublicationIndex Read() => new(key =>
     {
-        lock (rows) return new(new Dictionary<string, string>(rows));
+        var request = new GetItemRequest
+        {
+            TableName = Table, ConsistentRead = true, Key = new() { ["pk"] = new() { S = key } }
+        };
+        return Retry(() =>
+        {
+            lock (rows)
+            {
+                PointReads++;
+                if (request.ConsistentRead != true || request.TableName != Table) throw new InvalidDataException();
+                if (ReadFaults > 0) { ReadFaults--; throw new TimeoutException(); }
+                return rows.GetValueOrDefault(request.Key["pk"].S);
+            }
+        });
+    });
+
+    internal static T Retry<T>(Func<T> read)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try { return read(); }
+            catch (TimeoutException) when (attempt < 3) { }
+            catch (TimeoutException e) { throw new IOException("Read attempts exhausted", e); }
+        }
+    }
+
+    internal PublicationIndex Snapshot(string[] keys)
+    {
+        if (keys.Length > 100 || keys.Distinct().Count() != keys.Length) throw new InvalidDataException();
+        var request = new TransactGetItemsRequest
+        {
+            TransactItems = keys.Select(k => new TransactGetItem
+            {
+                Get = new Get { TableName = Table, Key = new() { ["pk"] = new() { S = k } } }
+            }).ToList()
+        };
+        lock (rows)
+        {
+            TransactionReads++;
+            var copy = request.TransactItems.Select(i => i.Get.Key["pk"].S)
+                .ToDictionary(k => k, k => rows.GetValueOrDefault(k));
+            return new(k => copy[k]);
+        }
+    }
+
+    internal IReadOnlyList<PublishedWorld> ListPublished()
+    {
+        lock (rows) return activeHeads.Select(k => Read().Get<HeadRow>(k)!.Active!)
+            .OrderByDescending(h => h.PublishedAt).ToArray();
     }
 
     internal static TransactWriteItemsRequest Build(CatalogWrite plan)
@@ -67,7 +117,13 @@ internal sealed class LocalDynamo
                 if (!matches) return false;
                 if (put != null) staged.Add(key, put.Item["body"].S);
             }
-            foreach (var (key, body) in staged) rows[key] = body;
+            foreach (var (key, body) in staged)
+            {
+                rows[key] = body;
+                if (!key.StartsWith("head/", StringComparison.Ordinal)) continue;
+                if (System.Text.Json.JsonSerializer.Deserialize<HeadRow>(body)!.Active == null) activeHeads.Remove(key);
+                else activeHeads.Add(key);
+            }
             return true;
         }
     }

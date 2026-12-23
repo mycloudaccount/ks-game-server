@@ -4,12 +4,14 @@ using KingdomStack.World;
 
 namespace KingdomStackServer.Api.Publishing;
 
-// Local injection only. Every read returns an independent snapshot. The catalog must cover
+// Local injection only. Each read pins just the requested rows. The catalog must cover
 // source revisions AND visibility. Staging an immutable object never grants read access.
 internal interface IPlacementObjects
 {
     DateTimeOffset Now { get; }
     PublicationIndex Read();
+    PublicationIndex Snapshot(string[] keys);
+    IReadOnlyList<PublishedWorld> ListPublished();
     byte[] Fetch(BlobRef reference, int maxBytes);
     BlobRef Stage(byte[] data);
     bool Commit(CatalogWrite write);
@@ -24,7 +26,7 @@ internal sealed class PublicationConflict : Exception;
 internal sealed partial class ConditionalRegistry : IDisposable
 {
     private readonly IPlacementObjects objects;
-    private const int ResidentMiB = 160, RequestMiB = 40;
+    private const int ResidentMiB = 192, RequestMiB = 40;
     private readonly SemaphoreSlim permits = new(8, 8);
     private bool disposed;
 
@@ -45,6 +47,12 @@ internal sealed partial class ConditionalRegistry : IDisposable
     internal async Task Dispatch(HttpContext context, RequestDelegate next)
     {
         var response = context.Response;
+        if (HttpMethods.IsPost(context.Request.Method))
+        {
+            if (context.Request.ContentLength > MaxSource) { response.StatusCode = 413; return; }
+            var limit = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+            if (limit is { IsReadOnly: false }) limit.MaxRequestBodySize = MaxSource;
+        }
         if (!permits.Wait(0)) { response.StatusCode = 503; return; }
         if (!LocalPlacementHost.TryReserve(RequestMiB))
         {
@@ -59,6 +67,10 @@ internal sealed partial class ConditionalRegistry : IDisposable
             return Task.CompletedTask;
         });
         try { await next(context); }
+        catch (BadHttpRequestException error) when (!response.HasStarted)
+        {
+            response.StatusCode = error.StatusCode;
+        }
         catch (CatalogLimit limit) when (!response.HasStarted)
         {
             response.Headers.CacheControl = "no-store";
@@ -85,7 +97,8 @@ internal sealed partial class ConditionalRegistry : IDisposable
         string[] Keys, string[] SceneIds, string[] StudioIds, IReadOnlyList<string> Warnings);
     private readonly object creators = new();
     private readonly object readers = new();
-    private Candidate? draft;
+    internal int Builds { get; private set; }
+    internal IReadOnlyList<PublishedWorld> ListPublished() => objects.ListPublished();
     private readonly Dictionary<CommittedVersion, Lazy<PlacementSession.Revision>> cache = new();
     private const int MaxArtifact = 8 * 1024 * 1024;
     private const int MaxSource = 4 * 1024 * 1024;
@@ -103,7 +116,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
 
     internal PlacementSession.Revision? Resolve(string version)
     {
-        if (!Index().Versions.TryGetValue(version, out var entry)) return null;
+        if (version.Length != 16 || Index().Get<CommittedVersion>("version/" + version) is not { } entry) return null;
         Lazy<PlacementSession.Revision> load;
         lock (readers)
         {
@@ -136,7 +149,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
     internal Candidate Prepare(PublicationIndex state, string owner, string gameId, CancellationToken ct,
         JsonElement? overlay = null)
     {
-        lock (creators) return draft = Build(state, owner, gameId, ct, overlay);
+        lock (creators) return Build(state, owner, gameId, ct, overlay);
     }
 
     private Candidate Build(PublicationIndex state, string owner, string gameId, CancellationToken ct, JsonElement? overlay)
@@ -188,16 +201,23 @@ internal sealed partial class ConditionalRegistry : IDisposable
 
         var ticket = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
             new { owner, gameId, id, link, head, overlay, inputs, schema = PlacementPlan.Version, ChunkJson.FormatVersion })));
-        if (draft?.Ticket == ticket) return draft;
-        var warnings = new List<string>();
-        var world = GameWorldBuilder.BuildCore(id, game, warnings, stamps, characters, true);
-        PlacementSession.Admit(world);
-        var digest = world.CanonicalDigest();
-        var key = $"{PlacementPlan.Version}/{ChunkJson.FormatVersion}/{digest}";
-        var revision = new PlacementSession.Revision(world, digest[..16], key, ct);
-        ct.ThrowIfCancellationRequested();
-        return new(ticket, revision, inputs.Keys.ToArray(), world.Scenes.Select(s => s.Id).ToArray(),
-            game.Scenes.Select(s => s.Id).ToArray(), warnings.AsReadOnly());
+        // Unsaved previews use their persisted plan on first pan. Saved previews
+        // can share the same bounded cache after all input checks have passed.
+        return overlay.HasValue ? Construct() : Cached(ticket, Construct);
+
+        Candidate Construct()
+        {
+            Builds++;
+            var warnings = new List<string>();
+            var world = GameWorldBuilder.BuildCore(id, game, warnings, stamps, characters, true);
+            PlacementSession.Admit(world);
+            var digest = world.CanonicalDigest();
+            var key = $"{PlacementPlan.Version}/{ChunkJson.FormatVersion}/{digest}";
+            var revision = new PlacementSession.Revision(world, digest[..16], key, ct);
+            ct.ThrowIfCancellationRequested();
+            return new(ticket, revision, inputs.Keys.ToArray(), world.Scenes.Select(s => s.Id).ToArray(),
+                game.Scenes.Select(s => s.Id).ToArray(), warnings.AsReadOnly());
+        }
     }
 
     internal PublishedWorld Publish(string owner, string gameId, string? creator, string ticket,
@@ -220,7 +240,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
         var artifact = objects.Stage(data);
         if (!Verified(artifact, MaxArtifact).AsSpan().SequenceEqual(data)) throw new InvalidDataException();
         var entry = new CommittedVersion(head.WorldId, revision.Key, artifact);
-        if (state.Versions.TryGetValue(head.Version, out var existing) && existing != entry)
+        if (state.Get<CommittedVersion>("version/" + head.Version) is { } existing && existing != entry)
             throw new PublicationConflict();
         var write = new CatalogWrite();
         foreach (var key in candidate.Keys) state.Check(write, key);
@@ -242,7 +262,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
     internal UnpublishResult Unpublish(string owner, string id, CancellationToken ct)
     {
         var state = Index();
-        if (!state.Heads.TryGetValue(id, out var head)) return UnpublishResult.NotFound;
+        if (state.Get<HeadRow>("head/" + id)?.Active is not { } head) return UnpublishResult.NotFound;
         if (head.OwnerKey != owner) return UnpublishResult.NotOwner;
         var write = new CatalogWrite();
         state.Put(write, "head/" + id, new HeadRow(Guid.NewGuid().ToString("N"), owner, head.GameId, null));

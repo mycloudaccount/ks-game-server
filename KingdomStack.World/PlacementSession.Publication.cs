@@ -105,7 +105,7 @@ internal sealed partial class PlacementSession
         internal byte[] Freeze() => JsonSerializer.SerializeToUtf8Bytes(new Artifact(world,
             plans.ToDictionary(p => p.Key, p => p.Value.Results.ToArray())));
 
-        internal static Revision Thaw(byte[] bytes, string id, string key, string version)
+        internal static Revision Thaw(byte[] bytes, string id, string key, string version, bool privateDraft = false)
         {
             var artifact = JsonSerializer.Deserialize<Artifact>(bytes) ?? throw new InvalidDataException();
             Admit(artifact.World);
@@ -115,7 +115,7 @@ internal sealed partial class PlacementSession
                 artifact.Plans.Count != artifact.World.Scenes.Count(s => s.PlacementVersion != null))
                 throw new InvalidDataException("Publication identity mismatch.");
             var restored = new Revision(artifact.World, version, key, default, artifact.Plans);
-            if (restored.Issues.Count != 0) throw new InvalidDataException("Blocked publication.");
+            if (!privateDraft && restored.Issues.Count != 0) throw new InvalidDataException("Blocked publication.");
             return restored;
         }
     }

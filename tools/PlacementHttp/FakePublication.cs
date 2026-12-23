@@ -13,11 +13,14 @@ internal sealed class FakePublication : IPlacementObjects
     private readonly object gate = new();
     private readonly Dictionary<string, byte[]> blobs = new();
     public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
-    private readonly LocalDynamo db = new();
+    internal readonly LocalDynamo db = new();
     internal Action? BeforeCommit;
     internal Barrier? Race;
     internal bool Corrupt, LoseAck;
 
+    internal int ObjectFaults, Stages;
+    public PublicationIndex Snapshot(string[] keys) => db.Snapshot(keys);
+    public IReadOnlyList<PublishedWorld> ListPublished() => db.ListPublished();
     public PublicationIndex Read() => db.Read();
 
     public bool Commit(CatalogWrite write)
@@ -32,6 +35,7 @@ internal sealed class FakePublication : IPlacementObjects
 
     public BlobRef Stage(byte[] data)
     {
+        Interlocked.Increment(ref Stages);
         var hash = Convert.ToHexString(SHA256.HashData(data));
         using var stream = new MemoryStream(data, writable: false);
         var request = new PutObjectRequest
@@ -56,7 +60,12 @@ internal sealed class FakePublication : IPlacementObjects
     {
         lock (gate)
         {
-            var bytes = blobs["private/revisions/" + reference.Digest];
+            var request = new GetObjectRequest { BucketName = "private-local", Key = "private/revisions/" + reference.Digest };
+            var bytes = LocalDynamo.Retry(() =>
+            {
+                if (ObjectFaults > 0) { ObjectFaults--; throw new TimeoutException(); }
+                return blobs[request.Key];
+            });
             if (bytes.Length > maxBytes) throw new IOException();
             var result = bytes.ToArray();
             if (Corrupt) result[0] ^= 1;
@@ -164,7 +173,7 @@ internal static partial class RegistryChecks
         await Reply(Publish(a, draft), 503);
         await Reply(guest.GetAsync(url), 404);
         await Reply(b.GetAsync(status), 404);
-        if (storage.Read().Games.Count != 0 || storage.Read().Versions.Count != 1) throw new InvalidDataException();
+        if (storage.Read().Body("game/" + PublicationIndex.Id("owner", "game", "game")) != null || storage.Read().Body("version/" + preview.WorldVersion) != null) throw new InvalidDataException();
         Console.WriteLine("PASS saved game, stamp and character fences, integrity, owner isolation, interrupted staging invisible");
 
         using var race = new Barrier(2);
@@ -212,7 +221,10 @@ internal static partial class RegistryChecks
         await Reply(Publish(a, replacement), 409);
         await Reply(guest.GetAsync(thirdUrl));
         Console.WriteLine("PASS prior head survives interruption, lost acknowledgement reconciled from another worker");
-        await CheckDrafts(storage, input, a, b, other, guest);
+        await CheckReads(storage, guest, thirdUrl);
+        await CheckDrafts(storage, input, a, b, other, guest,
+            [first.Services.GetRequiredService<WorldRegistry>().Verified!,
+             second.Services.GetRequiredService<WorldRegistry>().Verified!]);
         storage.Save("save", "game", new string('x', 4 * 1024 * 1024));
         await Preview(a, 503);
         if (!Enumerable.SequenceEqual(bytes, await guest.GetByteArrayAsync(url))) throw new InvalidDataException();

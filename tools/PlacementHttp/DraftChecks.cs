@@ -32,7 +32,7 @@ internal static partial class RegistryChecks
     }
 
     private static async Task CheckDrafts(FakePublication storage, LocalPlacementHost.Inputs input,
-        HttpClient a, HttpClient b, HttpClient other, HttpClient guest)
+        HttpClient a, HttpClient b, HttpClient other, HttpClient guest, ConditionalRegistry[] workers)
     {
         const string route = Root + "/placement-drafts";
         const string game = "unsaved";
@@ -67,6 +67,11 @@ internal static partial class RegistryChecks
         using var over = await a.PostAsJsonAsync(route, new { gameId = game, document = overflow });
         if ((int)over.StatusCode != 422 || !(await over.Content.ReadAsStringAsync()).Contains("101 actions"))
             throw new InvalidDataException($"Dependency preflight failed {over.StatusCode}");
+        int stages = storage.Stages;
+        using var oversized = new ByteArrayContent(new byte[4 * 1024 * 1024 + 1]);
+        oversized.Headers.ContentType = new("application/json");
+        await Reply(a.PostAsync(route, oversized), 413);
+        if (storage.Stages != stages) throw new InvalidDataException("Staged oversized request");
         var first = await Create(1);
         await Pan(other, first, 1, 404);
         await Pan(a, first, 2, 409);
@@ -78,6 +83,7 @@ internal static partial class RegistryChecks
         await Promote(expired, 409);
         var stale = await Create(3);
         storage.Save("stamp", stamp, input.Stamps[stamp]);
+        await Pan(a, stale, 3, 409);
         await Promote(stale, 409);
 
         var racing = await Create(3);
@@ -91,6 +97,7 @@ internal static partial class RegistryChecks
         doc["document"]!["name"] = "Game";
         var undo = await Create(6);
         await Pan(b, edited, 6, 409);
+        await MeasureAlternating(storage, workers, a, b, edited, undo, Pan);
         var before = await Pan(b, undo, 6, 200);
         var legacy = await Pan(a, undo, 6, 200, "old");
         var chunk = before.GetProperty("chunks")[0].Deserialize<ChunkDocument>(JsonSerializerOptions.Web)!;
@@ -103,12 +110,15 @@ internal static partial class RegistryChecks
         if (Current()?.Revision != saved.GetProperty("revision").GetString()) throw new InvalidDataException();
         await Promote(undo, 409);
         await Promote(original, 409);
+        await Pan(a, edited, 5, 409);
         await Reply(guest.GetAsync(url), 404);
         doc["document"]!["name"] = "Edited";
         var redo = await Create(7);
         await Pan(a, redo, 7, 200);
         await Reply(b.PostAsJsonAsync(route + "/cancel", Action(redo)), 204);
 
+        var beforePublish = await Create(70);
+        await Pan(a, beforePublish, 70, 200);
         // Mutate unrelated rows between validation and commit, including the same ID in another scope.
         storage.BeforeCommit = () =>
         {
@@ -117,6 +127,7 @@ internal static partial class RegistryChecks
         };
         var request = new { gameId = game, placementTicket = saved.GetProperty("placementTicket"), operationId = "once" };
         var status = await Reply(a.PostAsJsonAsync(Root + "/publish", request));
+        await Pan(a, beforePublish, 70, 409);
         if (status.GetProperty("version").GetString() != chunk.WorldVersion ||
             ChunkJson.Deserialize(await guest.GetByteArrayAsync(url))!.Hash != chunk.Hash ||
             ChunkJson.Deserialize(await guest.GetByteArrayAsync(url.Replace("/valley/", "/old/")))!.Hash !=

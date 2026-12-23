@@ -42,9 +42,32 @@ internal sealed partial class ConditionalRegistry
             var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
             var key = "receipt/" + PublicationIndex.Id(owner, "publish", operationId);
             var receipt = Index().Get<Receipt>(key);
-            return receipt?.Result.GameId == gameId
+            return receipt?.Result?.GameId == gameId
                 ? Results.Ok(Chunks.WorldEndpoints.ToStatus(receipt.Result))
                 : Results.NotFound();
+        });
+        // An absent read alone cannot rule out a delayed publish. Compete for its
+        // receipt row in the same conditional catalog used by Publish.
+        group.MapPost("/{gameId}/publication/{operationId}/resolve", async (string gameId, string operationId,
+            IUserContextProvider users, CancellationToken ct) =>
+        {
+            if (operationId.Length > 128 || gameId.Length > 200) return Results.BadRequest();
+            var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
+            var key = "receipt/" + PublicationIndex.Id(owner, "publish", operationId);
+            var state = Index();
+            if (state.Get<Receipt>(key) is { } receipt)
+            {
+                if (receipt.Result is { } published)
+                    return published.GameId == gameId ? Results.Ok(Chunks.WorldEndpoints.ToStatus(published)) : Results.NotFound();
+                if (receipt.ClosedGame != gameId) return Results.NotFound();
+            }
+            else
+            {
+                var write = new CatalogWrite();
+                state.Put(write, key, new Receipt("", null, gameId));
+                Commit(write, ct);
+            }
+            return Results.Ok(new { closed = true });
         });
         group.MapGet("/{gameId}", async (string gameId, IUserContextProvider users, CancellationToken ct) =>
         {

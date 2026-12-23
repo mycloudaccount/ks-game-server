@@ -157,7 +157,15 @@ internal static partial class RegistryChecks
         await Reply(guest.GetAsync(receiptUrl), 401);
         await Reply(b.GetAsync(route + "/different/publication/once"), 404);
         await Reply(b.GetAsync(receiptUrl + "-unknown"), 404);
-        var confirmed = await Reply(b.GetAsync(receiptUrl));
+        var closeUrl = route + "/" + game + "/publication/absent/resolve";
+        await Reply(guest.PostAsync(closeUrl, null), 401);
+        foreach (var client in new[] { a, b })
+            if (!(await Reply(client.PostAsync(closeUrl, null))).GetProperty("closed").GetBoolean())
+                throw new InvalidDataException("Missing closure");
+        await Reply(b.PostAsJsonAsync(Root + "/publish", new { gameId = game,
+            operationId = "absent", placementTicket = saved.GetProperty("placementTicket") }), 409);
+        var confirmed = await Reply(b.PostAsync(receiptUrl + "/resolve", null));
+        await Reply(b.GetAsync(receiptUrl));
         if (!JsonNode.DeepEquals(JsonNode.Parse(status.GetRawText()), JsonNode.Parse(confirmed.GetRawText())))
             throw new InvalidDataException("Publication receipt");
         await Pan(a, beforePublish, 70, 409);

@@ -5,7 +5,7 @@ using System.Text.Json;
 namespace KingdomStackServer.Api.Publishing;
 
 internal sealed record HeadRow(string Revision, string Owner, string Game, PublishedWorld? Active);
-internal sealed record Receipt(string Request, PublishedWorld Result);
+internal sealed record Receipt(string Request, PublishedWorld? Result, string? ClosedGame = null);
 internal sealed record SourceRef(string Revision, BlobRef? Blob);
 internal sealed record RowChange(string Key, string? Expected, string? Replacement);
 

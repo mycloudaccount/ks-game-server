@@ -227,7 +227,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
         var operation = "receipt/" + PublicationIndex.Id(owner, "publish", operationId);
         var request = PublicationIndex.Id(owner, gameId, ticket);
         if (state.Get<Receipt>(operation) is { } prior)
-            return prior.Request == request ? prior.Result : throw new PublicationConflict();
+            return prior.Request == request && prior.Result is { } result ? result : throw new PublicationConflict();
         var candidate = Prepare(state, owner, gameId, ct);
         if (candidate.Ticket != ticket) throw new PublicationConflict();
         var revision = candidate.Revision;

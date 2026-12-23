@@ -2,23 +2,30 @@ using Amazon.DynamoDBv2.Model;
 using KingdomStackServer.Api.Publishing;
 
 // SDK models only. There is no AWS client or credential lookup.
-internal sealed class LocalDynamo
+internal sealed partial class LocalDynamo
 {
     private const string Table = "placement-local";
     private readonly Dictionary<string, string> rows = new() { [CatalogWrite.Epoch] = CatalogWrite.Schema };
 
-    // Fixture-only retention. Never recycle a publication operation ID: compact its
-    // body to a refusal marker. A delayed transactional put still sees an occupied key.
+    // Keep compact refusal markers until a rotating writer barrier invalidates all old tickets.
+    private readonly HashSet<string> compacted = new();
     private const int OperationLimit = 4096;
     private readonly PriorityQueue<string, DateTimeOffset> deadlines = new();
     private int operations;
     private static bool Operation(string key) => key.StartsWith("draft/", StringComparison.Ordinal) ||
         key.StartsWith("receipt/", StringComparison.Ordinal);
 
+    internal bool Due(DateTimeOffset now)
+    {
+        lock (rows) return rows[CatalogWrite.Epoch].EndsWith("/writable", StringComparison.Ordinal) &&
+            deadlines.TryPeek(out _, out var due) && due <= now;
+    }
+
     internal void Expire(DateTimeOffset now)
     {
         lock (rows)
         {
+            if (!rows[CatalogWrite.Epoch].EndsWith("/writable", StringComparison.Ordinal)) return;
             while (deadlines.TryPeek(out var key, out var deadline) && deadline <= now)
             {
                 deadlines.Dequeue();
@@ -27,14 +34,36 @@ internal sealed class LocalDynamo
                     rows.Remove(key);
                     operations--;
                 }
-                else rows[key] = "{}";
+                else
+                {
+                    rows[key] = "{}";
+                    compacted.Add(key);
+                }
+            }
+            if (compacted.Count >= OperationLimit / 4 || operations == OperationLimit && compacted.Count > 0)
+            {
+                Rotate(rows[CatalogWrite.Epoch], "writable");
+                foreach (var key in compacted) rows.Remove(key);
+                operations -= compacted.Count;
+                compacted.Clear();
             }
         }
     }
 
     private readonly HashSet<string> activeHeads = new();
     internal int PointReads, TransactionReads, ReadFaults;
-    internal PublicationIndex Read() => new(key =>
+    internal PublicationIndex Read()
+    {
+        lock (rows) return Index(rows[CatalogWrite.Epoch]);
+    }
+
+    private PublicationIndex Index(string pinned) => new(key =>
+    {
+        if (key == CatalogWrite.Epoch) return pinned;
+        return Fetch(key);
+    });
+
+    private string? Fetch(string key)
     {
         var request = new GetItemRequest
         {
@@ -50,7 +79,7 @@ internal sealed class LocalDynamo
                 return rows.GetValueOrDefault(request.Key["pk"].S);
             }
         });
-    });
+    }
 
     internal static T Retry<T>(Func<T> read)
     {
@@ -122,6 +151,10 @@ internal sealed class LocalDynamo
     {
         lock (rows)
         {
+            if (!request.TransactItems.Any(i => i.ConditionCheck?.Key["pk"].S == CatalogWrite.Epoch &&
+                i.ConditionCheck.ConditionExpression == "#body = :expected" &&
+                i.ConditionCheck.ExpressionAttributeValues[":expected"].S.EndsWith("/writable", StringComparison.Ordinal)))
+                throw new InvalidDataException("Missing writable epoch");
             var targets = new HashSet<string>();
             var staged = new Dictionary<string, string>();
             foreach (var item in request.TransactItems)
@@ -162,7 +195,8 @@ internal sealed class LocalDynamo
 
     internal static void CheckLimits()
     {
-        var plan = new CatalogWrite();
+        var db = new LocalDynamo();
+        var plan = db.Read().Write();
         for (int i = 0; i < 99; i++) plan.Add("key-" + i, "prior");
         plan.Add("key-1", "prior");
         if (Build(plan).TransactItems.Count != 100) throw new InvalidDataException();
@@ -171,22 +205,21 @@ internal sealed class LocalDynamo
         plan.Add("overflow", "old");
         try { Build(plan); throw new InvalidDataException(); }
         catch (CatalogLimit) { }
-        var heavy = new CatalogWrite();
+        var heavy = db.Read().Write();
         for (int i = 0; i < 10; i++) heavy.Add($"row-{i}", new string('é', 200000));
         Build(heavy);
         heavy.Add("too-big", new string('é', 200000));
         try { Build(heavy); throw new InvalidDataException(); }
         catch (CatalogLimit) { }
 
-        var db = new LocalDynamo();
         var now = DateTimeOffset.UnixEpoch;
         for (var i = 0; i < OperationLimit; i += 64)
         {
-            var batch = new CatalogWrite();
+            var batch = db.Read().Write();
             for (var j = 0; j < 64; j++) batch.Add($"draft/{i+j}", null, "open");
             if (!db.Execute(Build(batch), now)) throw new InvalidDataException();
         }
-        var extra = new CatalogWrite();
+        var extra = db.Read().Write();
         extra.Add("receipt/late", null, "closed");
         db.Expire(now.AddHours(23));
         try { db.Execute(Build(extra), now); throw new InvalidDataException(); }
@@ -197,14 +230,33 @@ internal sealed class LocalDynamo
         if (db.Execute(Build(extra)) || db.rows["receipt/late"] != "{}") throw new InvalidDataException();
         Console.WriteLine("PASS 4096 operation ceiling, draft reclamation and compacted receipt fence");
 
-        var create = new CatalogWrite();
+        for (int cycle = 0; cycle < 2; cycle++)
+        {
+            for (int i = 1; i < OperationLimit; i += 63)
+            {
+                var batch = db.Read().Write();
+                for (int j = i; j < Math.Min(i + 63, OperationLimit); j++)
+                    batch.Add($"receipt/{j}", null, "closed");
+                if (!db.Execute(Build(batch), now)) throw new InvalidDataException();
+            }
+            var delayed = db.Read().Write();
+            delayed.Add("receipt/replay", null, "bad");
+            db.Expire(now.AddDays(1));
+            if (db.operations != 0 || db.Execute(Build(delayed))) throw new InvalidDataException();
+            extra = db.Read().Write();
+            extra.Add("receipt/late", null, "closed");
+            if (!db.Execute(Build(extra), now)) throw new InvalidDataException();
+        }
+        Console.WriteLine("PASS two full receipt cycles reclaimed behind epoch barriers");
+
+        var create = db.Read().Write();
         create.Add("source", null, "A");
         if (!db.Execute(Build(create)) || db.Execute(Build(create))) throw new InvalidDataException();
-        var stale = new CatalogWrite();
+        var stale = db.Read().Write();
         stale.Add("another", null, "B");
         stale.Add("source", "stale", "C");
         if (db.Execute(Build(stale))) throw new InvalidDataException();
-        var retry = new CatalogWrite();
+        var retry = db.Read().Write();
         retry.Add("another", null, "B");
         retry.Add("source", "A");
         if (!db.Execute(Build(retry))) throw new InvalidDataException();

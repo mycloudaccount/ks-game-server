@@ -8,7 +8,7 @@ using System.Text.Json;
 using KingdomStack.World;
 using KingdomStackServer.Api.Publishing;
 
-internal sealed class FakePublication : IPlacementObjects
+internal sealed partial class FakePublication : IPlacementObjects
 {
     private readonly object gate = new();
     private readonly Dictionary<string, byte[]> blobs = new();
@@ -28,7 +28,7 @@ internal sealed class FakePublication : IPlacementObjects
     public IReadOnlyList<PublishedWorld> ListPublished() => db.ListPublished();
     public PublicationIndex Read()
     {
-        db.Expire(Now);
+        if (db.Due(Now)) Change(() => { db.Expire(Now); return true; });
         return db.Read();
     }
 
@@ -37,8 +37,11 @@ internal sealed class FakePublication : IPlacementObjects
         var request = LocalDynamo.Build(write);
         Interlocked.Exchange(ref BeforeCommit, null)?.Invoke();
         if (Race?.SignalAndWait(TimeSpan.FromSeconds(10)) == false) throw new TimeoutException();
-        db.Expire(Now);
-        var committed = db.Execute(request, Now);
+        var committed = Change(() =>
+        {
+            db.Expire(Now);
+            return db.Execute(request, Now);
+        });
         if (committed && LoseAck) throw new IOException("Lost acknowledgement");
         return committed;
     }
@@ -55,8 +58,9 @@ internal sealed class FakePublication : IPlacementObjects
         };
         if (request.BucketName != "private-local" || !request.Key.StartsWith("private/revisions/", StringComparison.Ordinal)
             || request.IfNoneMatch != "*") throw new InvalidDataException("Unsafe staging path");
-        lock (gate)
+        lock (db.Sync) lock (gate)
         {
+            if (!db.Read().Epoch.EndsWith("/writable", StringComparison.Ordinal)) throw new PublicationConflict();
             if (!blobs.ContainsKey(request.Key))
             {
                 if (blobs.Values.Sum(b => b.Length) + data.Length > 128 * 1024 * 1024) throw new IOException();
@@ -120,7 +124,7 @@ internal static partial class RegistryChecks
         var key = $"{PlacementPlan.Version}/{ChunkJson.FormatVersion}/{old.CanonicalDigest()}";
         var revision = new PlacementSession.Revision(old, version, key, default);
         var state = storage.Read();
-        var import = new CatalogWrite();
+        var import = state.Write();
         state.Put(import, "version/" + version, new CommittedVersion(old.Id, key, storage.Stage(revision.Freeze())));
         if (!storage.Commit(import)) throw new InvalidDataException();
         storage.Corrupt = true;

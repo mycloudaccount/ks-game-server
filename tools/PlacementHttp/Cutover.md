@@ -1,6 +1,38 @@
 # Placement catalog import and rollback review (#155)
 
-Proposal for a disposable, offline rehearsal with two local workers and synthetic owners only. No migration runner or live adapter is registered. The current fixture checks single imports, restore, source guards and conditional commits. Its constant schema check cannot retire a running writer by itself.
+## Review checklist
+
+The isolated harness uses synthetic owners, fake SDK transport and disposable local files. Normal startup and shared environments have no new registration. From the server checkout with .NET 10 and dependencies already restored, run the following.
+
+```sh
+dotnet run --project tools/PlacementHttp -c Release --no-restore -- --cutover
+dotnet run --project tools/PlacementHttp -c Release --no-restore
+dotnet test KingdomStack.World.Tests -c Release --no-restore
+```
+
+The first command runs only the rehearsal. The second includes the rehearsal, two-worker tests, quota cycles and prior placement cases. The parent starts a separate dotnet process and uses a fresh directory under the system temporary directory. It removes the directory on exit.
+
+### Ready for local code review
+
+- [x] [LocalDynamo](LocalDynamo.cs) and [FakePublication](FakePublication.cs) build SDK requests for point and transactional reads, atomic writes and immutable objects. [OfflineTransport](OfflineTransport.cs) uses a conditional PutItem request for root changes. A local lock serializes these models. No client, credential lookup, provisioned table or bucket participates.
+- [x] Each mutation compares the exact pinned root, increasing epoch and writable mode. Tickets and private draft fingerprints include the epoch. [CutoverChecks](CutoverChecks.cs) interrupts requests immediately before commit, rotates through a freeze and resumes them. Source writes and deletes, publication, removal, draft creation, promotion, cancellation and both resolutions reject stale requests. The eight legacy methods below are blocked with explicit registry injection. A simulated unconditional object write succeeds before revocation and fails after it, including a queued request.
+- [x] Read a legacy release through the fake legacy reader and freeze its artifact. Import a normalized snapshot including another owner with the same game ID, a deleted source, an active head and immutable versions. Compare sorted inventory digests before and after copying. Reject corrupt bytes, interrupted staging and stale root swaps. Verify owner denials and byte-identical historical chunks through fresh HTTP hosts before enabling writes.
+- [x] Reverse the first switch while read-only. After reopening, a separate process saves an edit, closes a second operation and publishes with a lost acknowledgement. Restore checksummed files in the parent. Verify the revision, both receipts and an identical retry with no mutation. Refuse a damaged checkpoint and preserve the prior image on a failed file replacement.
+- [x] Reconstruct the net changes between two frozen snapshots on an independent baseline. Reject baseline drift and require the reconstructed digest to match the new inventory before rollback. Verify the new head, edits, old URLs and new URL again after restart, expiry and frozen garbage collection.
+
+### Remaining engineering before any activation
+
+- [ ] This rehearsal starts from normalized synthetic data. Implement and review extraction from real legacy formats, complete owner and reference mapping, paged restart journals, and a durable ordered delta log for longer windows. The local copy starts over after interruption. Each import checks time at page boundaries. The offline rollback target understands the catalog format.
+- [ ] The checkpoint file has one writer at a time. It tests process replacement and failure before file replacement. Concurrent processes, power loss, real conditional error handling, durable multi-worker routing, audit and backup recovery need separate proof. The activation guard stays closed.
+- [ ] Complete the inventory of direct writers and pin or fence any additional dependencies. Verify actual identity boundaries, storage quotas and a safe grace interval for reclamation. Local same-tab recovery does not establish cross-device recovery.
+
+### Requires separate approval
+
+- [ ] AWS access, resource or policy changes, real data inventory, migration rehearsal against shared storage, and live writer revocation. No cloud fallback.
+- [ ] Hardware-backed desktop and physical device measurements under the [editor plan](https://github.com/mycloudaccount/ks-game-editor/blob/b450830717ba136bcb9799b365f0801bdc4adce6/tools/placement155.preflight.md).
+- [ ] Any shared environment claim, merge, deployment, writable window or production action.
+
+## Proposed operating procedure for a future review
 
 ## Bound the input and preserve the original
 
@@ -27,4 +59,8 @@ Before the switch, abandon staging on any failure. After the switch, while still
 
 After accepting new writes, a pointer reversal alone could lose edits or resurrect an unpublished world. Keep a durable ordered change log and immutable post-switch objects. Freeze again, reconcile receipts and replay the bounded delta into a separate copy of the original under the same limits. Verify all versions, private saves, visibility and URLs before a conditional switch. If the previous format cannot represent any change, stay read-only and repair forward. Never discard private or planned data to fit the previous schema.
 
-The local host limits recovery metadata to 4,096 rows. Ten-minute draft handles stop authorizing promotion. At 24 hours from insertion, on subsequent catalog activity, draft rows are removed and publication receipts become permanent occupied keys for that host. Full capacity rejects new operations. The in-memory blob store ends with the process. A durable adapter still needs reviewed quotas, an epoch barrier before reclaiming refusal markers and a reachability sweep protecting all current, historical, recovery and rollback roots. No live cleanup or cutover is authorized by this design.
+## Local retention and capacity
+
+The harness admits at most 8,192 catalog rows per checked image, including 4,096 recovery slots. It limits copies to 32 heads, 2,048 objects and 128 MiB of object and row bodies. Full capacity refuses new operations. Drafts lose promotion authority at ten minutes. On writable catalog activity after 24 hours, expired draft rows are removed and publication receipts become occupied refusal markers. At 1,024 markers or a full catalog with markers, the fixture rotates the writable epoch under lock before removing them. This also invalidates outstanding tickets. Two complete receipt cycles verify capacity returns and delayed transactions fail. Clients should resolve uncertain operations within the 12-hour browser window.
+
+A frozen sweep keeps bytes referenced by any live row, including historical versions, pending drafts and private saves. Independent rollback files own their bytes. The rehearsal runs the sweep twice and verifies all three URLs afterwards. No live cleanup or cutover is authorized.

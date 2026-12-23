@@ -2,6 +2,8 @@
 
 The [scoped transaction and draft checkpoint](ScopedTransactions.md) supersedes the previous global catalog proof.
 
+The [offline cutover checklist](Cutover.md) covers writer fencing, persisted recovery and rollback.
+
 ## Run the evidence
 
 From the server root on .NET 10:

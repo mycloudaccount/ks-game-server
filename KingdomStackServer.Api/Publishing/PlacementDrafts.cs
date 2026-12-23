@@ -63,7 +63,7 @@ internal sealed partial class ConditionalRegistry
             }
             else
             {
-                var write = new CatalogWrite();
+                var write = state.Write();
                 state.Put(write, key, new Receipt("", null, gameId));
                 Commit(write, ct);
             }
@@ -96,8 +96,8 @@ internal sealed partial class ConditionalRegistry
                     scene.ValueKind != JsonValueKind.Object || !scene.TryGetProperty("scene", out var body) ||
                     body.ValueKind != JsonValueKind.Object)) return Results.BadRequest();
                 var draft = new Manifest(input.GameId, input.EditEpoch, "", objects.Stage(bytes),
-                    objects.Now.AddMinutes(10), [key], Fingerprint(state, [key]), null, "", [], []);
-                var save = new CatalogWrite();
+                    objects.Now.AddMinutes(10), [CatalogWrite.Epoch, key], Fingerprint(state, [CatalogWrite.Epoch, key]), null, "", [], []);
+                var save = state.Write();
                 state.Check(save, key);
                 save.Add(DraftKey(owner, token), null, JsonSerializer.Serialize(draft));
                 Commit(save, ct);
@@ -114,7 +114,7 @@ internal sealed partial class ConditionalRegistry
             var plan = new CommittedVersion(world, preview.Revision.Key, objects.Stage(frozen));
             var row = new Manifest(input.GameId, input.EditEpoch, preview.Ticket, blob, objects.Now.AddMinutes(10),
                 fences, Fingerprint(state, fences), plan, preview.Revision.Version, preview.StudioIds, preview.Warnings.ToArray());
-            var write = new CatalogWrite();
+            var write = state.Write();
             foreach (var source in preview.Keys) state.Check(write, source);
             FenceWorld(state, owner, input.GameId, preview, write);
             write.Add(DraftKey(owner, token), null, JsonSerializer.Serialize(row));
@@ -126,7 +126,7 @@ internal sealed partial class ConditionalRegistry
             var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
             var state = Index();
             var row = Lookup(state, owner, action.GameId, action.DraftToken, action.EditEpoch);
-            var write = new CatalogWrite();
+            var write = state.Write();
             state.Put(write, DraftKey(owner, action.DraftToken), row with { Closed = true });
             Commit(write, ct);
             return Results.NoContent();
@@ -143,7 +143,7 @@ internal sealed partial class ConditionalRegistry
                 return Results.NotFound();
             if (!row.Closed)
             {
-                var write = new CatalogWrite();
+                var write = state.Write();
                 state.Put(write, key, row with { Closed = true });
                 Commit(write, ct);
             }
@@ -248,9 +248,9 @@ internal sealed partial class ConditionalRegistry
         if (row.Plan == null)
         {
             var key = RevisionSources.Key(owner, "save", game);
-            if (Fingerprint(state, [key]) != row.FenceHash) throw new PublicationConflict();
+            if (Fingerprint(state, row.Fences) != row.FenceHash) throw new PublicationConflict();
             var source = new SourceRef(Guid.NewGuid().ToString("N"), row.Document, PrivateOnly: true);
-            var save = new CatalogWrite();
+            var save = state.Write();
             state.Put(save, key, source);
             state.Put(save, DraftKey(owner, action.DraftToken), row with { Closed = true, SavedRevision = source.Revision });
             if (row.Expires <= objects.Now) throw new PublicationConflict();
@@ -261,7 +261,7 @@ internal sealed partial class ConditionalRegistry
         if (preview.Ticket != row.Binding) throw new PublicationConflict();
         if (preview.Revision.Issues.Count != 0) return Results.UnprocessableEntity(preview.Revision.Issues);
 
-        var write = new CatalogWrite();
+        var write = state.Write();
         var saveKey = RevisionSources.Key(owner, "save", game);
         var saved = new SourceRef(Guid.NewGuid().ToString("N"), row.Document);
         foreach (var source in preview.Keys)

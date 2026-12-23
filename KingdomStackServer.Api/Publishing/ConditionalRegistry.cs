@@ -201,7 +201,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
             throw new PublicationConflict();
 
         var ticket = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            new { owner, gameId, id, link, head, overlay, inputs, schema = PlacementPlan.Version, ChunkJson.FormatVersion })));
+            new { state.Epoch, owner, gameId, id, link, head, overlay, inputs, schema = PlacementPlan.Version, ChunkJson.FormatVersion })));
         // Unsaved previews use their persisted plan on first pan. Saved previews
         // can share the same bounded cache after all input checks have passed.
         return overlay.HasValue ? Construct() : Cached(ticket, Construct);
@@ -243,7 +243,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
         var entry = new CommittedVersion(head.WorldId, revision.Key, artifact);
         if (state.Get<CommittedVersion>("version/" + head.Version) is { } existing && existing != entry)
             throw new PublicationConflict();
-        var write = new CatalogWrite();
+        var write = state.Write();
         foreach (var key in candidate.Keys) state.Check(write, key);
         state.Put(write, "version/" + head.Version, entry);
         state.Put(write, "head/" + head.WorldId, new HeadRow(Guid.NewGuid().ToString("N"), owner, gameId, head));
@@ -265,7 +265,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
         var state = Index();
         if (state.Get<HeadRow>("head/" + id)?.Active is not { } head) return UnpublishResult.NotFound;
         if (head.OwnerKey != owner) return UnpublishResult.NotOwner;
-        var write = new CatalogWrite();
+        var write = state.Write();
         state.Put(write, "head/" + id, new HeadRow(Guid.NewGuid().ToString("N"), owner, head.GameId, null));
         Commit(write, ct);
         return UnpublishResult.Removed;

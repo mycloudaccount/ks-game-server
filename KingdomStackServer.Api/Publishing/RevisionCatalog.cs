@@ -16,10 +16,14 @@ internal sealed class CatalogLimit(string reason) : Exception(reason);
 internal sealed class CatalogWrite
 {
     internal const string Epoch = "writer-epoch";
-    internal const string Schema = "placement-v1";
+    internal const string Schema = "placement-v1/0/writable";
     private readonly Dictionary<string, RowChange> changes = new(StringComparer.Ordinal);
     internal IReadOnlyCollection<RowChange> Actions => changes.Values;
-    internal CatalogWrite() => Add(Epoch, Schema);
+    internal CatalogWrite(string epoch)
+    {
+        if (!epoch.EndsWith("/writable", StringComparison.Ordinal)) throw new PublicationConflict();
+        Add(Epoch, epoch);
+    }
 
     internal void Add(string key, string? expected, string? replacement = null)
     {
@@ -62,6 +66,9 @@ internal sealed class PublicationIndex(Func<string, string?> fetch)
         return body;
     }
 
+    internal string Epoch => Body(CatalogWrite.Epoch) ?? throw new PublicationConflict();
+    internal CatalogWrite Write() => new(Epoch);
+
     internal static string Id(string owner, string kind, string id) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new[] { owner, kind, id })));
 
@@ -99,7 +106,7 @@ internal static class RevisionSources
         var key = Key(owner, kind, id);
         if (state.Get<SourceRef>(key)?.Revision != expected) throw new PublicationConflict();
         var next = new SourceRef(Guid.NewGuid().ToString("N"), data == null ? null : store.Stage(data));
-        var write = new CatalogWrite();
+        var write = state.Write();
         state.Put(write, key, next);
         write.Preflight();
         if (!store.Commit(write)) throw new PublicationConflict();

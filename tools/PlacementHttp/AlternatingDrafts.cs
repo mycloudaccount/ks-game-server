@@ -21,12 +21,12 @@ internal static partial class RegistryChecks
         db.ReadFaults = 2;
         if (!Enumerable.SequenceEqual(bytes, await guest.GetByteArrayAsync(url)) || db.ReadFaults != 0)
             throw new InvalidDataException("Transient metadata recovery");
-        var raw = new CatalogWrite();
+        var raw = storage.Read().Write();
         raw.Add("raw", null, "{ \"b\":2, \"a\":1 }");
         if (!storage.Commit(raw)) throw new InvalidDataException();
         var state = storage.Read();
         _ = state.Get<Dictionary<string, int>>("raw");
-        var update = new CatalogWrite();
+        var update = state.Write();
         state.Put(update, "raw", new { a = 3 });
         if (!storage.Commit(update)) throw new InvalidDataException("CAS body reserialized");
         Console.WriteLine("PASS exact CAS, transient GetItem and one read/chunk before and after 2000 unrelated owners");

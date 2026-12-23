@@ -13,6 +13,17 @@ using Microsoft.AspNetCore.Authentication.BearerToken;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Options;
 
+if (args is ["--offline-child", var rehearsal])
+{
+    await RegistryChecks.Child(Guid.ParseExact(rehearsal, "N"), Input());
+    return;
+}
+if (args is ["--cutover"])
+{
+    await RegistryChecks.Rehearse(Input());
+    return;
+}
+
 if (args is ["--studio"])
 {
     var storage = new FakePublication();
@@ -165,6 +176,7 @@ try
 }
 finally { folder.Delete(recursive: true); }
 await RegistryChecks.Run(Input());
+await RegistryChecks.Rehearse(Input());
 
 static LocalPlacementHost.Inputs Input(bool patrol = false, string tile = "minecraft_stone")
 {

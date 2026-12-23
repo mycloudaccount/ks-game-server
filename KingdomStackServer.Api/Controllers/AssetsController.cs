@@ -10,7 +10,6 @@ public class AssetsController : ControllerBase
 {
     private const string StoredFormatCanonical = "canonical";
     private const string StoredFormatLegacy = "legacy";
-    private const string StoredSchemaKsGame = "ks.game";
     private readonly AzureBlobProxyService _azureBlobProxyService;
     private readonly AzureBlobProxyOptions _options;
 
@@ -320,46 +319,13 @@ public class AssetsController : ControllerBase
         if (hasDocument)
         {
             storedFormat = StoredFormatCanonical;
-            storedSchema = TryGetNestedString(payload, "document", "schema");
-            storedVersion = TryGetNestedInt(payload, "document", "version");
-            embeddedGameId = TryGetNestedString(payload, "document", "id");
-            embeddedGameName = TryGetNestedString(payload, "document", "name");
+            storedSchema = CanonicalSave.TryGetNestedString(payload, "document", "schema");
+            storedVersion = CanonicalSave.TryGetNestedInt(payload, "document", "version");
+            embeddedGameId = CanonicalSave.TryGetNestedString(payload, "document", "id");
+            embeddedGameName = CanonicalSave.TryGetNestedString(payload, "document", "name");
 
-            if (!string.Equals(storedSchema, StoredSchemaKsGame, StringComparison.Ordinal))
-            {
-                return CanonicalValidationFailed(
-                    new CanonicalValidationIssueResponse(
-                        "document.schema.invalid",
-                        "request.document.document.schema must be 'ks.game'.",
-                        "document.document.schema"));
-            }
-
-            if (!storedVersion.HasValue || storedVersion.Value <= 0)
-            {
-                return CanonicalValidationFailed(
-                    new CanonicalValidationIssueResponse(
-                        "document.version.invalid",
-                        "request.document.document.version must be a positive integer.",
-                        "document.document.version"));
-            }
-
-            if (string.IsNullOrWhiteSpace(embeddedGameId))
-            {
-                return CanonicalValidationFailed(
-                    new CanonicalValidationIssueResponse(
-                        "document.id.missing",
-                        "request.document.document.id is required.",
-                        "document.document.id"));
-            }
-
-            if (string.IsNullOrWhiteSpace(embeddedGameName))
-            {
-                return CanonicalValidationFailed(
-                    new CanonicalValidationIssueResponse(
-                        "document.name.missing",
-                        "request.document.document.name is required.",
-                        "document.document.name"));
-            }
+            if (CanonicalSave.Validate(payload, gameId, requestName) is { } issue)
+                return CanonicalValidationFailed(issue);
         }
         else
         {
@@ -372,16 +338,6 @@ public class AssetsController : ControllerBase
         if (!string.IsNullOrWhiteSpace(embeddedGameId)
             && !string.Equals(embeddedGameId, gameId, StringComparison.Ordinal))
         {
-            if (hasDocument)
-            {
-                return CanonicalValidationFailed(
-                    new CanonicalValidationIssueResponse(
-                        "document.id.mismatch",
-                        "request.gameId must match request.document.document.id.",
-                        "document.document.id",
-                        RelatedIds: [gameId, embeddedGameId]));
-            }
-
             return BadRequest("request.gameId must match the embedded game's id.");
         }
 
@@ -389,16 +345,6 @@ public class AssetsController : ControllerBase
             && !string.IsNullOrWhiteSpace(embeddedGameName)
             && !string.Equals(embeddedGameName, requestName, StringComparison.Ordinal))
         {
-            if (hasDocument)
-            {
-                return CanonicalValidationFailed(
-                    new CanonicalValidationIssueResponse(
-                        "document.name.mismatch",
-                        "request.name must match request.document.document.name when provided.",
-                        "document.document.name",
-                        RelatedIds: [requestName, embeddedGameName]));
-            }
-
             return BadRequest("request.name must match the embedded game's name when provided.");
         }
 
@@ -702,41 +648,6 @@ public class AssetsController : ControllerBase
         }
 
         return property.GetString();
-    }
-
-    private static string? TryGetNestedString(
-        JsonElement element,
-        string objectPropertyName,
-        string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(objectPropertyName, out var nested)
-            || nested.ValueKind != JsonValueKind.Object
-            || !nested.TryGetProperty(propertyName, out var property)
-            || property.ValueKind != JsonValueKind.String)
-        {
-            return null;
-        }
-
-        return property.GetString();
-    }
-
-    private static int? TryGetNestedInt(
-        JsonElement element,
-        string objectPropertyName,
-        string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(objectPropertyName, out var nested)
-            || nested.ValueKind != JsonValueKind.Object
-            || !nested.TryGetProperty(propertyName, out var property)
-            || property.ValueKind != JsonValueKind.Number
-            || !property.TryGetInt32(out var parsed))
-        {
-            return null;
-        }
-
-        return parsed;
     }
 
     private IActionResult CanonicalValidationFailed(

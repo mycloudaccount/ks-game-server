@@ -81,39 +81,7 @@ public static class WorldEndpoints
             }
 
             context.Response.Headers.CacheControl = "public, max-age=30";
-            return Results.Ok(new
-            {
-                id = world.Id,
-                name = world.Name,
-                version = world.VersionHash,
-                generator = world.GeneratorVersion,
-                startingScene = world.StartingScene,
-                scenes = world.Scenes.Select(scene => new
-                {
-                    id = scene.Id,
-                    name = scene.Name,
-                    biome = scene.Biome,
-                    intendedArea = scene.IntendedArea is { } area
-                        ? new { startX = area.StartX, endX = area.EndX, fadeWidth = area.FadeWidth }
-                        : null,
-                    // Where players appear; null means column 8 on the highest ground.
-                    start = scene.Start is { } start ? new { x = start.X, y = start.Y } : null,
-                    // Milestone flags (blue): where defeated players come back once they've reached one.
-                    checkpoints = scene.Checkpoints?.Select(checkpoint => new { x = checkpoint.X, y = checkpoint.Y }),
-                    // Scene links (#92): named arrival points, and invisible exits that lead to one (by scene and arrival ID).
-                    arrivals = scene.Arrivals?.Select(arrival => new { id = arrival.Id, name = arrival.Name, x = arrival.X, y = arrival.Y }),
-                    exits = scene.Exits?.Select(exit => new { id = exit.Id, x = exit.X, to = exit.To is { } to ? new { scene = to.Scene, arrival = to.Arrival } : null }),
-                    // Characters standing in the scene; their looks are in characters.
-                    npcs = scene.Npcs?.Select(npc => new { id = npc.Id, character = npc.Character, layer = npc.Layer, x = npc.X, y = npc.Y, facing = npc.Facing, behavior = npc.Behavior }),
-                    // Enemies; how each looks and acts is in the enemy catalog (/api/assets/enemies/catalog.json).
-                    enemies = scene.Enemies?.Select(enemy => new { id = enemy.Id, enemy = enemy.Enemy, layer = enemy.Layer, x = enemy.X, y = enemy.Y, facing = enemy.Facing, movement = enemy.Movement, flight = enemy.Flight, respawn = enemy.Respawn }),
-                }),
-                characters = world.Characters?.Select(character => new { id = character.Id, name = character.Name, definition = character.Definition }),
-                chunkWidth = ChunkLayout.Width,
-                chunkHeight = ChunkLayout.Height,
-                layers = ChunkLayout.Layers.Select(layer => new { name = layer.Name, depth = layer.Depth }),
-                chunkUrlTemplate = $"/chunks/{world.VersionHash}/{{scene}}/{{cx}}.json",
-            });
+            return Details(world, world.VersionHash);
         }).AllowAnonymous();
 
         app.MapGet("/chunks/{version}/{sceneId}/{cx:int}.json", async (
@@ -123,10 +91,21 @@ public static class WorldEndpoints
             HttpContext context,
             WorldRegistry registry,
             IOptions<ChunkStorageOptions> options,
-            IAmazonS3 s3,
             ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
+            if (registry.Verified is { } verified && Worlds.FindByVersionHash(version) == null)
+            {
+                if (Math.Abs((long)cx) > options.Value.MaxAbsChunkX) return Results.NotFound();
+                var selected = verified.Resolve(version);
+                if (selected == null || !selected.Describe((w, _) => w.FindScene(sceneId) != null))
+                    return Results.NotFound();
+                context.Response.OnCompleted(() => { GC.KeepAlive(selected); return Task.CompletedTask; });
+                var bytes = selected.Chunk(sceneId, cx);
+                context.Response.Headers.CacheControl = ImmutableCacheControl;
+                context.Response.Headers["X-Ks-Chunk-Source"] = "generated";
+                return Results.Bytes(bytes, "application/json");
+            }
             var world = await registry.FindByVersionAsync(version, cancellationToken);
             var scene = world?.FindScene(sceneId);
             if (world is null || scene is null || Math.Abs((long)cx) > options.Value.MaxAbsChunkX)
@@ -145,7 +124,7 @@ public static class WorldEndpoints
                 try
                 {
                     using var body = new MemoryStream(json, writable: false);
-                    await s3.PutObjectAsync(new PutObjectRequest
+                    await context.RequestServices.GetRequiredService<IAmazonS3>().PutObjectAsync(new PutObjectRequest
                     {
                         BucketName = bucket,
                         Key = $"chunks/{version}/{scene.Id}/{cx}.json",
@@ -174,7 +153,7 @@ public static class WorldEndpoints
         signedIn.MapPost("/publish", async (
             PublishRequest request,
             IUserContextProvider users,
-            AzureBlobProxyService games,
+            HttpContext context,
             WorldRegistry registry,
             CancellationToken cancellationToken) =>
         {
@@ -197,6 +176,16 @@ public static class WorldEndpoints
                 return Results.Unauthorized();
             }
 
+            if (registry.Verified is { } verified)
+            {
+                if (string.IsNullOrEmpty(request.PlacementTicket)) return Results.Conflict();
+                if (string.IsNullOrWhiteSpace(request.OperationId) || request.OperationId.Length > 128)
+                    return Results.BadRequest(new { message = "A stable publish operation ID is required." });
+                var record = verified.Publish(user.ScopeKey, request.GameId, user.DisplayName,
+                    request.PlacementTicket, cancellationToken, request.OperationId);
+                return Results.Ok(ToStatus(record));
+            }
+            var games = context.RequestServices.GetRequiredService<AzureBlobProxyService>();
             var saved = await games.GetUserGameJsonAsync(user.ScopeKey, request.GameId, cancellationToken);
             var game = saved is null ? null : GameWorldBuilder.Read((saved.Document ?? saved.Game) ?? default);
             if (game is null)
@@ -232,9 +221,10 @@ public static class WorldEndpoints
         // which may not be saved or published yet. Nothing is stored or cached.
         signedIn.MapPost("/preview-chunks", async (
             PreviewRequest request,
+            WorldRegistry registry,
             IOptions<ChunkStorageOptions> options,
             IUserContextProvider users,
-            AzureBlobProxyService games,
+            HttpContext context,
             CancellationToken cancellationToken) =>
         {
             if (string.IsNullOrWhiteSpace(request.GameId) || string.IsNullOrWhiteSpace(request.SceneId)
@@ -248,6 +238,24 @@ public static class WorldEndpoints
                 return Results.BadRequest(new { message = $"Ask for 1 to {MaxPreviewChunks} chunks within the scene's limits." });
             }
 
+            if (registry.Verified is { } verified)
+            {
+                context.Response.Headers.CacheControl = "private, no-store";
+                var owner = await users.GetUserContextAsync(cancellationToken);
+                if (request.Generation != null) return Results.BadRequest(new { message = "Preview unsaved settings through a full world draft." });
+                var preview = request.DraftToken is { } token
+                    ? verified.Open(owner.ScopeKey, request.GameId, token, request.EditEpoch, cancellationToken)
+                    : verified.Prepare(verified.Index(), owner.ScopeKey, request.GameId, cancellationToken);
+                int index = Array.IndexOf(preview.StudioIds, request.SceneId);
+                if (index < 0) return Results.NotFound();
+                var selected = preview.Revision;
+                context.Response.OnCompleted(() => { GC.KeepAlive(selected); return Task.CompletedTask; });
+                var documents = cxs.Select(x => ChunkJson.Deserialize(selected.Chunk(preview.SceneIds[index], x))).ToList();
+                if (request.DraftToken != null)
+                    return Results.Ok(new { chunks = documents, request.EditEpoch, selected.Issues, preview.Warnings });
+                return Results.Ok(new { chunks = documents, placementTicket = preview.Ticket, selected.Issues, preview.Warnings });
+            }
+            var games = context.RequestServices.GetRequiredService<AzureBlobProxyService>();
             // Phase 4d: stack stamps come from the signed-in creator's library, as when publishing.
             IReadOnlyDictionary<string, StackStampSource>? stackStamps = null;
             var stampIds = request.Generation is { } generation ? SceneGenerationSettings.StackStampIds(generation) : [];
@@ -329,7 +337,42 @@ public static class WorldEndpoints
         return signedIn;
     }
 
-    private static object ToStatus(PublishedWorld world, IReadOnlyList<string>? warnings = null) => new
+    internal static IResult Details(WorldDefinition world, string version) =>
+        Results.Ok(new
+        {
+            id = world.Id,
+            name = world.Name,
+            version = version,
+            generator = world.GeneratorVersion,
+            startingScene = world.StartingScene,
+            scenes = world.Scenes.Select(scene => new
+            {
+                id = scene.Id,
+                name = scene.Name,
+                biome = scene.Biome,
+                intendedArea = scene.IntendedArea is { } area
+                    ? new { startX = area.StartX, endX = area.EndX, fadeWidth = area.FadeWidth }
+                    : null,
+                // Where players appear; null means column 8 on the highest ground.
+                start = scene.Start is { } start ? new { x = start.X, y = start.Y } : null,
+                // Milestone flags (blue): where defeated players come back once they've reached one.
+                checkpoints = scene.Checkpoints?.Select(checkpoint => new { x = checkpoint.X, y = checkpoint.Y }),
+                // Scene links (#92): named arrival points, and invisible exits that lead to one (by scene and arrival ID).
+                arrivals = scene.Arrivals?.Select(arrival => new { id = arrival.Id, name = arrival.Name, x = arrival.X, y = arrival.Y }),
+                exits = scene.Exits?.Select(exit => new { id = exit.Id, x = exit.X, to = exit.To is { } to ? new { scene = to.Scene, arrival = to.Arrival } : null }),
+                // Characters standing in the scene; their looks are in characters.
+                npcs = scene.Npcs?.Select(npc => new { id = npc.Id, character = npc.Character, layer = npc.Layer, x = npc.X, y = npc.Y, facing = npc.Facing, behavior = npc.Behavior }),
+                // Enemies; how each looks and acts is in the enemy catalog (/api/assets/enemies/catalog.json).
+                enemies = scene.Enemies?.Select(enemy => new { id = enemy.Id, enemy = enemy.Enemy, layer = enemy.Layer, x = enemy.X, y = enemy.Y, facing = enemy.Facing, movement = enemy.Movement, flight = enemy.Flight, respawn = enemy.Respawn }),
+            }),
+            characters = world.Characters?.Select(character => new { id = character.Id, name = character.Name, definition = character.Definition }),
+            chunkWidth = ChunkLayout.Width,
+            chunkHeight = ChunkLayout.Height,
+            layers = ChunkLayout.Layers.Select(layer => new { name = layer.Name, depth = layer.Depth }),
+            chunkUrlTemplate = $"/chunks/{version}/{{scene}}/{{cx}}.json",
+        });
+
+    internal static object ToStatus(PublishedWorld world, IReadOnlyList<string>? warnings = null) => new
     {
         worldId = world.WorldId,
         name = world.Name,
@@ -340,9 +383,9 @@ public static class WorldEndpoints
         warnings = warnings ?? [],
     };
 
-    public sealed record PublishRequest(string GameId);
+    public sealed record PublishRequest(string GameId, string? PlacementTicket = null, string? OperationId = null);
 
-    public sealed record PreviewRequest(string GameId, string SceneId, string? SceneName, System.Text.Json.JsonElement? Generation, List<int>? Cx);
+    public sealed record PreviewRequest(string GameId, string SceneId, string? SceneName, System.Text.Json.JsonElement? Generation, List<int>? Cx, string? DraftToken = null, long? EditEpoch = null);
 
     /// <summary>Most chunks one preview request can ask for (about 33 KB each).</summary>
     private const int MaxPreviewChunks = 12;

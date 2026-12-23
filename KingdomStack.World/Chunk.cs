@@ -126,11 +126,17 @@ public static class ChunkJson
     public static byte[] Serialize(Chunk chunk, WorldDefinition world) =>
         JsonSerializer.SerializeToUtf8Bytes(ToDocument(chunk, world), Options);
 
+    internal static byte[] Serialize(Chunk chunk, WorldDefinition world, string version) =>
+        JsonSerializer.SerializeToUtf8Bytes(ToDocument(chunk, world, version), Options);
+
     public static ChunkDocument ToDocument(Chunk chunk, WorldDefinition world) =>
+        ToDocument(chunk, world, world.VersionHash);
+
+    internal static ChunkDocument ToDocument(Chunk chunk, WorldDefinition world, string revisionHash) =>
         new ChunkDocument(
             Format: FormatVersion,
             World: world.Id,
-            WorldVersion: world.VersionHash,
+            WorldVersion: revisionHash,
             Generator: world.GeneratorVersion,
             Scene: chunk.Scene,
             Cx: chunk.Cx,

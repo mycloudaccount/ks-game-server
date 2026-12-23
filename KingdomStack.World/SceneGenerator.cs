@@ -33,8 +33,15 @@ public static class SceneGenerator
     public const int RequiredSearchRadius = 32;
 
 
-    public static Chunk Generate(WorldDefinition world, SceneDefinition scene, int cx)
+    public static Chunk Generate(WorldDefinition world, SceneDefinition scene, int cx) =>
+        Generate(world, scene, cx, null);
+
+    // An upgraded scene must never fall back to the legacy placement pass.
+    internal static Chunk Generate(WorldDefinition world, SceneDefinition scene, int cx, PlacementPlan? plan)
     {
+        if (scene.PlacementVersion != null && plan == null)
+            throw new InvalidOperationException("Prepare this scene before generating chunks.");
+        if (plan != null && !ReferenceEquals(plan.Scene, scene)) throw new ArgumentException(nameof(plan));
         if (!SupportedVersions.Contains(world.GeneratorVersion))
         {
             throw new ArgumentException($"World {world.Id} uses generator {world.GeneratorVersion}, which isn't supported.", nameof(world));
@@ -48,9 +55,9 @@ public static class SceneGenerator
         var x0 = cx * ChunkLayout.Width;
         var x1 = x0 + ChunkLayout.Width - 1;
 
-        var placements = PlacementsAffecting(scene, x0, x1);
+        var placements = plan?.ApplyTo(layers, x0, x1) ?? PlacementsAffecting(scene, x0, x1);
         var edits = scene.Edits;
-        if (edits?.Suppressed is { Count: > 0 } suppressed)
+        if (plan == null && edits?.Suppressed is { Count: > 0 } suppressed)
         {
             // Removed after spacing is settled, so taking one stamp out never makes another appear.
             placements = placements
@@ -80,6 +87,12 @@ public static class SceneGenerator
             .ToList();
         // Decorations last, so they follow the finished terrain (stamps and Studio edits included).
         var decorations = DecorationPlacer.Place(scene, palette, layers, x0);
+        if (plan != null)
+            decorations = decorations.Where(d =>
+            {
+                int x = (int)Math.Floor(d.X);
+                return !plan.ExcludesDecoration(x) && !stamps.Any(s => s.X <= x && s.X + s.Width > x);
+            }).ToArray();
         return new Chunk(cx, scene.Id, palette, layers, stamps, edge, decorations);
     }
 
@@ -178,7 +191,7 @@ public static class SceneGenerator
         return true;
     }
 
-    private static bool Outranks(PlacementCandidate a, PlacementCandidate b) =>
+    internal static bool Outranks(PlacementCandidate a, PlacementCandidate b) =>
         a.Priority != b.Priority ? a.Priority > b.Priority
         : a.X != b.X ? a.X < b.X
         : string.CompareOrdinal(a.Rule.Stamp, b.Rule.Stamp) < 0;

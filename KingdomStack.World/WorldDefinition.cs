@@ -28,7 +28,10 @@ public sealed record WorldDefinition(
     /// same bytes.
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
-    public string VersionHash => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this, CanonicalJson)))[..16];
+    public string VersionHash => CanonicalDigest()[..16];
+
+    internal string CanonicalDigest() =>
+        Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this, CanonicalJson)));
 
     public SceneDefinition? FindScene(string sceneId) =>
         Scenes.FirstOrDefault(scene => string.Equals(scene.Id, sceneId, StringComparison.Ordinal));
@@ -71,7 +74,9 @@ public sealed record SceneDefinition(
     IReadOnlyList<ArrivalPoint>? Arrivals = null,
     // Scene links (#92): invisible exit thresholds, each leading to a scene's arrival point. Left out when there are none.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<SceneExit>? Exits = null);
+    IReadOnlyList<SceneExit>? Exits = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? PlacementVersion = null);
 /// <summary>A named place in a scene where a scene link arrives: column X, dropping from row Y (or the top).</summary>
 public sealed record ArrivalPoint(string Id, string Name, int X, int? Y);
 /// <summary>Where a scene link leads: a scene and one of its arrival points, by ID.</summary>

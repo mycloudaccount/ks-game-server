@@ -86,6 +86,10 @@ internal static partial class RegistryChecks
         await Reply(a.PostAsJsonAsync(route + "/cancel", Action(first)), 204);
         await Pan(b, first, 1, 409);
         await Promote(first, 409);
+        var interrupted = await Create(2);
+        var unresolved = await Reply(b.PostAsJsonAsync(route + "/resolve", Action(interrupted)));
+        if (unresolved.GetProperty("revision").ValueKind != JsonValueKind.Null) throw new InvalidDataException();
+        await Promote(interrupted, 409);
         var expired = await Create(2);
         storage.Now = storage.Now.AddMinutes(11);
         await Promote(expired, 409);
@@ -116,6 +120,14 @@ internal static partial class RegistryChecks
         await Reply(a.PostAsJsonAsync(Root + "/publish", new { gameId = game, operationId = "invalid", placementTicket = undo.GetProperty("draftToken") }), 404);
         var saved = await Promote(undo, 200);
         if (Current()?.Revision != saved.GetProperty("revision").GetString()) throw new InvalidDataException();
+        await Reply(other.PostAsJsonAsync(route + "/resolve", Action(undo)), 404);
+        await Reply(guest.PostAsJsonAsync(route + "/resolve", Action(undo)), 401);
+        foreach (var client in new[] { a, b })
+        {
+            var recovered = await Reply(client.PostAsJsonAsync(route + "/resolve", Action(undo)));
+            if (recovered.GetProperty("revision").GetString() != saved.GetProperty("revision").GetString() ||
+                recovered.TryGetProperty("placementTicket", out _)) throw new InvalidDataException("Lost acknowledgement");
+        }
         await Reply(other.GetAsync(route + "/" + game), 404);
         await Reply(guest.GetAsync(route + "/" + game), 401);
         var persisted = await Reply(a.GetAsync(route + "/" + game));

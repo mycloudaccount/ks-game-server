@@ -14,7 +14,7 @@ internal sealed partial class ConditionalRegistry
     internal sealed record DraftAction(string GameId, string DraftToken, long EditEpoch, JsonElement? Document = null);
     private sealed record Manifest(string Game, long EditEpoch, string Binding, BlobRef Document,
         DateTimeOffset Expires, string[] Fences, string FenceHash, CommittedVersion Plan,
-        string Version, string[] StudioIds, string[] Warnings, bool Closed = false);
+        string Version, string[] StudioIds, string[] Warnings, bool Closed = false, string? SavedRevision = null);
 
     private readonly Dictionary<string, Lazy<Candidate>> plans = new();
     private int restores;
@@ -79,6 +79,24 @@ internal sealed partial class ConditionalRegistry
             state.Put(write, DraftKey(owner, action.DraftToken), row with { Closed = true });
             Commit(write, ct);
             return Results.NoContent();
+        });
+        // Resolve an ambiguous promotion. Closing an open row uses the same conditional
+        // write as promotion, so an older request cannot commit after a negative answer.
+        group.MapPost("/resolve", async (DraftAction action, IUserContextProvider users, CancellationToken ct) =>
+        {
+            var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
+            var state = Index();
+            var key = DraftKey(owner, action.DraftToken);
+            var row = state.Get<Manifest>(key);
+            if (row == null || row.Game != action.GameId || row.EditEpoch != action.EditEpoch)
+                return Results.NotFound();
+            if (!row.Closed)
+            {
+                var write = new CatalogWrite();
+                state.Put(write, key, row with { Closed = true });
+                Commit(write, ct);
+            }
+            return Results.Ok(new { revision = row.SavedRevision, row.EditEpoch });
         });
         group.MapPost("/promote", async (DraftAction action, IUserContextProvider users, CancellationToken ct) =>
         {
@@ -186,7 +204,7 @@ internal sealed partial class ConditionalRegistry
             if (source != saveKey) state.Check(write, source);
         FenceWorld(state, owner, game, preview, write);
         state.Put(write, saveKey, saved);
-        state.Put(write, DraftKey(owner, action.DraftToken), row with { Closed = true });
+        state.Put(write, DraftKey(owner, action.DraftToken), row with { Closed = true, SavedRevision = saved.Revision });
         if (row.Expires <= objects.Now) throw new PublicationConflict();
         Commit(write, ct);
 

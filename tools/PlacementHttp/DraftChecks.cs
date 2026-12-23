@@ -55,6 +55,14 @@ internal static partial class RegistryChecks
         await Reply(guest.PostAsJsonAsync(route, new { gameId = game, document = doc }), 401);
         await Reply(a.PostAsJsonAsync(route, new { gameId = game, document = doc, libraryOverlays = new { stamps = new[] { stamp } } }), 422);
         await Reply(a.PostAsJsonAsync(route, new { gameId = "wrong", document = doc }), 400);
+        foreach (var (field, value) in new[] { ("schema", "other"), ("name", " "), ("version", "1") })
+        {
+            var invalid = doc.DeepClone();
+            invalid["document"]![field] = value;
+            var count = storage.Stages;
+            await Reply(a.PostAsJsonAsync(route, new { gameId = game, document = invalid }), 400);
+            if (count != storage.Stages) throw new InvalidDataException("Invalid save staged");
+        }
         var overflow = doc.DeepClone();
         var scenes = overflow["scenes"]!.AsArray();
         scenes.Clear();
@@ -108,6 +116,11 @@ internal static partial class RegistryChecks
         await Reply(a.PostAsJsonAsync(Root + "/publish", new { gameId = game, operationId = "invalid", placementTicket = undo.GetProperty("draftToken") }), 404);
         var saved = await Promote(undo, 200);
         if (Current()?.Revision != saved.GetProperty("revision").GetString()) throw new InvalidDataException();
+        await Reply(other.GetAsync(route + "/" + game), 404);
+        await Reply(guest.GetAsync(route + "/" + game), 401);
+        var persisted = await Reply(a.GetAsync(route + "/" + game));
+        if (!JsonNode.DeepEquals(doc, JsonNode.Parse(persisted.GetProperty("document").GetRawText())) ||
+            persisted.GetProperty("revision").GetString() != Current()?.Revision) throw new InvalidDataException("Reopen");
         await Promote(undo, 409);
         await Promote(original, 409);
         await Pan(a, edited, 5, 409);

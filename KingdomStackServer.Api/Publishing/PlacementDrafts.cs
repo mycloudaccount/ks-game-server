@@ -35,6 +35,14 @@ internal sealed partial class ConditionalRegistry
             ctx.HttpContext.Response.Headers.CacheControl = "private, no-store";
             return await next(ctx);
         });
+        group.MapGet("/{gameId}", async (string gameId, IUserContextProvider users, CancellationToken ct) =>
+        {
+            var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
+            var source = Index().Get<SourceRef>(RevisionSources.Key(owner, "save", gameId));
+            if (source?.Blob == null) return Results.NotFound();
+            var document = JsonSerializer.Deserialize<JsonElement>(Verified(source.Blob, MaxSource));
+            return Results.Ok(new { source.Revision, document });
+        });
         group.MapPost("", async (DraftInput input, IUserContextProvider users, CancellationToken ct) =>
         {
             var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
@@ -81,19 +89,13 @@ internal sealed partial class ConditionalRegistry
 
     private static bool Canonical(DraftInput input)
     {
-        static bool Text(JsonElement e, string key, out string? value)
-        {
-            value = null;
-            return e.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.String &&
-                !string.IsNullOrWhiteSpace(value = field.GetString());
-        }
-        return input.GameId is { Length: > 0 and <= 200 } && input.Document.ValueKind == JsonValueKind.Object &&
-            input.Document.TryGetProperty("document", out var doc) && doc.ValueKind == JsonValueKind.Object &&
-            Text(doc, "schema", out var schema) && schema == "ks.game" && Text(doc, "id", out var id) && id == input.GameId &&
-            Text(doc, "name", out _) && doc.TryGetProperty("version", out var version) &&
-            version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out int number) && number > 0 &&
-            input.Document.TryGetProperty("scenes", out var scenes) && scenes.ValueKind == JsonValueKind.Array &&
-            scenes.GetArrayLength() != 0;
+        if (input.GameId is not { Length: > 0 and <= 200 } ||
+            Controllers.CanonicalSave.Validate(input.Document, input.GameId, null) != null ||
+            !input.Document.TryGetProperty("scenes", out var scenes) ||
+            scenes.ValueKind != JsonValueKind.Array || scenes.GetArrayLength() == 0) return false;
+        // Catalog keys must agree with the ID used by the existing save path.
+        try { return AzureBlobProxyService.NormalizeGameId(input.GameId) == input.GameId; }
+        catch (ArgumentException) { return false; }
     }
 
     private static void FenceWorld(PublicationIndex state, string owner, string game, Candidate preview, CatalogWrite write)
@@ -172,6 +174,7 @@ internal sealed partial class ConditionalRegistry
         if (action.Document is not { } doc ||
             !Verified(row.Document, MaxSource).AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(doc)))
             throw new PublicationConflict();
+        if (!Canonical(new(game, doc, null, action.EditEpoch))) return Results.BadRequest();
         var preview = Prepare(state, owner, game, ct, doc);
         if (preview.Ticket != row.Binding) throw new PublicationConflict();
         if (preview.Revision.Issues.Count != 0) return Results.UnprocessableEntity(preview.Revision.Issues);

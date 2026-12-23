@@ -1930,7 +1930,7 @@ public class AzureBlobProxyService
     private static string BuildParticleEffectRelativePath(string particleEffectId)
         => $"{particleEffectId}.json";
 
-    private static string NormalizeGameId(string gameId)
+    internal static string NormalizeGameId(string gameId)
     {
         var normalized = InvalidGameIdCharacters.Replace(gameId.Trim(), "-").Trim('-');
         if (string.IsNullOrWhiteSpace(normalized))

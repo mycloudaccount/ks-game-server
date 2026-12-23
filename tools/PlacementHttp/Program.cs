@@ -13,6 +13,18 @@ using Microsoft.AspNetCore.Authentication.BearerToken;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Options;
 
+if (args is ["--studio"])
+{
+    var storage = new FakePublication();
+    storage.Save("stamp", "stack-accent", Input().Stamps["stack-accent"]);
+    await using var host = await Fixture.Start("", storage);
+    // Ephemeral loopback fixture. Only pass credentials to the parent test over its pipe.
+    Console.WriteLine(JsonSerializer.Serialize(new { origin = host.Api.BaseAddress,
+        authorization = host.Api.DefaultRequestHeaders.Authorization!.ToString() }));
+    await Console.In.ReadLineAsync();
+    return;
+}
+
 const string Private = "/api/worlds/placement";
 var folder = Directory.CreateTempSubdirectory("placement-http-");
 try

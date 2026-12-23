@@ -152,6 +152,14 @@ internal static partial class RegistryChecks
         };
         var request = new { gameId = game, placementTicket = saved.GetProperty("placementTicket"), operationId = "once" };
         var status = await Reply(a.PostAsJsonAsync(Root + "/publish", request));
+        var receiptUrl = route + "/" + game + "/publication/once";
+        await Reply(other.GetAsync(receiptUrl), 404);
+        await Reply(guest.GetAsync(receiptUrl), 401);
+        await Reply(b.GetAsync(route + "/different/publication/once"), 404);
+        await Reply(b.GetAsync(receiptUrl + "-unknown"), 404);
+        var confirmed = await Reply(b.GetAsync(receiptUrl));
+        if (!JsonNode.DeepEquals(JsonNode.Parse(status.GetRawText()), JsonNode.Parse(confirmed.GetRawText())))
+            throw new InvalidDataException("Publication receipt");
         await Pan(a, beforePublish, 70, 409);
         if (status.GetProperty("version").GetString() != chunk.WorldVersion ||
             ChunkJson.Deserialize(await guest.GetByteArrayAsync(url))!.Hash != chunk.Hash ||

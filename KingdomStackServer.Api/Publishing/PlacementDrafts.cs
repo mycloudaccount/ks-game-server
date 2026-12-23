@@ -35,6 +35,17 @@ internal sealed partial class ConditionalRegistry
             ctx.HttpContext.Response.Headers.CacheControl = "private, no-store";
             return await next(ctx);
         });
+        // A missing receipt can mean a publish is still in flight. Never replay it here.
+        group.MapGet("/{gameId}/publication/{operationId}", async (string gameId, string operationId,
+            IUserContextProvider users, CancellationToken ct) =>
+        {
+            var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
+            var key = "receipt/" + PublicationIndex.Id(owner, "publish", operationId);
+            var receipt = Index().Get<Receipt>(key);
+            return receipt?.Result.GameId == gameId
+                ? Results.Ok(Chunks.WorldEndpoints.ToStatus(receipt.Result))
+                : Results.NotFound();
+        });
         group.MapGet("/{gameId}", async (string gameId, IUserContextProvider users, CancellationToken ct) =>
         {
             var owner = (await users.GetUserContextAsync(ct)).ScopeKey;

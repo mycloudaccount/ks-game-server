@@ -21,7 +21,20 @@ if (args is ["--studio"])
     // Ephemeral loopback fixture. Only pass credentials to the parent test over its pipe.
     Console.WriteLine(JsonSerializer.Serialize(new { origin = host.Api.BaseAddress,
         authorization = host.Api.DefaultRequestHeaders.Authorization!.ToString() }));
-    await Console.In.ReadLineAsync();
+    // Parent pipe only. The rendered fixture crosses chunk boundaries before releasing the next commit.
+    while (await Console.In.ReadLineAsync() == "hold")
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        storage.BeforeCommit = () =>
+        {
+            Console.WriteLine("held");
+            if (!release.Task.Wait(TimeSpan.FromSeconds(30))) throw new TimeoutException();
+        };
+        Console.WriteLine("armed");
+        var command = await Console.In.ReadLineAsync();
+        release.TrySetResult();
+        if (command != "release") break;
+    }
     return;
 }
 

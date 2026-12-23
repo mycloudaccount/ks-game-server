@@ -372,7 +372,7 @@ public static class WorldEndpoints
             chunkUrlTemplate = $"/chunks/{version}/{{scene}}/{{cx}}.json",
         });
 
-    private static object ToStatus(PublishedWorld world, IReadOnlyList<string>? warnings = null) => new
+    internal static object ToStatus(PublishedWorld world, IReadOnlyList<string>? warnings = null) => new
     {
         worldId = world.WorldId,
         name = world.Name,

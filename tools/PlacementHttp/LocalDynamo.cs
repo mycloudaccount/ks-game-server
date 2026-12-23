@@ -7,6 +7,31 @@ internal sealed class LocalDynamo
     private const string Table = "placement-local";
     private readonly Dictionary<string, string> rows = new() { [CatalogWrite.Epoch] = CatalogWrite.Schema };
 
+    // Fixture-only retention. Never recycle a publication operation ID: compact its
+    // body to a refusal marker. A delayed transactional put still sees an occupied key.
+    private const int OperationLimit = 4096;
+    private readonly PriorityQueue<string, DateTimeOffset> deadlines = new();
+    private int operations;
+    private static bool Operation(string key) => key.StartsWith("draft/", StringComparison.Ordinal) ||
+        key.StartsWith("receipt/", StringComparison.Ordinal);
+
+    internal void Expire(DateTimeOffset now)
+    {
+        lock (rows)
+        {
+            while (deadlines.TryPeek(out var key, out var deadline) && deadline <= now)
+            {
+                deadlines.Dequeue();
+                if (key.StartsWith("draft/", StringComparison.Ordinal))
+                {
+                    rows.Remove(key);
+                    operations--;
+                }
+                else rows[key] = "{}";
+            }
+        }
+    }
+
     private readonly HashSet<string> activeHeads = new();
     internal int PointReads, TransactionReads, ReadFaults;
     internal PublicationIndex Read() => new(key =>
@@ -93,7 +118,7 @@ internal sealed class LocalDynamo
     }
 
     // Execute the actual request's expressions, not a second copy of the change plan.
-    internal bool Execute(TransactWriteItemsRequest request)
+    internal bool Execute(TransactWriteItemsRequest request, DateTimeOffset? clock = null)
     {
         lock (rows)
         {
@@ -116,6 +141,13 @@ internal sealed class LocalDynamo
                 };
                 if (!matches) return false;
                 if (put != null) staged.Add(key, put.Item["body"].S);
+            }
+            var added = staged.Keys.Where(k => Operation(k) && !rows.ContainsKey(k)).ToArray();
+            if (operations + added.Length > OperationLimit) throw new CatalogLimit("Local recovery catalog is full.");
+            foreach (var key in added)
+            {
+                operations++;
+                deadlines.Enqueue(key, (clock ?? DateTimeOffset.UtcNow).AddHours(24));
             }
             foreach (var (key, body) in staged)
             {
@@ -147,6 +179,24 @@ internal sealed class LocalDynamo
         catch (CatalogLimit) { }
 
         var db = new LocalDynamo();
+        var now = DateTimeOffset.UnixEpoch;
+        for (var i = 0; i < OperationLimit; i += 64)
+        {
+            var batch = new CatalogWrite();
+            for (var j = 0; j < 64; j++) batch.Add($"draft/{i+j}", null, "open");
+            if (!db.Execute(Build(batch), now)) throw new InvalidDataException();
+        }
+        var extra = new CatalogWrite();
+        extra.Add("receipt/late", null, "closed");
+        db.Expire(now.AddHours(23));
+        try { db.Execute(Build(extra), now); throw new InvalidDataException(); }
+        catch (CatalogLimit) { }
+        db.Expire(now.AddHours(24));
+        if (!db.Execute(Build(extra), now.AddHours(24))) throw new InvalidDataException();
+        db.Expire(now.AddHours(48));
+        if (db.Execute(Build(extra)) || db.rows["receipt/late"] != "{}") throw new InvalidDataException();
+        Console.WriteLine("PASS 4096 operation ceiling, draft reclamation and compacted receipt fence");
+
         var create = new CatalogWrite();
         create.Add("source", null, "A");
         if (!db.Execute(Build(create)) || db.Execute(Build(create))) throw new InvalidDataException();

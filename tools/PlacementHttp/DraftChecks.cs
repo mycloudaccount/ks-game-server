@@ -175,6 +175,36 @@ internal static partial class RegistryChecks
                 legacy.GetProperty("chunks")[0].Deserialize<ChunkDocument>(JsonSerializerOptions.Web)!.Hash)
             throw new InvalidDataException("Mixed scene parity");
         await Reply(b.PostAsJsonAsync(Root + "/publish", new { gameId = game, operationId = "once", placementTicket = "different" }), 409);
+        var rule = doc["scenes"]![0]!["scene"]!["generation"]!["rules"]![0]!;
+        var originalRule = rule.DeepClone();
+        rule["repeatPastEdge"] = 640000;
+        rule["guaranteedRepeatsPerSide"] = 2;
+        var blocked = await Create(80);
+        if (blocked.GetProperty("issues").GetArrayLength() == 0) throw new InvalidDataException();
+        await Promote(blocked, 422);
+        Task<JsonElement> Private(long epoch) => Reply(a.PostAsJsonAsync(route,
+            new { gameId = game, document = doc, baseRevision = Current()?.Revision, editEpoch = epoch, privateOnly = true }));
+        var privateDraft = await Private(81);
+        var stalePrivate = await Private(82);
+        await Pan(a, privateDraft, 81, 409);
+        await Reply(other.PostAsJsonAsync(route + "/promote", Action(privateDraft)), 404);
+        var privateSave = await Promote(privateDraft, 200);
+        if (privateSave.TryGetProperty("placementTicket", out _) || !privateSave.GetProperty("privateOnly").GetBoolean())
+            throw new InvalidDataException("Private save granted publication");
+        await Promote(stalePrivate, 409);
+        var reopened = await Reply(b.GetAsync(route + "/" + game));
+        if (!reopened.GetProperty("privateOnly").GetBoolean() ||
+            !JsonNode.DeepEquals(doc, JsonNode.Parse(reopened.GetProperty("document").GetRawText())))
+            throw new InvalidDataException("Blocked settings lost");
+        await Reply(other.GetAsync(route + "/" + game), 404);
+        await Reply(b.PostAsJsonAsync(Root + "/publish", new { gameId = game, operationId = "private",
+            placementTicket = saved.GetProperty("placementTicket") }), 409);
+        rule["guaranteedRepeatsPerSide"] = -1;
+        await Create(83, 400);
+        await Promote(await Private(84), 200);
+        if (ChunkJson.Deserialize(await guest.GetByteArrayAsync(url))!.Hash != chunk.Hash)
+            throw new InvalidDataException("Private draft changed the published URL");
+        doc["scenes"]![0]!["scene"]!["generation"]!["rules"]![0] = originalRule;
         var currentTicket = await Create(8);
         var newSave = await Promote(currentTicket, 200);
         RevisionSources.Write(storage, "owner", "save", game, Current()!.Revision, JsonSerializer.SerializeToUtf8Bytes(doc));
@@ -185,6 +215,14 @@ internal static partial class RegistryChecks
         catch (PublicationConflict) { }
         var recreated = RevisionSources.Write(storage, "owner", "save", game, deleted.Revision, JsonSerializer.SerializeToUtf8Bytes(doc));
         if (recreated.Revision == deleted.Revision) throw new InvalidDataException();
+        storage.Now = storage.Now.AddHours(25);
+        await Reply(b.GetAsync(receiptUrl), 404);
+        await Reply(b.PostAsync(receiptUrl + "/resolve", null), 404);
+        await Reply(b.PostAsJsonAsync(route + "/resolve", Action(privateDraft)), 404);
+        await Reply(a.PostAsJsonAsync(Root + "/publish", request), 409);
+        if (ChunkJson.Deserialize(await guest.GetByteArrayAsync(url))!.Hash != chunk.Hash)
+            throw new InvalidDataException("Receipt expiry changed the published URL");
+        Console.WriteLine("PASS blocked and invalid private saves, stale/owner fences, correction, expiry and old URL");
         CheckFutureOverlayContract();
         Console.WriteLine("PASS full private draft, cancel/expiry/epochs, saved refs, promotion, mixed parity, unrelated edits, tombstone");
     }

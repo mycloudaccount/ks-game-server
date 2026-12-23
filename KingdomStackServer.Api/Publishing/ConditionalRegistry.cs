@@ -169,6 +169,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
         ct.ThrowIfCancellationRequested();
         var saveKey = RevisionSources.Key(owner, "save", gameId);
         inputs[saveKey] = state.Get<SourceRef>(saveKey);
+        if (!overlay.HasValue && inputs[saveKey]?.PrivateOnly == true) throw new PublicationConflict();
         if (overlay.HasValue)
         {
             remaining -= JsonSerializer.SerializeToUtf8Bytes(overlay.Value).Length;

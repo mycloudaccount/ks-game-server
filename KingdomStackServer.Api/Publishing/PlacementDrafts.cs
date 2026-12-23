@@ -9,11 +9,11 @@ internal sealed partial class ConditionalRegistry
 {
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record DraftInput(string GameId, JsonElement Document, string? BaseRevision, long EditEpoch,
-        JsonElement? LibraryOverlays = null);
+        JsonElement? LibraryOverlays = null, bool PrivateOnly = false);
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record DraftAction(string GameId, string DraftToken, long EditEpoch, JsonElement? Document = null);
     private sealed record Manifest(string Game, long EditEpoch, string Binding, BlobRef Document,
-        DateTimeOffset Expires, string[] Fences, string FenceHash, CommittedVersion Plan,
+        DateTimeOffset Expires, string[] Fences, string FenceHash, CommittedVersion? Plan,
         string Version, string[] StudioIds, string[] Warnings, bool Closed = false, string? SavedRevision = null);
 
     private readonly Dictionary<string, Lazy<Candidate>> plans = new();
@@ -75,7 +75,7 @@ internal sealed partial class ConditionalRegistry
             var source = Index().Get<SourceRef>(RevisionSources.Key(owner, "save", gameId));
             if (source?.Blob == null) return Results.NotFound();
             var document = JsonSerializer.Deserialize<JsonElement>(Verified(source.Blob, MaxSource));
-            return Results.Ok(new { source.Revision, document });
+            return Results.Ok(new { source.Revision, source.PrivateOnly, document });
         });
         group.MapPost("", async (DraftInput input, IUserContextProvider users, CancellationToken ct) =>
         {
@@ -86,8 +86,25 @@ internal sealed partial class ConditionalRegistry
             var state = Index();
             var key = RevisionSources.Key(owner, "save", input.GameId);
             if (state.Get<SourceRef>(key)?.Revision != input.BaseRevision) return Results.Conflict();
-            var preview = Prepare(state, owner, input.GameId, ct, input.Document);
             var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            if (input.PrivateOnly)
+            {
+                // Validate the saved envelope but allow placement errors and unavailable references.
+                var bytes = JsonSerializer.SerializeToUtf8Bytes(input.Document);
+                if (bytes.Length > MaxSource) throw new CatalogLimit("Private document exceeds 4 MiB.");
+                if (input.Document.GetProperty("scenes").EnumerateArray().Any(scene =>
+                    scene.ValueKind != JsonValueKind.Object || !scene.TryGetProperty("scene", out var body) ||
+                    body.ValueKind != JsonValueKind.Object)) return Results.BadRequest();
+                var draft = new Manifest(input.GameId, input.EditEpoch, "", objects.Stage(bytes),
+                    objects.Now.AddMinutes(10), [key], Fingerprint(state, [key]), null, "", [], []);
+                var save = new CatalogWrite();
+                state.Check(save, key);
+                save.Add(DraftKey(owner, token), null, JsonSerializer.Serialize(draft));
+                Commit(save, ct);
+                return Results.Ok(new { draftToken = token, draft.Expires, input.EditEpoch,
+                    issues = Array.Empty<object>(), warnings = Array.Empty<string>() });
+            }
+            var preview = Prepare(state, owner, input.GameId, ct, input.Document);
             var blob = objects.Stage(JsonSerializer.SerializeToUtf8Bytes(input.Document));
             var world = preview.Revision.Describe((w, _) => w.Id);
             string[] fences = [CatalogWrite.Epoch, .. preview.Keys, "head/" + world,
@@ -170,6 +187,7 @@ internal sealed partial class ConditionalRegistry
         var key = DraftKey(owner, token);
         var first = Index();
         var row = Lookup(first, owner, game, token, epoch);
+        if (row.Plan == null) throw new PublicationConflict();
         // Confirm the handle and all its fences in one transactional read, including warm hits.
         var snapshot = objects.Snapshot([key, .. row.Fences]);
         if (first.Body(key) != snapshot.Body(key) || Fingerprint(snapshot, row.Fences) != row.FenceHash)
@@ -227,6 +245,18 @@ internal sealed partial class ConditionalRegistry
             !Verified(row.Document, MaxSource).AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(doc)))
             throw new PublicationConflict();
         if (!Canonical(new(game, doc, null, action.EditEpoch))) return Results.BadRequest();
+        if (row.Plan == null)
+        {
+            var key = RevisionSources.Key(owner, "save", game);
+            if (Fingerprint(state, [key]) != row.FenceHash) throw new PublicationConflict();
+            var source = new SourceRef(Guid.NewGuid().ToString("N"), row.Document, PrivateOnly: true);
+            var save = new CatalogWrite();
+            state.Put(save, key, source);
+            state.Put(save, DraftKey(owner, action.DraftToken), row with { Closed = true, SavedRevision = source.Revision });
+            if (row.Expires <= objects.Now) throw new PublicationConflict();
+            Commit(save, ct);
+            return Results.Ok(new { source.Revision, source.PrivateOnly, action.EditEpoch });
+        }
         var preview = Prepare(state, owner, game, ct, doc);
         if (preview.Ticket != row.Binding) throw new PublicationConflict();
         if (preview.Revision.Issues.Count != 0) return Results.UnprocessableEntity(preview.Revision.Issues);

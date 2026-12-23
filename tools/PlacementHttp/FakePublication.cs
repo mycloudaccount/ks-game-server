@@ -12,7 +12,12 @@ internal sealed class FakePublication : IPlacementObjects
 {
     private readonly object gate = new();
     private readonly Dictionary<string, byte[]> blobs = new();
-    public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+    private TimeSpan offset;
+    public DateTimeOffset Now
+    {
+        get => DateTimeOffset.UtcNow + offset;
+        set => offset = value - DateTimeOffset.UtcNow;
+    }
     internal readonly LocalDynamo db = new();
     internal Action? BeforeCommit;
     internal Barrier? Race;
@@ -21,14 +26,19 @@ internal sealed class FakePublication : IPlacementObjects
     internal int ObjectFaults, Stages;
     public PublicationIndex Snapshot(string[] keys) => db.Snapshot(keys);
     public IReadOnlyList<PublishedWorld> ListPublished() => db.ListPublished();
-    public PublicationIndex Read() => db.Read();
+    public PublicationIndex Read()
+    {
+        db.Expire(Now);
+        return db.Read();
+    }
 
     public bool Commit(CatalogWrite write)
     {
         var request = LocalDynamo.Build(write);
         Interlocked.Exchange(ref BeforeCommit, null)?.Invoke();
         if (Race?.SignalAndWait(TimeSpan.FromSeconds(10)) == false) throw new TimeoutException();
-        var committed = db.Execute(request);
+        db.Expire(Now);
+        var committed = db.Execute(request, Now);
         if (committed && LoseAck) throw new IOException("Lost acknowledgement");
         return committed;
     }

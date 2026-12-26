@@ -148,6 +148,27 @@ public static class WorldEndpoints
             return Results.Bytes(json, "application/json");
         }).AllowAnonymous();
 
+        // #155: a published version's pictures and sounds, pinned by the version's assetsHash and verified on every read
+        // (the payload must be canonical and hash to the pin; a body must be listed in it and match its hash). Only the
+        // isolated registry pins assets; ordinary mode has none. Version-addressed, so the bytes never change.
+        IResult Asset(string version, string? bytesHash, WorldRegistry registry, HttpContext context)
+        {
+            if (registry.Verified is not { } verified || version.Length != 16 || !version.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+                return Results.NotFound();
+            try
+            {
+                if (verified.Asset(version, bytesHash) is not { } asset) return Results.NotFound();
+                context.Response.Headers.CacheControl = ImmutableCacheControl;
+                return Results.Bytes(asset.Bytes, asset.Type);
+            }
+            catch (InvalidDataException)
+            {
+                context.Response.Headers.CacheControl = "no-store";
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
+        }
+        app.MapGet("/assets/{version}/manifest.json", (string version, WorldRegistry registry, HttpContext context) => Asset(version, null, registry, context)).AllowAnonymous();
+        app.MapGet("/assets/{version}/{bytesHash}", (string version, string bytesHash, WorldRegistry registry, HttpContext context) => Asset(version, bytesHash, registry, context)).AllowAnonymous();
         var signedIn = app.MapGroup("/api/worlds");
 
         // Publish (or republish) a saved Studio game. The game is read from the caller's own saves, so
@@ -183,9 +204,17 @@ public static class WorldEndpoints
                 if (string.IsNullOrEmpty(request.PlacementTicket)) return Results.Conflict();
                 if (string.IsNullOrWhiteSpace(request.OperationId) || request.OperationId.Length > 128)
                     return Results.BadRequest(new { message = "A stable publish operation ID is required." });
-                var record = verified.Publish(user.ScopeKey, request.GameId, user.DisplayName,
-                    request.PlacementTicket, cancellationToken, request.OperationId);
-                return Results.Ok(ToStatus(record));
+                try
+                {
+                    var record = verified.Publish(user.ScopeKey, request.GameId, user.DisplayName,
+                        request.PlacementTicket, cancellationToken, request.OperationId);
+                    return Results.Ok(ToStatus(record));
+                }
+                catch (PublishException exception)
+                {
+                    // Every problem (blocked placements, refused pictures and sounds) in one message, nothing committed.
+                    return Results.BadRequest(new { message = exception.Message });
+                }
             }
             var games = context.RequestServices.GetRequiredService<AzureBlobProxyService>();
             var saved = await games.GetUserGameJsonAsync(user.ScopeKey, request.GameId, cancellationToken);
@@ -339,8 +368,7 @@ public static class WorldEndpoints
         return signedIn;
     }
 
-    internal static IResult Details(WorldDefinition world, string version) =>
-        Results.Ok(new
+    internal static IResult Details(WorldDefinition world, string version) => WithAssets(world, version, new
         {
             id = world.Id,
             name = world.Name,
@@ -373,6 +401,19 @@ public static class WorldEndpoints
             layers = ChunkLayout.Layers.Select(layer => new { name = layer.Name, depth = layer.Depth }),
             chunkUrlTemplate = $"/chunks/{version}/{{scene}}/{{cx}}.json",
         });
+
+    /// <summary>
+    /// The details as before for a world that pins no assets (byte-identical); a world that does also gets assetsHash and
+    /// the version-addressed manifest URL, so Explorer can read and verify its pictures and sounds.
+    /// </summary>
+    private static IResult WithAssets<T>(WorldDefinition world, string version, T details)
+    {
+        if (world.AssetsHash is not { } assetsHash) return Results.Ok(details);
+        var node = System.Text.Json.JsonSerializer.SerializeToNode(details, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!.AsObject();
+        node["assetsHash"] = assetsHash;
+        node["assetsUrl"] = $"/assets/{version}/manifest.json";
+        return Results.Ok(node);
+    }
 
     internal static object ToStatus(PublishedWorld world, IReadOnlyList<string>? warnings = null) => new
     {

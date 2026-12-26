@@ -74,13 +74,15 @@ internal static class Batch6Checks
         var interrupted = new FailingCommits(registry, failOn: 2);
         try { WorldImport.Apply(objects, interrupted); throw new InvalidDataException("FAIL batch6: the interrupted import must stop"); }
         catch (IOException) { }
+        var partial = WorldImport.Verify(objects, registry, Keys(registry));
+        Require(partial.Count > 0 && partial.All(f => f.Code == "verify.world"), "after the interruption Verify is not clean (missing rows), so the generation can never be activated half-imported");
         var resumed = WorldImport.Apply(objects, registry);
         Require(resumed.AlreadyPresent == 1 && resumed.Committed == 1, $"the resumed import skips the world committed before the interruption and finishes the other (present {resumed.AlreadyPresent}, committed {resumed.Committed})");
         var again = WorldImport.Apply(objects, registry);
         Require(again.Committed == 0 && again.AlreadyPresent == 2, "a third run writes nothing");
         Require(WorldImport.Verify(objects, registry, Keys(registry)).Count == 0, "every imported row reads back and no extra row exists: "
             + string.Join("; ", WorldImport.Verify(objects, registry, Keys(registry)).Select(f => $"{f.Code} {f.Subject}")));
-        Pass($"world import: 2 worlds (3 versions, one republished) from the legacy worlds bucket; an import interrupted at its 2nd transaction resumes against the same bucket, skipping the committed world and finishing the other; a re-run writes nothing; every version thaws to its definition, heads and links match, and no extra registry row exists");
+        Pass($"world import: 2 worlds (3 versions, one republished) from the legacy worlds bucket; an import interrupted at its 2nd transaction leaves Verify unclean (so it cannot be activated) and resumes against the same bucket, skipping the committed world and finishing the other; a re-run writes nothing; every stored artifact's bytes match its digest and the frozen legacy definition and thaw to it, heads and links match, and no extra registry row exists");
 
         // ---- switch: warm host, then a cold host, over the same S3 and the imported registry ----
         var writesBefore = shared.WritesIn("fake-chunks");
@@ -164,15 +166,16 @@ internal static class Batch6Checks
         var broken = new LegacyWorlds(
             new Dictionary<string, byte[]>(objects.Published) { ["lost-world"] = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(head.Value).Replace(head.Key, "lost-world")) },
             new Dictionary<string, byte[]>(objects.Versions) { ["00000000000000aa"] = first.Value },
-            [.. objects.Links, (objects.Links[0].Owner, "copycat", objects.Links[0].Link), ("stranger", "theirs", Encoding.UTF8.GetBytes("{\"worldId\":\"nowhere\"}"))]);
+            [.. objects.Links, (objects.Links[0].Owner, "copycat", objects.Links[0].Link), ("stranger", "theirs", Encoding.UTF8.GetBytes("{\"worldId\":\"nowhere\"}")),
+             (objects.Links[1].Owner, objects.Links[1].Game, objects.Links[0].Link)]);
         var got = WorldImport.Check(broken).Select(f => $"{f.Code} {f.Subject}").ToList();
-        foreach (var want in new[] { "world.badVersion 00000000000000aa", "world.headMismatch lost-world", $"world.ambiguousLink {Encoding.UTF8.GetString(objects.Links[0].Link).Split('"')[3]}", "world.orphanLink theirs" })
+        foreach (var want in new[] { "world.badVersion 00000000000000aa", "world.headMismatch lost-world", $"world.ambiguousLink {Encoding.UTF8.GetString(objects.Links[0].Link).Split('"')[3]}", "world.orphanLink theirs", $"world.duplicateLinkKey {objects.Links[1].Game}" })
             Require(got.Contains(want), $"finding '{want}'; got: {string.Join(" | ", got)}");
         var store = new FakePublication();
         try { WorldImport.Apply(broken, store); throw new InvalidDataException("FAIL batch6: a blocked import must not apply"); }
         catch (ImportBlocked) { }
         Require(Keys(store).Count(k => k.StartsWith("version/") || k.StartsWith("head/") || k.StartsWith("game/")) == 0, "a blocked import writes no row");
-        Pass($"world import refusals: a version file that hashes differently, a head whose version is another world's, two games linking one world and a link to a world with no version are blocking findings ({got.Count}); nothing is written");
+        Pass($"world import refusals: a version file that hashes differently, a head whose version is another world's, two games linking one world, one owner/game key linking two worlds and a link to a world with no version are blocking findings ({got.Count}); nothing is written");
     }
 
     private static void Extra(LegacyWorlds objects, FakePublication registry)

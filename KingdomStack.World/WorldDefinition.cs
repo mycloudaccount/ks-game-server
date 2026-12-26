@@ -18,7 +18,11 @@ public sealed record WorldDefinition(
     IReadOnlyList<SceneDefinition> Scenes,
     // The looks of the characters the scenes' NPCs use (step 6). Left out when there are none.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<WorldCharacter>? Characters = null)
+    IReadOnlyList<WorldCharacter>? Characters = null,
+    // #155: SHA-256 of this world's published-assets payload (pictures and sounds pinned by hash). Always last; left out
+    // when the world publishes no assets, so existing worlds keep their exact bytes and version hash.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? AssetsHash = null)
 {
     private static readonly JsonSerializerOptions CanonicalJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 

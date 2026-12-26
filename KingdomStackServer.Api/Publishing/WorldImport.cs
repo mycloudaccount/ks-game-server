@@ -24,6 +24,8 @@ internal static class WorldImport
 
     /// <summary>At most this many versions per world, so one world's import fits one catalog transaction.</summary>
     internal const int MaxVersionsPerWorld = 90;
+    internal const int MaxObjects = 8192;
+    internal const long MaxBytes = 128L * 1024 * 1024;
 
     private sealed record LegacyLink(string WorldId);
 
@@ -61,6 +63,12 @@ internal static class WorldImport
             if (definition.Id != world) { findings.Add(new("world.headMismatch", head.OwnerKey, "head", world, $"Version {head.Version} is world '{definition.Id}'.")); continue; }
             heads[world] = head;
         }
+        // Bounded input: the frozen manifest's caps across versions, heads and links.
+        if (legacy.Versions.Count + legacy.Published.Count + legacy.Links.Count > MaxObjects
+            || legacy.Versions.Values.Concat(legacy.Published.Values).Concat(legacy.Links.Select(l => l.Link)).Sum(b => (long)b.Length) > MaxBytes)
+            return ([new("import.caps", "", "worlds", "input", $"Over {MaxObjects} objects or {MaxBytes} bytes.")], [], []);
+        foreach (var key in legacy.Links.GroupBy(l => (l.Owner, l.Game)).Where(g => g.Count() > 1))
+            findings.Add(new("world.duplicateLinkKey", key.Key.Owner, "link", key.Key.Game, $"{key.Count()} links exist for this owner and game."));
         var links = new Dictionary<string, (string Owner, string Game)>(StringComparer.Ordinal);
         foreach (var group in legacy.Links.Select(l => (l.Owner, l.Game, Target: Parse<LegacyLink>(l.Link)?.WorldId)).GroupBy(l => l.Target ?? ""))
         {
@@ -122,6 +130,7 @@ internal static class WorldImport
             var write = state.Write();
             foreach (var (key, value) in expected)
                 if (state.Body(key) is null) write.Add(key, null, value);
+            write.Preflight();
             if (!store.Commit(write)) throw new PublicationConflict();
             committed++;
         }
@@ -132,7 +141,8 @@ internal static class WorldImport
     /// Every imported row read back: versions (artifact digest and the world it thaws to), heads, links. Also lists
     /// registry rows under version/, head/ and game/ that the legacy bucket does not account for. Empty means reconciled.
     /// </summary>
-    internal static IReadOnlyList<ImportFinding> Verify(LegacyWorlds legacy, IPlacementObjects store, IEnumerable<string>? rowKeys = null)
+    /// <param name="rowKeys">Every row key of the registry generation (a complete enumeration is required, so extra rows are always found).</param>
+    internal static IReadOnlyList<ImportFinding> Verify(LegacyWorlds legacy, IPlacementObjects store, IEnumerable<string> rowKeys)
     {
         var (findings, plans, _) = Analyse(legacy);
         if (findings.Count > 0) return findings;
@@ -155,7 +165,12 @@ internal static class WorldImport
                 if (row is null) continue;
                 try
                 {
-                    var restored = PlacementSession.Revision.Thaw(store.Fetch(row.Artifact, 32 * 1024 * 1024), row.World, row.Key, hash);
+                    var bytes = store.Fetch(row.Artifact, 32 * 1024 * 1024);
+                    Committed(definition, hash, store, out var expectedArtifact);
+                    if (!string.Equals(System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)), row.Artifact.Digest, StringComparison.OrdinalIgnoreCase)
+                        || !bytes.AsSpan().SequenceEqual(expectedArtifact))
+                        problems.Add(new("verify.version", "", "version", hash, "The stored artifact's bytes differ from its digest or from the frozen legacy definition."));
+                    var restored = PlacementSession.Revision.Thaw(bytes, row.World, row.Key, hash);
                     if (!restored.Describe((world, _) => world.CanonicalDigest() == definition.CanonicalDigest()))
                         problems.Add(new("verify.version", "", "version", hash, "The artifact thaws to another definition."));
                 }
@@ -166,7 +181,7 @@ internal static class WorldImport
             }
         }
         // When the caller can list the registry's rows: anything under the imported prefixes that the bucket doesn't explain.
-        foreach (var key in (rowKeys ?? []).Where(k => (k.StartsWith("version/", StringComparison.Ordinal) || k.StartsWith("head/", StringComparison.Ordinal)
+        foreach (var key in rowKeys.Where(k => (k.StartsWith("version/", StringComparison.Ordinal) || k.StartsWith("head/", StringComparison.Ordinal)
                      || k.StartsWith("game/", StringComparison.Ordinal)) && !accounted.Contains(k)).OrderBy(k => k, StringComparer.Ordinal))
             problems.Add(new("verify.extraRow", "", "row", key, "The registry holds a row the legacy bucket does not account for."));
         return problems;

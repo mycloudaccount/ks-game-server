@@ -429,8 +429,10 @@ internal static class CatalogWriterChecks
         private readonly bool requireRevision;
 
         // The registry reserves a share of the process-wide worker budget, so only hosts that publish create one.
-        internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null, bool requireRevision = false)
+        private readonly IAuthoritativeMedia? media;
+        internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null, bool requireRevision = false, IAuthoritativeMedia? media = null)
         {
+            this.media = media;
             this.storage = storage;
             this.catalog = catalog;
             withRegistry = catalog && registry;
@@ -470,7 +472,7 @@ internal static class CatalogWriterChecks
                 services.AddSingleton(S3.Client);
                 services.AddSingleton(_ =>
                 {
-                    if (withRegistry) registry = new ConditionalRegistry(storage);
+                    if (withRegistry) registry = new ConditionalRegistry(storage) { Media = media };
                     return new WorldRegistry(S3.Client, Options.Create(new WorldRegistryOptions { BucketName = worldsBucket ?? string.Empty }), NullLogger<WorldRegistry>.Instance) { Verified = registry };
                 });
                 if (catalog)

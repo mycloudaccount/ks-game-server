@@ -64,8 +64,9 @@ name. The client never sends a hash, a byte count or a type.
    opaque `game.effects`.
    - They round-trip exactly through `/api/games` in legacy and catalog modes.
    - The parsed scene settings and the built world definition are identical with and without them.
-   - A document with them previews and publishes through the catalog host. The published world carries none of them,
-     because there is no publish contract for Story Screens or effects yet.
+   - A document with them previews and publishes through the catalog host. The published world carries none of the typed fields
+     yet (they wait for the confirmed shapes). Since batch 7 it pins the screens' media by `assetsHash`, so the host is given
+     server-side media; without media the publish fails closed.
 
 10. Strict DELETE (#59 review): `CatalogSources.DeleteAsync` in strict mode (`RequireRevision`) needs both an Idempotency-Key and If-Match, and answers 428 `revision-required` without them.
     - After a delete and re-create, resending the same key replays its receipt and deletes nothing.

@@ -1,0 +1,704 @@
+{
+  "schema": 1,
+  "note": "The one shared golden vector for the published-assets canonical form (#166/#169/#155). Every implementation (TypeScript manifest.ts, the C# server) must turn these references into exactly canonicalText, and SHA-256 of its UTF-8 bytes into sha256. The references are deliberately unordered and repeated (one image listed twice, one sound in two roles; a curated and a creator image; one image framed twice: cover with focus and contain).",
+  "worldId": "world-1234",
+  "images": [
+    {
+      "library": "curated",
+      "id": "voxel-env-03-autumn-woodland-bridge",
+      "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "variants": [
+        {
+          "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900",
+          "fit": "cover",
+          "focus": {
+            "x": 50,
+            "y": 40
+          },
+          "w": 1600,
+          "h": 900,
+          "type": "image/webp",
+          "bytes": 301234,
+          "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:centred:1600x900",
+          "fit": "contain",
+          "w": 1600,
+          "h": 900,
+          "type": "image/webp",
+          "bytes": 280000,
+          "bytesHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      ]
+    },
+    {
+      "library": "creator",
+      "id": "img-7f3a",
+      "contentHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "variants": [
+        {
+          "key": "v1:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:cover:0.50,0.50:1600x900",
+          "fit": "cover",
+          "focus": {
+            "x": 50,
+            "y": 50
+          },
+          "w": 1600,
+          "h": 900,
+          "type": "image/webp",
+          "bytes": 120000,
+          "bytesHash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      ]
+    },
+    {
+      "library": "curated",
+      "id": "voxel-env-03-autumn-woodland-bridge",
+      "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "variants": [
+        {
+          "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900",
+          "fit": "cover",
+          "focus": {
+            "x": 50,
+            "y": 40
+          },
+          "w": 1600,
+          "h": 900,
+          "type": "image/webp",
+          "bytes": 301234,
+          "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:centred:1600x900",
+          "fit": "contain",
+          "w": 1600,
+          "h": 900,
+          "type": "image/webp",
+          "bytes": 280000,
+          "bytesHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      ]
+    }
+  ],
+  "sounds": [
+    {
+      "id": "sounds_ui_click_pop",
+      "contentHash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "type": "audio/mpeg",
+      "bytes": 3343,
+      "bytesHash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "decodedBytes": 40120,
+      "durationMs": 114,
+      "roles": [
+        "effect-cue"
+      ]
+    },
+    {
+      "id": "sounds_editor_startup_soft",
+      "contentHash": "3333333333333333333333333333333333333333333333333333333333333333",
+      "type": "audio/mpeg",
+      "bytes": 247431,
+      "bytesHash": "4444444444444444444444444444444444444444444444444444444444444444",
+      "decodedBytes": 2709504,
+      "durationMs": 15360,
+      "roles": [
+        "story-screen-music"
+      ]
+    },
+    {
+      "id": "sounds_ui_click_pop",
+      "contentHash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "type": "audio/mpeg",
+      "bytes": 3343,
+      "bytesHash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "decodedBytes": 40120,
+      "durationMs": 114,
+      "roles": [
+        "story-screen-cue"
+      ]
+    }
+  ],
+  "canonicalText": "{\"schema\":1,\"worldId\":\"world-1234\",\"images\":[{\"library\":\"creator\",\"id\":\"img-7f3a\",\"contentHash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"variants\":[{\"key\":\"v1:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:cover:0.50,0.50:1600x900\",\"fit\":\"cover\",\"focus\":{\"x\":50,\"y\":50},\"w\":1600,\"h\":900,\"type\":\"image/webp\",\"bytes\":120000,\"bytesHash\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}]},{\"library\":\"curated\",\"id\":\"voxel-env-03-autumn-woodland-bridge\",\"contentHash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"variants\":[{\"key\":\"v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:centred:1600x900\",\"fit\":\"contain\",\"w\":1600,\"h\":900,\"type\":\"image/webp\",\"bytes\":280000,\"bytesHash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"},{\"key\":\"v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900\",\"fit\":\"cover\",\"focus\":{\"x\":50,\"y\":40},\"w\":1600,\"h\":900,\"type\":\"image/webp\",\"bytes\":301234,\"bytesHash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}],\"sounds\":[{\"id\":\"sounds_editor_startup_soft\",\"contentHash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"type\":\"audio/mpeg\",\"bytes\":247431,\"bytesHash\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"decodedBytes\":2709504,\"durationMs\":15360,\"roles\":[\"story-screen-music\"]},{\"id\":\"sounds_ui_click_pop\",\"contentHash\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"audio/mpeg\",\"bytes\":3343,\"bytesHash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"decodedBytes\":40120,\"durationMs\":114,\"roles\":[\"effect-cue\",\"story-screen-cue\"]}]}",
+  "sha256": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+  "refusals": [
+    {
+      "name": "a bad world id",
+      "worldId": "bad world!",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900",
+              "fit": "cover",
+              "focus": {
+                "x": 50,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:centred:1600x900",
+              "fit": "contain",
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 280000,
+              "bytesHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
+          ]
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "worldId must be 1-80 of A-Z a-z 0-9 . _ -"
+      ]
+    },
+    {
+      "name": "one image listed with two content hashes",
+      "worldId": "world-1234",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900",
+              "fit": "cover",
+              "focus": {
+                "x": 50,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:centred:1600x900",
+              "fit": "contain",
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 280000,
+              "bytesHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
+          ]
+        },
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "variants": []
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "image curated:voxel-env-03-autumn-woodland-bridge: listed with two content hashes"
+      ]
+    },
+    {
+      "name": "the same variant key with different bytes",
+      "worldId": "world-1234",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900",
+              "fit": "cover",
+              "focus": {
+                "x": 50,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:centred:1600x900",
+              "fit": "contain",
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 280000,
+              "bytesHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
+          ]
+        },
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900",
+              "fit": "cover",
+              "focus": {
+                "x": 50,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "9999999999999999999999999999999999999999999999999999999999999999"
+            }
+          ]
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "image curated:voxel-env-03-autumn-woodland-bridge: variant v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900 listed with different bytes"
+      ]
+    },
+    {
+      "name": "a sound listed with different bytes",
+      "worldId": "world-1234",
+      "images": [],
+      "sounds": [
+        {
+          "id": "sounds_ui_click_pop",
+          "contentHash": "1111111111111111111111111111111111111111111111111111111111111111",
+          "type": "audio/mpeg",
+          "bytes": 3343,
+          "bytesHash": "2222222222222222222222222222222222222222222222222222222222222222",
+          "decodedBytes": 40120,
+          "durationMs": 114,
+          "roles": [
+            "effect-cue"
+          ]
+        },
+        {
+          "id": "sounds_ui_click_pop",
+          "contentHash": "1111111111111111111111111111111111111111111111111111111111111111",
+          "type": "audio/mpeg",
+          "bytes": 3343,
+          "bytesHash": "8888888888888888888888888888888888888888888888888888888888888888",
+          "decodedBytes": 40120,
+          "durationMs": 114,
+          "roles": [
+            "effect-cue"
+          ]
+        }
+      ],
+      "problems": [
+        "sound sounds_ui_click_pop: listed with different bytes"
+      ]
+    },
+    {
+      "name": "a sound listed with a different duration",
+      "worldId": "world-1234",
+      "images": [],
+      "sounds": [
+        {
+          "id": "sounds_ui_click_pop",
+          "contentHash": "1111111111111111111111111111111111111111111111111111111111111111",
+          "type": "audio/mpeg",
+          "bytes": 3343,
+          "bytesHash": "2222222222222222222222222222222222222222222222222222222222222222",
+          "decodedBytes": 40120,
+          "durationMs": 114,
+          "roles": [
+            "effect-cue"
+          ]
+        },
+        {
+          "id": "sounds_ui_click_pop",
+          "contentHash": "1111111111111111111111111111111111111111111111111111111111111111",
+          "type": "audio/mpeg",
+          "bytes": 3343,
+          "bytesHash": "2222222222222222222222222222222222222222222222222222222222222222",
+          "decodedBytes": 40120,
+          "durationMs": 115,
+          "roles": [
+            "effect-cue"
+          ]
+        }
+      ],
+      "problems": [
+        "sound sounds_ui_click_pop: listed with different bytes"
+      ]
+    },
+    {
+      "name": "a key whose focus text differs from its focus",
+      "worldId": "world-1234",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.41:1600x900",
+              "fit": "cover",
+              "focus": {
+                "x": 50,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "image curated:voxel-env-03-autumn-woodland-bridge: bad variant v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.41:1600x900"
+      ]
+    },
+    {
+      "name": "a key with one decimal",
+      "worldId": "world-1234",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.5,0.4:1600x900",
+              "fit": "cover",
+              "focus": {
+                "x": 50,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "image curated:voxel-env-03-autumn-woodland-bridge: bad variant v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.5,0.4:1600x900"
+      ]
+    },
+    {
+      "name": "a key with the old separator",
+      "worldId": "world-1234",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50-0.40:1600x900",
+              "fit": "cover",
+              "focus": {
+                "x": 50,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "image curated:voxel-env-03-autumn-woodland-bridge: bad variant v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50-0.40:1600x900"
+      ]
+    },
+    {
+      "name": "a cover key that says centred",
+      "worldId": "world-1234",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:centred:1600x900",
+              "fit": "cover",
+              "focus": {
+                "x": 50,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "image curated:voxel-env-03-autumn-woodland-bridge: bad variant v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:centred:1600x900"
+      ]
+    },
+    {
+      "name": "a key for another source hash",
+      "worldId": "world-1234",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff:cover:0.50,0.40:1600x900",
+              "fit": "cover",
+              "focus": {
+                "x": 50,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "image curated:voxel-env-03-autumn-woodland-bridge: bad variant v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff:cover:0.50,0.40:1600x900"
+      ]
+    },
+    {
+      "name": "a key for another size",
+      "worldId": "world-1234",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1280x720",
+              "fit": "cover",
+              "focus": {
+                "x": 50,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "image curated:voxel-env-03-autumn-woodland-bridge: bad variant v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1280x720"
+      ]
+    },
+    {
+      "name": "a contain variant with a focus",
+      "worldId": "world-1234",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:0.50,0.50:1600x900",
+              "fit": "contain",
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 280000,
+              "bytesHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "focus": {
+                "x": 50,
+                "y": 50
+              }
+            }
+          ]
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "image curated:voxel-env-03-autumn-woodland-bridge: bad variant v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:0.50,0.50:1600x900"
+      ]
+    },
+    {
+      "name": "a focus that is not a whole number of hundredths",
+      "worldId": "world-1234",
+      "images": [
+        {
+          "library": "curated",
+          "id": "voxel-env-03-autumn-woodland-bridge",
+          "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "variants": [
+            {
+              "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900",
+              "fit": "cover",
+              "focus": {
+                "x": 50.5,
+                "y": 40
+              },
+              "w": 1600,
+              "h": 900,
+              "type": "image/webp",
+              "bytes": 301234,
+              "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        }
+      ],
+      "sounds": [],
+      "problems": [
+        "image curated:voxel-env-03-autumn-woodland-bridge: bad variant v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900"
+      ]
+    }
+  ],
+  "envelopeCases": [
+    {
+      "name": "accepted",
+      "envelope": {
+        "schema": 1,
+        "worldId": "world-1234",
+        "revision": "rev-7",
+        "assetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9"
+      },
+      "request": {
+        "worldId": "world-1234",
+        "revision": "rev-7"
+      },
+      "payloadHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "definitionAssetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "problems": []
+    },
+    {
+      "name": "envelope for another world",
+      "envelope": {
+        "schema": 1,
+        "worldId": "world-1234",
+        "revision": "rev-7",
+        "assetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9"
+      },
+      "request": {
+        "worldId": "world-9999",
+        "revision": "rev-7"
+      },
+      "payloadHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "definitionAssetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "problems": [
+        "envelope is for another world"
+      ]
+    },
+    {
+      "name": "envelope for another revision",
+      "envelope": {
+        "schema": 1,
+        "worldId": "world-1234",
+        "revision": "rev-7",
+        "assetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9"
+      },
+      "request": {
+        "worldId": "world-1234",
+        "revision": "rev-8"
+      },
+      "payloadHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "definitionAssetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "problems": [
+        "envelope is for another revision"
+      ]
+    },
+    {
+      "name": "payload hash differs from the envelope",
+      "envelope": {
+        "schema": 1,
+        "worldId": "world-1234",
+        "revision": "rev-7",
+        "assetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9"
+      },
+      "request": {
+        "worldId": "world-1234",
+        "revision": "rev-7"
+      },
+      "payloadHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "definitionAssetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "problems": [
+        "payload doesn't match the envelope"
+      ]
+    },
+    {
+      "name": "the revision pins another payload",
+      "envelope": {
+        "schema": 1,
+        "worldId": "world-1234",
+        "revision": "rev-7",
+        "assetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9"
+      },
+      "request": {
+        "worldId": "world-1234",
+        "revision": "rev-7"
+      },
+      "payloadHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "definitionAssetsHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "problems": [
+        "revision doesn't pin this payload"
+      ]
+    },
+    {
+      "name": "the revision pins no assets",
+      "envelope": {
+        "schema": 1,
+        "worldId": "world-1234",
+        "revision": "rev-7",
+        "assetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9"
+      },
+      "request": {
+        "worldId": "world-1234",
+        "revision": "rev-7"
+      },
+      "payloadHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "definitionAssetsHash": null,
+      "problems": [
+        "revision doesn't pin this payload"
+      ]
+    },
+    {
+      "name": "unknown envelope schema",
+      "envelope": {
+        "schema": 2,
+        "worldId": "world-1234",
+        "revision": "rev-7",
+        "assetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9"
+      },
+      "request": {
+        "worldId": "world-1234",
+        "revision": "rev-7"
+      },
+      "payloadHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "definitionAssetsHash": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9",
+      "problems": [
+        "unknown envelope schema"
+      ]
+    }
+  ]
+}

@@ -23,6 +23,11 @@ if (args is ["--adapter"])
     await AdapterChecks.Run();
     return;
 }
+if (args is ["--catalog-batch3"])
+{
+    await Batch3Checks.Run();
+    return;
+}
 if (args is ["--catalog-batch2"])
 {
     await Batch2Checks.Run();

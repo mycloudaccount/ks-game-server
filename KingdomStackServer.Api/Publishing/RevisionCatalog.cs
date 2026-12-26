@@ -70,6 +70,9 @@ internal sealed class PublicationIndex(Func<string, string?> fetch)
         this.fetchAsync = fetchAsync;
     }
 
+    /// <summary>TimeProvider timestamp of the request's first read. The request deadline counts from here.</summary>
+    internal long Started { get; set; }
+
     internal void Pin(string key, string? body) => rows[key] = body;
 
     internal async Task PreloadAsync(IEnumerable<string> keys, CancellationToken ct)
@@ -93,7 +96,7 @@ internal sealed class PublicationIndex(Func<string, string?> fetch)
 
     internal PublicationIndex With<T>(string key, T value)
     {
-        var next = new PublicationIndex(fetch) { fetchAsync = fetchAsync };
+        var next = new PublicationIndex(fetch) { fetchAsync = fetchAsync, Started = Started };
         foreach (var row in rows) next.rows.Add(row.Key, row.Value);
         next.rows[key] = JsonSerializer.Serialize(value);
         return next;

@@ -26,7 +26,8 @@ internal interface ICatalogTransport
     Task<string?> GetAsync(string key, CancellationToken ct);
     Task<IReadOnlyDictionary<string, string?>> SnapshotAsync(IReadOnlyList<string> keys, CancellationToken ct);
     Task<WriteOutcome> WriteAsync(TransactWriteItemsRequest request, CancellationToken ct);
-    Task<ActivePage> QueryActiveAsync(string? token, int size, CancellationToken ct);
+    /// <summary>One strongly consistent page of a generation's active partition.</summary>
+    Task<ActivePage> QueryActiveAsync(string generation, string? token, int size, CancellationToken ct);
 }
 
 /// <summary>Immutable private bodies named by digest. Create-only.</summary>

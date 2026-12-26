@@ -70,18 +70,17 @@ internal sealed class DynamoCatalogTransport(IAmazonDynamoDB client, CatalogOpti
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { throw Classify(e, write: true); }
     }
 
-    public async Task<ActivePage> QueryActiveAsync(string? token, int size, CancellationToken ct)
+    public async Task<ActivePage> QueryActiveAsync(string generation, string? token, int size, CancellationToken ct)
     {
         try
         {
             var request = new QueryRequest
             {
                 TableName = options.Table,
-                IndexName = DynamoRequests.ActiveIndex,
-                KeyConditionExpression = "#lpk = :active",
-                ExpressionAttributeNames = new() { ["#lpk"] = "lpk" },
-                ExpressionAttributeValues = new() { [":active"] = new() { S = "active" } },
-                ScanIndexForward = false,
+                KeyConditionExpression = "#pk = :partition",
+                ExpressionAttributeNames = new() { ["#pk"] = "pk" },
+                ExpressionAttributeValues = new() { [":partition"] = new() { S = DynamoRequests.ActivePartition(generation) } },
+                ConsistentRead = true,
                 Limit = size,
                 ExclusiveStartKey = Decode(token),
             };
@@ -92,7 +91,7 @@ internal sealed class DynamoCatalogTransport(IAmazonDynamoDB client, CatalogOpti
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { throw Classify(e, write: false); }
     }
 
-    private static string KeyOf(TransactWriteItem item) => (item.Put?.Item ?? item.ConditionCheck!.Key)["pk"].S;
+    private static string KeyOf(TransactWriteItem item) => DynamoRequests.Logical(item.Put?.Item ?? item.ConditionCheck!.Key);
 
     private static string Encode(Dictionary<string, AttributeValue> key) =>
         Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join('\n', key.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => p.Key + "=" + p.Value.S))));

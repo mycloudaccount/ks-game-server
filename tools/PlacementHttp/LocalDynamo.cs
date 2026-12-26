@@ -12,8 +12,20 @@ internal sealed partial class LocalDynamo
     private const int OperationLimit = 4096;
     private readonly PriorityQueue<string, DateTimeOffset> deadlines = new();
     private int operations;
-    private static bool Operation(string key) => key.StartsWith("draft/", StringComparison.Ordinal) ||
-        key.StartsWith("receipt/", StringComparison.Ordinal);
+    // Adapter rows live under "{generation}/", so recognise a kind after that prefix as well.
+    private static string Kind(string key)
+    {
+        var slash = key.IndexOf('/');
+        if (slash > 0)
+        {
+            var rest = key[(slash + 1)..];
+            if (rest.StartsWith("draft/", StringComparison.Ordinal) || rest.StartsWith("receipt/", StringComparison.Ordinal) ||
+                rest.StartsWith("head/", StringComparison.Ordinal)) return rest;
+        }
+        return key;
+    }
+    private static bool Operation(string key) => Kind(key).StartsWith("draft/", StringComparison.Ordinal) ||
+        Kind(key).StartsWith("receipt/", StringComparison.Ordinal);
 
     internal bool Due(DateTimeOffset now)
     {
@@ -29,7 +41,7 @@ internal sealed partial class LocalDynamo
             while (deadlines.TryPeek(out var key, out var deadline) && deadline <= now)
             {
                 deadlines.Dequeue();
-                if (key.StartsWith("draft/", StringComparison.Ordinal))
+                if (Kind(key).StartsWith("draft/", StringComparison.Ordinal))
                 {
                     rows.Remove(key);
                     operations--;
@@ -52,6 +64,11 @@ internal sealed partial class LocalDynamo
 
     private readonly HashSet<string> activeHeads = new();
     internal int PointReads, TransactionReads, ReadFaults;
+    internal IReadOnlyDictionary<string, string> Rows()
+    {
+        lock (rows) return new Dictionary<string, string>(rows);
+    }
+
     internal PublicationIndex Read()
     {
         lock (rows) return Index(rows[CatalogWrite.Epoch]);
@@ -136,7 +153,7 @@ internal sealed partial class LocalDynamo
             {
                 var put = item.Put;
                 var check = item.ConditionCheck;
-                var key = (put?.Item ?? check!.Key)["pk"].S;
+                var key = DynamoRequests.Logical(put?.Item ?? check!.Key);
                 if ((put == null) == (check == null) || (put?.TableName ?? check!.TableName) != Table ||
                     !targets.Add(key)) throw new InvalidDataException("Invalid transaction");
                 var names = put?.ExpressionAttributeNames ?? check!.ExpressionAttributeNames;
@@ -160,7 +177,7 @@ internal sealed partial class LocalDynamo
             foreach (var (key, body) in staged)
             {
                 rows[key] = body;
-                if (!key.StartsWith("head/", StringComparison.Ordinal)) continue;
+                if (!Kind(key).StartsWith("head/", StringComparison.Ordinal)) continue;
                 if (System.Text.Json.JsonSerializer.Deserialize<HeadRow>(body)!.Active == null) activeHeads.Remove(key);
                 else activeHeads.Add(key);
             }

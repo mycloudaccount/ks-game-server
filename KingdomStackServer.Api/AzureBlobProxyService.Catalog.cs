@@ -21,6 +21,17 @@ public partial class AzureBlobProxyService
 
     private static string? Digest(byte[]? bytes) => bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes));
 
+    /// <summary>The list-page view of a stored document: the document without its large payload property.</summary>
+    private static string SummaryOf<T>(T document, string payloadProperty)
+    {
+        var node = JsonSerializer.SerializeToNode(document, JsonOptions)!.AsObject();
+        node.Remove(payloadProperty);
+        return node.ToJsonString();
+    }
+
+    private static T FromListing<T>(BundleListing entry, byte[]? document, Func<byte[], T> parse) =>
+        document is { } bytes ? parse(bytes) : JsonSerializer.Deserialize<T>(entry.Summary!, JsonOptions) ?? throw new InvalidDataException("Unreadable summary.");
+
     private static AzureBlobContent BundleContent(BundleListing entry, BundleFile file, byte[] bytes) => new()
     {
         Content = new MemoryStream(bytes, writable: false),
@@ -46,7 +57,7 @@ public partial class AzureBlobProxyService
         var pageSize = Math.Clamp(limit ?? 50, 1, 200);
         var normalizedPrefix = prefix?.Trim().Trim('/');
         var matching = (await catalog.ListBundlesAsync(scopeKey, StampKind, ct))
-            .Select(b => StampItem(b.Entry, StampDocument(b.Document)))
+            .Select(b => StampItem(b.Entry, FromListing(b.Entry, b.Document, StampDocument)))
             .Where(item => string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal))
             .Where(item => MatchesStackStampFilters(item, search?.Trim(), tag?.Trim()))
             .Where(item => continuationToken == null || string.CompareOrdinal(item.Id, continuationToken) > 0)
@@ -58,9 +69,7 @@ public partial class AzureBlobProxyService
     private static async Task<bool> CatalogStampNameExistsAsync(CatalogSources catalog, string scopeKey, string name, string? excludeId, CancellationToken ct)
     {
         var excluded = string.IsNullOrWhiteSpace(excludeId) ? null : NormalizeStackStampId(excludeId);
-        return (await catalog.ListBundlesAsync(scopeKey, StampKind, ct))
-            .Select(b => StampDocument(b.Document))
-            .Any(d => !string.Equals(d.Id, excluded, StringComparison.OrdinalIgnoreCase) && string.Equals(d.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
+        return await catalog.NameTakenAsync(scopeKey, StampKind, name, excluded, ct);
     }
 
     private static async Task<UserStackStampContent?> CatalogGetStampAsync(CatalogSources catalog, string scopeKey, string stackStampId, CancellationToken ct)
@@ -113,7 +122,7 @@ public partial class AzureBlobProxyService
         var document = BuildStoredStackStampDocument(id, name, description, NormalizeTags(tags), definition, existing?.Version, hasPreview);
         var input = JsonSerializer.SerializeToUtf8Bytes(StackStampLibrary.ToSource(id, document.Name, definition));
         var entry = await catalog.CommitBundleAsync(scopeKey, StampKind, id, current?.Entry.Revision,
-            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), put, remove, input), fingerprint, ct);
+            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), put, remove, input, document.Name, SummaryOf(document, "definition")), fingerprint, ct);
         return StampSaved(id, entry, document);
     }
 
@@ -139,7 +148,7 @@ public partial class AzureBlobProxyService
         var pageSize = Math.Clamp(limit ?? 50, 1, 200);
         var normalizedPrefix = prefix?.Trim().Trim('/');
         var matching = (await catalog.ListBundlesAsync(scopeKey, EffectKind(effectType), ct))
-            .Select(b => (b.Entry, Document: EffectDocument(b.Document)))
+            .Select(b => (b.Entry, Document: FromListing(b.Entry, b.Document, EffectDocument)))
             .Select(b => new UserParticleEffectListItem(b.Document.Id, b.Document.Name, b.Document.Type, BuildParticleEffectRelativePath(b.Document.Id),
                 b.Document.SchemaVersion, b.Document.Version, b.Entry.Created, b.Entry.Modified, Quote(b.Entry.ClientRevision)))
             .Where(item => string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal))
@@ -182,7 +191,7 @@ public partial class AzureBlobProxyService
 
         var document = new StoredParticleEffectDocument(id, name, effectType, 1, (existing?.Version ?? 0) + 1, effect);
         var entry = await catalog.CommitBundleAsync(scopeKey, kind, id, current?.Entry.Revision,
-            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), new Dictionary<string, (byte[], string)>(), [], null), fingerprint, ct);
+            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), new Dictionary<string, (byte[], string)>(), [], null, null, SummaryOf(document, "effect")), fingerprint, ct);
         return EffectSaved(id, entry, document);
     }
 
@@ -201,7 +210,7 @@ public partial class AzureBlobProxyService
         var pageSize = Math.Clamp(limit ?? 50, 1, 200);
         var normalizedPrefix = prefix?.Trim().Trim('/');
         var matching = (await catalog.ListBundlesAsync(scopeKey, CharacterKind, ct))
-            .Select(b => (b.Entry, Document: CharacterDocument(b.Document)))
+            .Select(b => (b.Entry, Document: FromListing(b.Entry, b.Document, CharacterDocument)))
             .Select(b => new UserEditorCharacterListItem(b.Document.Id, b.Document.Name, BuildEditorCharacterDefinitionRelativePath(b.Document.Id),
                 b.Document.HasThumbnail, b.Document.SchemaVersion, b.Document.Version, b.Document.SelectedPackId, b.Entry.Created,
                 b.Entry.Modified, Quote(b.Entry.ClientRevision)))
@@ -215,9 +224,7 @@ public partial class AzureBlobProxyService
     private static async Task<bool> CatalogCharacterNameExistsAsync(CatalogSources catalog, string scopeKey, string name, string? excludeId, CancellationToken ct)
     {
         var excluded = string.IsNullOrWhiteSpace(excludeId) ? null : NormalizeCharacterId(excludeId);
-        return (await catalog.ListBundlesAsync(scopeKey, CharacterKind, ct))
-            .Select(b => CharacterDocument(b.Document))
-            .Any(d => !string.Equals(d.Id, excluded, StringComparison.OrdinalIgnoreCase) && string.Equals(d.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
+        return await catalog.NameTakenAsync(scopeKey, CharacterKind, name, excluded, ct);
     }
 
     private static async Task<UserEditorCharacterContent?> CatalogGetCharacterAsync(CatalogSources catalog, string scopeKey, string characterId, CancellationToken ct)
@@ -269,7 +276,7 @@ public partial class AzureBlobProxyService
         var document = new StoredEditorCharacterDocument(id, name, 1, (existing?.Version ?? 0) + 1, definition.SelectedPackId, hasThumbnail, definition);
         var input = JsonSerializer.SerializeToUtf8Bytes(CharacterLibrary.ToWorldCharacter(id, document.Name, definition));
         var entry = await catalog.CommitBundleAsync(scopeKey, CharacterKind, id, current?.Entry.Revision,
-            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), put, remove, input), fingerprint, ct);
+            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), put, remove, input, document.Name, SummaryOf(document, "definition")), fingerprint, ct);
         return CharacterSaved(id, entry, document);
     }
 

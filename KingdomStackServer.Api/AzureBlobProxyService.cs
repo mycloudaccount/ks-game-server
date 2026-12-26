@@ -665,7 +665,7 @@ public partial class AzureBlobProxyService
             path, data, string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType, gameId), cancellationToken);
         return new BlobUploadResult(
             written.Path,
-            _userGamesStore.GetUri(BuildBlobName(BuildUserGamesRootPrefix(scopeKey), written.Path)),
+            string.Empty, // no storage URL: the committed bytes are private catalog bodies the legacy store URL would not resolve
             $"\"{written.Revision}\"",
             written.Length,
             written.Modified);

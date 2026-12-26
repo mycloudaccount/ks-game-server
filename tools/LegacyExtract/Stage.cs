@@ -8,29 +8,46 @@ public interface IStageTarget
     Task<byte[]?> ReadAsync(string key, CancellationToken ct);
 }
 
+/// <param name="NamespaceReady">
+/// True only for every approved root, no scope restriction and an explicit full-reconciliation flag in the dev manifest.
+/// It is evidence about staging input, never an activation or cutover claim.
+/// </param>
 public sealed record StageResult(int Copied, int AlreadyPresent, bool NamespaceReady);
 
 public static class Stager
 {
+    public static bool CoversWholeNamespace(DevManifest dev) =>
+        dev.FullNamespaceReconciliation
+        && dev.AllowedScopes is null
+        && dev.PrefixAllowlist.Count == Keys.Roots.Length
+        && Keys.Roots.All(root => dev.PrefixAllowlist.Contains(root, StringComparer.Ordinal));
+
     /// <summary>
-    /// Copies each manifest entry by digest. Refuses a blocked manifest, a source that drifted from the
-    /// frozen manifest, and a duplicate whose bytes differ. NamespaceReady is true only for a complete,
-    /// unblocked manifest, so a disposable subset can validate staging but never a namespace switch.
+    /// Copies each manifest entry by digest. The caller's manifest is not trusted: the digest over entries and findings
+    /// is recomputed, semantic verification is run again against the source, and every read must match the frozen entry
+    /// (size, ETag/version, bytes, content type, metadata) within the same time cap.
     /// </summary>
     public static async Task<StageResult> StageAsync(
-        Manifest manifest, string expectedDigest, DevManifest dev, IExtractSource data, IExtractSource? chunks, IStageTarget target, CancellationToken ct)
+        Manifest manifest, string expectedDigest, DevManifest dev, IExtractSource data, IExtractSource? chunks,
+        IStageTarget target, IClock clock, ChunkReference? chunkReference, CancellationToken ct)
     {
-        if (manifest.Digest != expectedDigest) throw new ExtractRefusal("stage.differentManifest", "The manifest is not the frozen one.");
-        if (manifest.DevDigest != dev.Digest()) throw new ExtractRefusal("stage.differentDevManifest", "The dev manifest changed since inventory.");
-        if (manifest.Blocked) throw new ExtractRefusal("stage.blocked", "The manifest has unresolved errors.");
+        if (manifest.Digest != expectedDigest || manifest.Recompute() != expectedDigest)
+            throw new ExtractRefusal("stage.differentManifest", "The manifest is not the frozen one.");
+        if (manifest.DevDigest != dev.Digest() || manifest.Generation != dev.SourceGeneration)
+            throw new ExtractRefusal("stage.differentDevManifest", "The dev manifest changed since inventory.");
         Inventory.ValidateManifest(dev, data, chunks);
+        if (manifest.Blocked) throw new ExtractRefusal("stage.blocked", "The manifest has unresolved errors.");
+
+        var budget = new Budget(clock, dev.Caps.TimeSeconds);
+        var reader = Inventory.CheckedReader(data, chunks, budget);
+        var again = await Verifier.VerifyAsync(manifest.Entries, reader, chunkReference, dev.AllowedScopes, ct);
+        if (again.Any(f => f.IsError)) throw new ExtractRefusal("stage.blocked", "Verification at stage time found errors.");
+
         int copied = 0, present = 0;
         foreach (var entry in manifest.Entries)
         {
-            var source = entry.Source == "chunks" ? chunks! : data;
-            var read = await source.ReadAsync(entry.Key, ct) ?? throw new ExtractRefusal("stage.vanished", $"'{entry.Key}' is gone.");
-            if (read.Info.ETag != entry.ETag || Hashing.Sha256(read.Bytes) != entry.Digest)
-                throw new ExtractRefusal("stage.drift", $"'{entry.Key}' differs from the frozen manifest.");
+            budget.Check();
+            var read = await reader(entry, ct) ?? throw new ExtractRefusal("stage.drift", $"'{entry.Key}' is gone.");
             var key = $"objects/{entry.Digest}";
             if (await target.TryCreateAsync(key, read.Bytes, ct)) copied++;
             else
@@ -41,14 +58,13 @@ public static class Stager
                 present++;
             }
         }
-        // Verify pass: everything staged reads back with the manifest digest.
         foreach (var entry in manifest.Entries)
         {
+            budget.Check();
             var staged = await target.ReadAsync($"objects/{entry.Digest}", ct);
             if (staged is null || Hashing.Sha256(staged) != entry.Digest)
                 throw new ExtractRefusal("stage.verifyFailed", $"Staged copy of '{entry.Key}' does not match.");
         }
-        var covered = dev.PrefixAllowlist.Count >= Keys.Roots.Length;
-        return new StageResult(copied, present, covered);
+        return new StageResult(copied, present, CoversWholeNamespace(dev));
     }
 }

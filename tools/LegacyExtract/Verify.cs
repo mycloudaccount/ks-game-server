@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using KingdomStack.World;
 
 namespace LegacyExtract;
@@ -7,9 +8,11 @@ namespace LegacyExtract;
 public delegate byte[]? ChunkReference(string version, string scene, int cx);
 
 /// <summary>Semantic checks over the frozen inventory. Errors block staging; info is recorded for review.</summary>
-public static class Verifier
+public static partial class Verifier
 {
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
+
+    [GeneratedRegex("/users/([^/]+)/")] private static partial Regex UserPath();
 
     public static async Task<List<Finding>> VerifyAsync(
         IReadOnlyList<Entry> entries,
@@ -34,50 +37,61 @@ public static class Verifier
             Info("upload.classified", e.Key, "Arbitrary upload, tracked separately from saves.");
 
         foreach (var e in entries.Where(e => e.Kind == Kind.Save))
-            await VerifySave(e, await Bytes(e), Error, Info);
+            VerifySave(e, await Bytes(e), Error, Info);
 
         foreach (var group in entries.Where(e => e.Kind is Kind.StampPart or Kind.CharacterPart).GroupBy(e => (e.Kind, e.Scope, e.Id)))
-            await VerifyBundle(group.ToList(), Bytes, entries, Error, Info);
+            await VerifyBundle(group.ToList(), Bytes, Error, Info);
 
         await VerifyWorlds(entries, Bytes, Error, Info);
-        await VerifyChunks(entries, Bytes, chunkReference, Error);
+        await VerifyChunks(entries, chunkReference, Error);
         return findings;
     }
 
-    private static Task VerifySave(Entry e, byte[]? bytes, Action<string, string, string> error, Action<string, string, string> info)
+    private static string? Meta(Entry e, string name) =>
+        e.Metadata.FirstOrDefault(p => string.Equals(p.Key, name, StringComparison.OrdinalIgnoreCase)).Value;
+
+    private static void VerifySave(Entry e, byte[]? bytes, Action<string, string, string> error, Action<string, string, string> info)
     {
-        if (bytes is null) { error("save.unreadable", e.Key, "Bytes could not be read."); return Task.CompletedTask; }
+        if (bytes is null) { error("save.unreadable", e.Key, "Bytes could not be read."); return; }
         JsonElement root;
         try { root = JsonDocument.Parse(bytes).RootElement.Clone(); }
-        catch (JsonException) { error("save.unparseable", e.Key, "Not valid JSON."); return Task.CompletedTask; }
-        if (root.ValueKind != JsonValueKind.Object) { error("save.unsupported", e.Key, "A save must be a JSON object."); return Task.CompletedTask; }
+        catch (JsonException) { error("save.unparseable", e.Key, "Not valid JSON."); return; }
+        if (root.ValueKind != JsonValueKind.Object) { error("save.unsupported", e.Key, "A save must be a JSON object."); return; }
 
-        e.Metadata.TryGetValue("format", out var format);
+        // Same format rule as the API: the stored "format" metadata wins, otherwise document.schema == "ks.game".
+        var format = Meta(e, "format");
+        JsonElement doc = default;
+        var hasDoc = root.TryGetProperty("document", out doc) && doc.ValueKind == JsonValueKind.Object;
         var canonical = format is not null
             ? string.Equals(format, "canonical", StringComparison.OrdinalIgnoreCase)
-            : root.TryGetProperty("document", out var doc0) && doc0.ValueKind == JsonValueKind.Object
-              && doc0.TryGetProperty("schema", out var schema0) && schema0.ValueKind == JsonValueKind.String && schema0.GetString() == "ks.game";
+            : hasDoc && Str(doc, "schema") == "ks.game";
         if (format is not null && !canonical && !string.Equals(format, "legacy", StringComparison.OrdinalIgnoreCase))
         {
             error("save.unsupported", e.Key, $"Unknown stored format '{format}'.");
-            return Task.CompletedTask;
+            return;
         }
 
         var pathId = Keys.NormalizeId(e.Id!);
-        JsonElement scopeHolder = root;
+        if (Meta(e, "gameid") is { } metaGameId && Keys.NormalizeId(metaGameId) != pathId)
+            error("save.metadataMismatch", e.Key, "The gameid metadata does not match the key.");
+
         if (canonical)
         {
-            if (!root.TryGetProperty("document", out var doc) || doc.ValueKind != JsonValueKind.Object
-                || Str(doc, "schema") != "ks.game" || !doc.TryGetProperty("version", out var ver)
+            if (!hasDoc || Str(doc, "schema") != "ks.game" || !doc.TryGetProperty("version", out var ver)
                 || ver.ValueKind != JsonValueKind.Number || !ver.TryGetInt32(out var v) || v <= 0
                 || string.IsNullOrWhiteSpace(Str(doc, "id")) || string.IsNullOrWhiteSpace(Str(doc, "name")))
             {
                 error("save.unsupported", e.Key, "Canonical save is missing schema, version, id or name.");
-                return Task.CompletedTask;
+                return;
             }
             if (Keys.NormalizeId(Str(doc, "id")!) != pathId)
                 error("save.idMismatch", e.Key, "The embedded document id does not match the key.");
-            scopeHolder = doc;
+            if (Meta(e, "schema") is { } metaSchema && metaSchema != "ks.game")
+                error("save.metadataMismatch", e.Key, "The schema metadata is not ks.game.");
+            if (Meta(e, "schemaversion") is { } metaVersion && metaVersion != v.ToString())
+                error("save.metadataMismatch", e.Key, "The schemaversion metadata does not match the document version.");
+            if (Meta(e, "name") is { } metaName && metaName != Str(doc, "name"))
+                error("save.metadataMismatch", e.Key, "The name metadata does not match the document name.");
         }
         else if (Str(root, "id") is { } legacyId)
         {
@@ -87,25 +101,26 @@ public static class Verifier
         {
             info("save.noEmbeddedId", e.Key, "Legacy save with no embedded id. Path is the only identity evidence.");
         }
-        foreach (var name in new[] { "ownerKey", "owner", "scope" })
-        {
-            if (Str(scopeHolder, name) is { } owner && owner != e.Scope)
-                error("save.ownerMismatch", e.Key, $"Embedded {name} differs from the key's scope.");
-        }
-        return Task.CompletedTask;
+
+        // Owner evidence is checked at the root and inside the document.
+        foreach (var holder in hasDoc ? new[] { root, doc } : new[] { root })
+            foreach (var name in new[] { "ownerKey", "owner", "scope" })
+                if (Str(holder, name) is { } owner && owner != e.Scope)
+                    error("save.ownerMismatch", e.Key, $"Embedded {name} differs from the key's scope.");
     }
 
     private static async Task VerifyBundle(
-        List<Entry> parts, Func<Entry, Task<byte[]?>> bytes, IReadOnlyList<Entry> all,
+        List<Entry> parts, Func<Entry, Task<byte[]?>> bytes,
         Action<string, string, string> error, Action<string, string, string> info)
     {
         var first = parts[0];
         var isStamp = first.Kind == Kind.StampPart;
         var present = parts.Select(p => p.Part!).ToHashSet();
         var label = $"{(isStamp ? "stack-stamp" : "character")} {first.Scope}/{first.Id}";
-        var requiredSidecar = isStamp ? "preview.png" : "thumbnail.png";
+        var sidecar = isStamp ? "preview.png" : "thumbnail.png";
+        var flag = isStamp ? "hasPreview" : "hasThumbnail";
         if (!present.Contains("definition.json")) error("bundle.partial", first.Key, $"{label} has no definition.json.");
-        if (!present.Contains(requiredSidecar)) error("bundle.partial", first.Key, $"{label} has no {requiredSidecar}.");
+        if (!present.Contains(sidecar)) error("bundle.partial", first.Key, $"{label} has no {sidecar}.");
         if (!isStamp && present.Contains("sprites.png") != present.Contains("sprites.json"))
             error("bundle.partial", first.Key, $"{label} has only one of sprites.png and sprites.json.");
         if (!isStamp && !present.Contains("sprites.png")) info("bundle.absence", first.Key, $"{label} has no sprites, recorded as absent.");
@@ -114,31 +129,35 @@ public static class Verifier
         if (definition is null || await bytes(definition) is not { } body) return;
         JsonElement root;
         try { root = JsonDocument.Parse(body).RootElement.Clone(); }
-        catch (JsonException) { error("bundle.unparseable", definition.Key, "definition.json is not valid JSON."); return; }
-        if (root.ValueKind == JsonValueKind.Object)
+        catch (JsonException) { error("bundle.malformed", definition.Key, "definition.json is not valid JSON."); return; }
+
+        // Shape the API's stored document readers need: id, name, schemaVersion, version, hasPreview/hasThumbnail, definition.
+        if (root.ValueKind != JsonValueKind.Object || Str(root, "id") is not { } id || string.IsNullOrWhiteSpace(Str(root, "name"))
+            || !Has(root, "schemaVersion", JsonValueKind.Number) || !Has(root, "version", JsonValueKind.Number)
+            || !Has(root, flag, JsonValueKind.True, JsonValueKind.False) || !Has(root, "definition", JsonValueKind.Object))
         {
-            if (Str(root, "id") is { } id && Keys.NormalizeId(id) != Keys.NormalizeId(first.Id!))
-                error("bundle.idMismatch", definition.Key, "The embedded id does not match the folder.");
-            foreach (var name in new[] { "ownerKey", "owner", "scope" })
-                if (Str(root, name) is { } owner && owner != first.Scope)
-                    error("bundle.crossOwner", definition.Key, $"Embedded {name} differs from the key's scope.");
+            error("bundle.malformed", definition.Key, $"definition.json is missing id, name, schemaVersion, version, {flag} or definition.");
+            return;
         }
-        var scopes = all.Where(e => e.Scope is not null).Select(e => e.Scope!).Distinct(StringComparer.Ordinal).ToList();
+        if (Keys.NormalizeId(id) != Keys.NormalizeId(first.Id!)) error("bundle.idMismatch", definition.Key, "The embedded id does not match the folder.");
+        if (Flag(root, flag) && !present.Contains(sidecar)) error("bundle.sidecarMissing", definition.Key, $"{flag} is true but {sidecar} is absent.");
+        if (!Flag(root, flag) && present.Contains(sidecar)) error("bundle.sidecarUnexpected", definition.Key, $"{flag} is false but {sidecar} exists.");
+        foreach (var name in new[] { "ownerKey", "owner", "scope" })
+            if (Str(root, name) is { } owner && owner != first.Scope)
+                error("bundle.crossOwner", definition.Key, $"Embedded {name} differs from the key's scope.");
+
+        // Any reference into another owner's tree is a cross-owner reference, whether or not that owner was scanned.
         foreach (var text in Strings(root))
-        {
-            foreach (var other in scopes.Where(s => s != first.Scope))
-            {
-                if (text.Contains($"/users/{other}/", StringComparison.Ordinal))
+            foreach (Match match in UserPath().Matches(text))
+                if (match.Groups[1].Value != first.Scope)
                     error("bundle.crossOwner", definition.Key, "The definition references another owner's assets.");
-            }
-        }
     }
 
     private static async Task VerifyWorlds(
         IReadOnlyList<Entry> entries, Func<Entry, Task<byte[]?>> bytes,
         Action<string, string, string> error, Action<string, string, string> info)
     {
-        var versions = new HashSet<string>(StringComparer.Ordinal);
+        var versions = new Dictionary<string, WorldDefinition>(StringComparer.Ordinal);
         foreach (var e in entries.Where(e => e.Kind == Kind.WorldVersion))
         {
             WorldDefinition? world = null;
@@ -146,7 +165,7 @@ public static class Verifier
             catch (JsonException) { }
             if (world is null) { error("world.versionUnparseable", e.Key, "Not a readable world definition."); continue; }
             if (world.VersionHash != e.Id) { error("world.hashMismatch", e.Key, "The stored definition does not hash to its version name."); continue; }
-            versions.Add(e.Id!);
+            versions[e.Id!] = world;
         }
 
         var heads = new Dictionary<string, (Entry Entry, string Owner, string Game, string Version)>(StringComparer.Ordinal);
@@ -157,8 +176,19 @@ public static class Verifier
                 || Str(record.Value, "gameId") is not { } game || Str(record.Value, "version") is not { } version)
             { error("world.headUnreadable", e.Key, "Published record is missing worldId, ownerKey, gameId or version."); continue; }
             if (worldId != e.Id) error("world.headIdMismatch", e.Key, "The published record's worldId does not match its key.");
-            if (!versions.Contains(version)) error("world.orphanHead", e.Key, "The head points at a version that is absent or invalid.");
             if (!Keys.IsScope(owner)) error("world.headOwnerInvalid", e.Key, "ownerKey is not a normalized scope.");
+            if (!versions.TryGetValue(version, out var definition))
+                error("world.orphanHead", e.Key, "The head points at a version that is absent or invalid.");
+            else
+            {
+                // A valid hash for a different world must not pass: the definition has to be this world.
+                if (definition.Id != worldId)
+                    error("world.headWorldMismatch", e.Key, "The head names one world but its version holds another.");
+                if (Str(record.Value, "name") is { } name && name != definition.Name
+                    || record.Value.TryGetProperty("sceneCount", out var count) && (!count.TryGetInt32(out var n) || n != definition.Scenes.Count)
+                    || Str(record.Value, "startingScene") is { } start && start != definition.StartingScene)
+                    error("world.headEvidenceMismatch", e.Key, "The head's name, scene count or starting scene differs from its definition.");
+            }
             heads[worldId] = (e, owner, game, version);
         }
 
@@ -171,7 +201,7 @@ public static class Verifier
             linked.Add(worldId);
             if (!heads.TryGetValue(worldId, out var head))
                 info("world.unpublishedLink", e.Key, "The link has no published head. Kept as an unpublished link.");
-            else if (head.Owner != e.Scope || head.Game != e.Id)
+            else if (head.Owner != e.Scope || Keys.NormalizeId(head.Game) != Keys.NormalizeId(e.Id!))
                 error("world.linkAmbiguous", e.Key, "The link and the published head disagree on owner or game.");
         }
         foreach (var head in heads.Values.Where(h => !linked.Contains(h.Entry.Id!)))
@@ -181,8 +211,7 @@ public static class Verifier
             info("world.historicalVersion", e.Key, "Not a current head. Preserved as history, not made a head.");
     }
 
-    private static async Task VerifyChunks(
-        IReadOnlyList<Entry> entries, Func<Entry, Task<byte[]?>> bytes, ChunkReference? reference, Action<string, string, string> error)
+    private static Task VerifyChunks(IReadOnlyList<Entry> entries, ChunkReference? reference, Action<string, string, string> error)
     {
         var known = entries.Where(e => e.Kind == Kind.WorldVersion).Select(e => e.Id!).ToHashSet(StringComparer.Ordinal);
         foreach (var e in entries.Where(e => e.Kind == Kind.Chunk))
@@ -196,6 +225,7 @@ public static class Verifier
             else if (e.ContentType is not null && !e.ContentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
                 error("chunk.contentType", e.Key, "Unexpected content type.");
         }
+        return Task.CompletedTask;
     }
 
     private static JsonElement? Parse(byte[]? bytes)
@@ -211,6 +241,16 @@ public static class Verifier
             if (string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String) return p.Value.GetString();
         return null;
     }
+
+    private static bool Has(JsonElement element, string name, params JsonValueKind[] kinds)
+    {
+        foreach (var p in element.EnumerateObject())
+            if (string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)) return kinds.Contains(p.Value.ValueKind);
+        return false;
+    }
+
+    private static bool Flag(JsonElement element, string name) =>
+        element.EnumerateObject().Any(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.True);
 
     private static IEnumerable<string> Strings(JsonElement e)
     {

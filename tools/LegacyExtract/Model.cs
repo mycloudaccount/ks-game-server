@@ -22,7 +22,8 @@ public sealed record DevManifest(
     string SourceGeneration,
     Caps Caps,
     IReadOnlyList<string>? AllowedScopes = null,
-    bool SignedOff = false)
+    bool SignedOff = false,
+    bool FullNamespaceReconciliation = false)
 {
     public string Digest() => Hashing.Sha256(JsonSerializer.SerializeToUtf8Bytes(this));
 }
@@ -69,11 +70,49 @@ public sealed record Manifest(
     string Digest)
 {
     public bool Blocked => Findings.Any(f => f.IsError);
-    public static string ComputeDigest(IEnumerable<Entry> entries) =>
-        Hashing.Sha256(JsonSerializer.SerializeToUtf8Bytes(entries.OrderBy(e => e.Source, StringComparer.Ordinal).ThenBy(e => e.Key, StringComparer.Ordinal)));
+    /// <summary>Digest over generation, dev manifest, sorted entries and sorted findings, so none can change unnoticed.</summary>
+    public static string ComputeDigest(string generation, string devDigest, IEnumerable<Entry> entries, IEnumerable<Finding> findings) =>
+        Hashing.Sha256(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            generation,
+            devDigest,
+            entries = entries.OrderBy(e => e.Source, StringComparer.Ordinal).ThenBy(e => e.Key, StringComparer.Ordinal).ToList(),
+            findings = SortFindings(findings),
+        }));
+
+    public static List<Finding> SortFindings(IEnumerable<Finding> findings) =>
+        findings.OrderBy(f => f.Code, StringComparer.Ordinal).ThenBy(f => f.Key, StringComparer.Ordinal).ThenBy(f => f.Message, StringComparer.Ordinal).ToList();
+
+    public string Recompute() => ComputeDigest(Generation, DevDigest, Entries, Findings);
 }
 
 public interface IClock { TimeSpan Elapsed { get; } }
+
+/// <summary>One end-to-end time budget shared by listing, second pass, verification and staging.</summary>
+public sealed class Budget(IClock clock, int capSeconds, double usedSeconds = 0)
+{
+    private readonly TimeSpan _start = clock.Elapsed;
+    public double Used => usedSeconds + (clock.Elapsed - _start).TotalSeconds;
+    public void Check()
+    {
+        if (Used > capSeconds) throw new ExtractRefusal("caps.time", "The time cap was exceeded.");
+    }
+}
+
+public static class EntryChecks
+{
+    /// <summary>Why a re-read differs from the frozen entry, or null. Covers size, ETag/version, bytes, type and metadata.</summary>
+    public static string? Mismatch(this Entry entry, ObjectData data)
+    {
+        if (data.Info.Key != entry.Key) return "key";
+        if (data.Info.ETag != entry.ETag || data.Info.VersionId != entry.VersionId) return "ETag or version";
+        if (data.Bytes.LongLength != entry.Size) return "size";
+        if (Hashing.Sha256(data.Bytes) != entry.Digest) return "bytes";
+        if (data.ContentType != entry.ContentType) return "content type";
+        if (data.Metadata.Count != entry.Metadata.Count || data.Metadata.Any(p => !entry.Metadata.TryGetValue(p.Key, out var v) || v != p.Value)) return "metadata";
+        return null;
+    }
+}
 
 public static class Hashing
 {

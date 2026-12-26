@@ -38,4 +38,6 @@ Informational: uploads, recorded sprite absence, unpublished game links, histori
 
 - Embedded owner evidence is checked only in `ownerKey`, `owner` or `scope` fields when present.
 - Chunk comparison needs a `ChunkReference` that regenerates expected bytes. The real generator is not wired in, so against real data every chunk currently stops the run until one is supplied.
-- `NamespaceReady` is true only when all five approved roots are in the manifest. Complete reconciliation of the live namespace is still a separate gate.
+- `NamespaceReady` is true only for the five exact approved roots, no scope restriction and `FullNamespaceReconciliation = true` in the signed-off manifest. It describes staging input only and is never an activation or cutover claim. Overlapping prefixes are refused.
+- Every listed row (classified or not) spends the object and byte caps. One time budget covers listing, the second pass, semantic verification, staging and resume. Re-reads must match size, ETag/version, bytes, content type and metadata.
+- Stage recomputes the digest over generation, dev manifest, entries and findings, re-runs verification against the source, and never trusts caller-supplied findings.

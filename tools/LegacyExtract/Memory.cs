@@ -11,6 +11,7 @@ public sealed class MemorySource(Identity identity) : IExtractSource
     public Identity Identity => identity;
     /// <summary>Called with the 1-based list call count before each list. Lets a check change the bucket between pages.</summary>
     public Action<int>? OnList { get; set; }
+    public Action<string>? OnRead { get; set; }
     public bool LoopCursor { get; set; }
     public bool ReverseOrder { get; set; }
     public int ListCalls { get; private set; }
@@ -23,6 +24,14 @@ public sealed class MemorySource(Identity identity) : IExtractSource
 
     public MemorySource Put(string key, string text, string? type = "application/json", Dictionary<string, string>? meta = null) =>
         Put(key, Encoding.UTF8.GetBytes(text), type, meta);
+
+    /// <summary>Changes metadata only. Bytes and ETag stay the same, like a metadata-only drift.</summary>
+    public MemorySource SetMetadata(string key, Dictionary<string, string> meta)
+    {
+        var o = _objects[key];
+        _objects[key] = (o.Bytes, o.ETag, o.Version, o.Type, meta);
+        return this;
+    }
 
     public MemorySource Remove(string key) { _objects.Remove(key); return this; }
     public bool Has(string key) => _objects.ContainsKey(key);
@@ -43,6 +52,7 @@ public sealed class MemorySource(Identity identity) : IExtractSource
 
     public Task<ObjectData?> ReadAsync(string key, CancellationToken ct)
     {
+        OnRead?.Invoke(key);
         if (!_objects.TryGetValue(key, out var o)) return Task.FromResult<ObjectData?>(null);
         var info = new ObjectInfo(key, o.Bytes.LongLength, o.ETag, o.Version);
         return Task.FromResult<ObjectData?>(new ObjectData(info, o.Bytes, o.Type, o.Meta));

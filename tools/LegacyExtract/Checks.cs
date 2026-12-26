@@ -24,6 +24,10 @@ public static class Checks
         await DriftAndResume();
         await Staging();
         await ManifestGate();
+        await NamespaceCoverage();
+        await BudgetsAndUnknownRows();
+        await StageDoesNotTrustCaller();
+        await IdentityJoins();
         Console.WriteLine($"ALL PASS ({_passed})");
         return 0;
     }
@@ -43,7 +47,7 @@ public static class Checks
     private static DevManifest Dev(Caps? caps = null, string[]? prefixes = null) => new(
         "111111111111", "us-east-1", "fake-data", "fake-chunks",
         prefixes ?? [Keys.SavesRoot, Keys.StampsRoot, Keys.CharactersRoot, Keys.WorldsRoot, Keys.ChunksRoot],
-        "gen-1", caps ?? new Caps(), null, SignedOff: true);
+        "gen-1", caps ?? new Caps(), null, SignedOff: true, FullNamespaceReconciliation: true);
 
     private static (MemorySource Data, MemorySource Chunks, WorldDefinition World) Fixture()
     {
@@ -55,9 +59,9 @@ public static class Checks
                 meta: new() { ["format"] = "canonical", ["name"] = "Quest" })
             .Put("user-games/games/users/alice/saves/old.json", """{"id":"old","title":"Old"}""", meta: new() { ["format"] = "legacy" })
             .Put("user-games/games/users/alice/saves/notes/readme.txt", "hi", "text/plain")
-            .Put("game-assets/stacks/users/alice/stack-stamps/s1/definition.json", """{"id":"s1"}""")
+            .Put("game-assets/stacks/users/alice/stack-stamps/s1/definition.json", StampDef("s1", "alice"))
             .Put("game-assets/stacks/users/alice/stack-stamps/s1/preview.png", [1, 2, 3], "image/png")
-            .Put("game-assets/characters/users/alice/characters/c1/definition.json", """{"id":"c1"}""")
+            .Put("game-assets/characters/users/alice/characters/c1/definition.json", CharDef("c1"))
             .Put("game-assets/characters/users/alice/characters/c1/thumbnail.png", [4, 5], "image/png")
             .Put("game-assets/characters/users/alice/characters/c1/sprites.png", [6], "image/png")
             .Put("game-assets/characters/users/alice/characters/c1/sprites.json", "{}")
@@ -67,6 +71,13 @@ public static class Checks
         chunks.Put($"chunks/{v}/valley/0.json", ChunkBytes(v, "valley", 0));
         return (data, chunks, world);
     }
+
+    private static string StampDef(string id, string scope, string? icon = null, bool hasPreview = true) =>
+        "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"schemaVersion\":1,\"version\":1,\"hasPreview\":" + (hasPreview ? "true" : "false")
+        + ",\"definition\":{\"scope\":\"" + scope + "\"" + (icon is null ? "" : ",\"icon\":\"" + icon + "\"") + "}}";
+
+    private static string CharDef(string id, bool hasThumbnail = true) =>
+        "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"schemaVersion\":1,\"version\":1,\"hasThumbnail\":" + (hasThumbnail ? "true" : "false") + ",\"definition\":{}}";
 
     private static byte[] ChunkBytes(string version, string scene, int cx) => Encoding.UTF8.GetBytes($"{{\"v\":\"{version}\",\"s\":\"{scene}\",\"x\":{cx}}}");
     private static readonly ChunkReference Reference = ChunkBytes;
@@ -143,7 +154,7 @@ public static class Checks
         Require(!m.Blocked && Has(m, "bundle.absence", false), "no sprites is explicit absence");
 
         (data, chunks, _) = Fixture();
-        data.Put("game-assets/stacks/users/alice/stack-stamps/s1/definition.json", """{"id":"s1","icon":"/users/bob/stack-stamps/x/preview.png"}""");
+        data.Put("game-assets/stacks/users/alice/stack-stamps/s1/definition.json", StampDef("s1", "alice", "/users/bob/stack-stamps/x/preview.png"));
         data.Put("user-games/games/users/bob/saves/b.json", """{"id":"b"}""");
         Require(Has(await Run(data, chunks), "bundle.crossOwner"), "cross-owner reference");
         Pass("bundles: partial pairs, half sprite sets, recorded absence, cross-owner references");
@@ -295,29 +306,29 @@ public static class Checks
         var dev = Dev();
         var manifest = await Run(data, chunks, dev);
         var target = new MemoryTarget();
-        var first = await Stager.StageAsync(manifest, manifest.Digest, dev, data, chunks, target, default);
+        var first = await Stager.StageAsync(manifest, manifest.Digest, dev, data, chunks, target, new FakeClock(), Reference, default);
         Require(first.Copied == manifest.Entries.Count && first.NamespaceReady, "all copied");
-        var again = await Stager.StageAsync(manifest, manifest.Digest, dev, data, chunks, target, default);
+        var again = await Stager.StageAsync(manifest, manifest.Digest, dev, data, chunks, target, new FakeClock(), Reference, default);
         Require(again.Copied == 0 && again.AlreadyPresent == manifest.Entries.Count, "idempotent by digest");
 
         var corrupt = new MemoryTarget();
         corrupt.Objects[$"objects/{manifest.Entries[0].Digest}"] = [9, 9, 9];
-        await Refuses("stage.duplicateMismatch", () => Stager.StageAsync(manifest, manifest.Digest, dev, data, chunks, corrupt, default));
+        await Refuses("stage.duplicateMismatch", () => Stager.StageAsync(manifest, manifest.Digest, dev, data, chunks, corrupt, new FakeClock(), Reference, default));
 
-        await Refuses("stage.differentManifest", () => Stager.StageAsync(manifest, "nope", dev, data, chunks, new MemoryTarget(), default));
+        await Refuses("stage.differentManifest", () => Stager.StageAsync(manifest, "nope", dev, data, chunks, new MemoryTarget(), new FakeClock(), Reference, default));
 
         var subsetDev = Dev(prefixes: [Keys.SavesRoot]);
         var subset = await Run(data, chunks, subsetDev);
-        var sub = await Stager.StageAsync(subset, subset.Digest, subsetDev, data, chunks, new MemoryTarget(), default);
+        var sub = await Stager.StageAsync(subset, subset.Digest, subsetDev, data, chunks, new MemoryTarget(), new FakeClock(), Reference, default);
         Require(!sub.NamespaceReady, "a disposable subset never marks the namespace ready");
 
         data.Put("user-games/games/users/alice/saves/old.json", """{"id":"old","edited":true}""");
-        await Refuses("stage.drift", () => Stager.StageAsync(manifest, manifest.Digest, dev, data, chunks, new MemoryTarget(), default));
+        await Refuses("drift.verify", () => Stager.StageAsync(manifest, manifest.Digest, dev, data, chunks, new MemoryTarget(), new FakeClock(), Reference, default));
 
         var (bad, badChunks, _) = Fixture();
         bad.Put("user-games/games/users/alice/saves/bad.json", "{x");
         var blocked = await Run(bad, badChunks, dev);
-        await Refuses("stage.blocked", () => Stager.StageAsync(blocked, blocked.Digest, dev, bad, badChunks, new MemoryTarget(), default));
+        await Refuses("stage.blocked", () => Stager.StageAsync(blocked, blocked.Digest, dev, bad, badChunks, new MemoryTarget(), new FakeClock(), Reference, default));
         Pass("staging: copy by digest, idempotent rerun, byte-verified duplicates, frozen-manifest and drift refusals, subset never namespace-ready");
     }
 
@@ -340,5 +351,148 @@ public static class Checks
         Require(typeof(IExtractSource).GetMethods().All(m => !m.Name.Contains("Put") && !m.Name.Contains("Delete") && !m.Name.Contains("Write")), "the source interface has no write operations");
         Pass("manifest gate: unsigned, incomplete, bad prefixes, account/region/bucket mismatch refused; source interface is read-only");
     }
-}
 
+    private static async Task NamespaceCoverage()
+    {
+        var (data, chunks, _) = Fixture();
+        async Task<StageResult> Stage(DevManifest dev)
+        {
+            var m = await Run(data, chunks, dev);
+            return await Stager.StageAsync(m, m.Digest, dev, data, chunks, new MemoryTarget(), new FakeClock(), Reference, default);
+        }
+
+        var fiveChildren = Dev(prefixes: ["user-games/games/users/alice/saves/", "game-assets/stacks/users/alice/", "game-assets/characters/users/alice/", "worlds/published/", "worlds/versions/"]);
+        Require(fiveChildren.PrefixAllowlist.Count == Keys.Roots.Length, "counterexample has five prefixes");
+        Require(!(await Stage(fiveChildren)).NamespaceReady, "five child prefixes are not whole-namespace coverage");
+        Require((await Stage(Dev())).NamespaceReady, "five exact roots, all scopes, explicit reconciliation is ready");
+        Require(!(await Stage(Dev() with { AllowedScopes = ["alice"] })).NamespaceReady, "a scope restriction is staging-only");
+        Require(!(await Stage(Dev() with { FullNamespaceReconciliation = false })).NamespaceReady, "without the explicit reconciliation flag it is staging-only");
+        await Refuses("manifest.overlappingPrefix", () => Run(data, chunks, Dev(prefixes: [Keys.WorldsRoot, "worlds/published/"])));
+        await Refuses("manifest.overlappingPrefix", () => Run(data, chunks, Dev(prefixes: ["worlds/published/", Keys.WorldsRoot])));
+        Pass("namespace coverage: five child prefixes, scope restrictions and a missing reconciliation flag stay staging-only; overlapping prefixes refused");
+    }
+
+    private static async Task BudgetsAndUnknownRows()
+    {
+        var empty = new MemorySource(ChunkId);
+        var dev = Dev(prefixes: [Keys.SavesRoot]);
+
+        var unknown = new MemorySource(DataId);
+        for (var i = 0; i < 10; i++) unknown.Put($"user-games/games/users/a/saves//x{i}", "x");
+        await Refuses("caps.objects", () => Run(unknown, empty, Dev(new Caps(Objects: 5), [Keys.SavesRoot])));
+        await Refuses("caps.bytes", () => Run(unknown, empty, Dev(new Caps(Bytes: 5), [Keys.SavesRoot])));
+
+        MemorySource Live()
+        {
+            var s = new MemorySource(DataId);
+            for (var i = 0; i < 10; i++) s.Put($"user-games/games/users/a/saves/g{i:000}.json", $$"""{"id":"g{{i:000}}"}""");
+            return s;
+        }
+
+        var appears = Live();
+        appears.OnList = n => { if (n == 2) appears.Put("user-games/games/users/a/saves//late", "x"); };
+        await Refuses("drift.secondPass", () => Run(appears, empty, dev));
+
+        var changes = Live();
+        changes.Put("user-games/games/users/a/saves//odd", "x");
+        changes.OnList = n => { if (n == 2) changes.Put("user-games/games/users/a/saves//odd", "xyz"); };
+        await Refuses("drift.secondPass", () => Run(changes, empty, dev));
+
+        var metadata = Live();
+        metadata.OnList = n => { if (n == 2) metadata.SetMetadata("user-games/games/users/a/saves/g003.json", new() { ["format"] = "legacy" }); };
+        await Refuses("drift.secondPass", () => Run(metadata, empty, dev));
+
+        var clock = new FakeClock();
+        var slow = Live();
+        slow.OnList = n => { if (n == 2) clock.Elapsed = TimeSpan.FromMinutes(11); };
+        await Refuses("caps.time", () => Run(slow, empty, dev, clock: clock));
+
+        var verifying = Live();
+        var verifyClock = new FakeClock();
+        var reads = 0;
+        verifying.OnRead = _ => { if (++reads == 21) verifyClock.Elapsed = TimeSpan.FromMinutes(11); };
+        await Refuses("caps.time", () => Run(verifying, empty, dev, clock: verifyClock));
+
+        var resumeClock = new FakeClock();
+        var big = new MemorySource(DataId);
+        for (var i = 0; i < 200; i++) big.Put($"user-games/games/users/a/saves/g{i:000}.json", $$"""{"id":"g{{i:000}}"}""");
+        var resuming = false;
+        big.OnList = _ => { if (resuming) resumeClock.Elapsed = TimeSpan.FromMinutes(11); };
+        var store = new MemoryProgressStore();
+        try { await Run(big, empty, dev, store, resumeClock, stop: 1); } catch (OperationCanceledException) { }
+        resuming = true;
+        await Refuses("caps.time", () => Run(big, empty, dev, store, resumeClock));
+        Pass("budgets: unclassifiable rows spend caps; a new or changed unknown key, metadata-only drift and timeouts in the second pass, verification and last-page resume are refused");
+    }
+
+    private static async Task StageDoesNotTrustCaller()
+    {
+        var (bad, badChunks, _) = Fixture();
+        bad.Put("user-games/games/users/alice/saves/bad.json", "{x");
+        var dev = Dev();
+        var blocked = await Run(bad, badChunks, dev);
+        Require(blocked.Blocked, "setup: blocked");
+
+        var stripped = blocked with { Findings = [] };
+        await Refuses("stage.differentManifest", () => Stager.StageAsync(stripped, blocked.Digest, dev, bad, badChunks, new MemoryTarget(), new FakeClock(), Reference, default));
+        var recomputed = stripped with { Digest = stripped.Recompute() };
+        await Refuses("stage.differentManifest", () => Stager.StageAsync(recomputed, blocked.Digest, dev, bad, badChunks, new MemoryTarget(), new FakeClock(), Reference, default));
+        await Refuses("stage.blocked", () => Stager.StageAsync(recomputed, recomputed.Digest, dev, bad, badChunks, new MemoryTarget(), new FakeClock(), Reference, default));
+
+        var (data, chunks, _) = Fixture();
+        var good = await Run(data, chunks, dev);
+        var fewer = good with { Entries = good.Entries.Skip(1).ToList() };
+        fewer = fewer with { Digest = fewer.Recompute() };
+        await Refuses("stage.differentManifest", () => Stager.StageAsync(fewer, good.Digest, dev, data, chunks, new MemoryTarget(), new FakeClock(), Reference, default));
+
+        data.SetMetadata("user-games/games/users/alice/saves/old.json", new() { ["format"] = "canonical" });
+        await Refuses("drift.verify", () => Stager.StageAsync(good, good.Digest, dev, data, chunks, new MemoryTarget(), new FakeClock(), Reference, default));
+
+        var (slow, slowChunks, _) = Fixture();
+        var m = await Run(slow, slowChunks, dev);
+        var clock = new FakeClock();
+        slow.OnRead = _ => clock.Elapsed = TimeSpan.FromMinutes(11);
+        await Refuses("caps.time", () => Stager.StageAsync(m, m.Digest, dev, slow, slowChunks, new MemoryTarget(), clock, Reference, default));
+        Pass("stage trusts nothing from the caller: stripped or recomputed findings, dropped entries, metadata drift and a stage-time timeout are refused");
+    }
+
+    private static async Task IdentityJoins()
+    {
+        var (data, chunks, world) = Fixture();
+        var other = world with { Id = "other-world", Name = "Other" };
+        data.Put($"worlds/versions/{other.VersionHash}.json", JsonSerializer.SerializeToUtf8Bytes(other, Web));
+        data.Put($"worlds/published/{world.Id}.json", $$"""{"worldId":"{{world.Id}}","ownerKey":"alice","gameId":"quest","version":"{{other.VersionHash}}"}""");
+        Require(Has(await Run(data, chunks), "world.headWorldMismatch"), "world A pointing at world B's valid hash");
+
+        (data, chunks, world) = Fixture();
+        data.Put($"worlds/published/{world.Id}.json", $$"""{"worldId":"{{world.Id}}","ownerKey":"alice","gameId":"quest","version":"{{world.VersionHash}}","sceneCount":99}""");
+        Require(Has(await Run(data, chunks), "world.headEvidenceMismatch"), "head evidence vs definition");
+
+        (data, chunks, _) = Fixture();
+        data.Put("user-games/games/users/alice/saves/quest.json", """{"document":{"schema":"ks.game","version":1,"id":"quest","name":"Quest"}}""",
+            meta: new() { ["format"] = "canonical", ["gameid"] = "other", ["schemaversion"] = "7", ["name"] = "Different" });
+        var m = await Run(data, chunks);
+        Require(m.Findings.Count(f => f.Code == "save.metadataMismatch") == 3, "gameid, schemaversion and name metadata");
+
+        (data, chunks, _) = Fixture();
+        data.Put("user-games/games/users/alice/saves/a.json", """{"document":{"schema":"ks.game","version":1,"id":"a","name":"A"},"ownerKey":"bob"}""", meta: new() { ["format"] = "canonical" });
+        data.Put("user-games/games/users/alice/saves/b.json", """{"document":{"schema":"ks.game","version":1,"id":"b","name":"B","owner":"bob"}}""", meta: new() { ["format"] = "canonical" });
+        m = await Run(data, chunks);
+        Require(m.Findings.Count(f => f.Code == "save.ownerMismatch") == 2, "owner evidence at root and in the document");
+
+        (data, chunks, _) = Fixture();
+        data.Put("game-assets/stacks/users/alice/stack-stamps/s1/definition.json", StampDef("s1", "alice", "/users/zed/stack-stamps/x/preview.png"));
+        Require(Has(await Run(data, chunks), "bundle.crossOwner"), "reference to an owner that was never scanned");
+
+        foreach (var bad in new[] { "[]", "{\"id\":\"s1\"}", StampDef("s1", "alice", hasPreview: false), StampDef("other", "alice"), "{" })
+        {
+            (data, chunks, _) = Fixture();
+            data.Put("game-assets/stacks/users/alice/stack-stamps/s1/definition.json", bad);
+            Require(await Run(data, chunks) is { Blocked: true }, "malformed stamp definition blocks: " + bad);
+        }
+        (data, chunks, _) = Fixture();
+        data.Put("game-assets/characters/users/alice/characters/c1/definition.json", CharDef("c1", hasThumbnail: false));
+        Require(Has(await Run(data, chunks), "bundle.sidecarUnexpected"), "thumbnail flag vs sidecar");
+        Pass("identity joins: world A cannot use world B's hash, head evidence, metadata, owner evidence at root and document, unscanned cross-owner references and malformed bundle definitions all block");
+    }
+}

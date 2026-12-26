@@ -22,6 +22,10 @@ public sealed class Progress
     public int Pages { get; set; }
     public int Restarts { get; set; }
     public double ElapsedSeconds { get; set; }
+    /// <summary>Every listed row counts toward the object cap, including unclassifiable ones.</summary>
+    public int Listed { get; set; }
+    /// <summary>Unclassifiable rows (key|size|etag|version). Re-checked on the second pass so a new one cannot hide.</summary>
+    public List<string> Unclassified { get; set; } = [];
 }
 
 public interface IProgressStore
@@ -73,6 +77,10 @@ public static class Inventory
         }
         if (dev.PrefixAllowlist.Distinct(StringComparer.Ordinal).Count() != dev.PrefixAllowlist.Count)
             throw new ExtractRefusal("manifest.duplicatePrefix", "Prefixes must be unique.");
+        foreach (var inner in dev.PrefixAllowlist)
+            foreach (var outer in dev.PrefixAllowlist)
+                if (inner != outer && inner.StartsWith(outer, StringComparison.Ordinal))
+                    throw new ExtractRefusal("manifest.overlappingPrefix", $"Prefix '{inner}' is inside '{outer}', so its rows would be listed twice.");
         if (dev.Caps.Heads <= 0 || dev.Caps.Objects <= 0 || dev.Caps.MetadataRows <= 0 || dev.Caps.Bytes <= 0 || dev.Caps.TimeSeconds <= 0)
             throw new ExtractRefusal("manifest.badCaps", "Every cap must be positive.");
         Match(dev.Account, dev.Region, dev.Bucket, data.Identity, "data");
@@ -99,10 +107,11 @@ public static class Inventory
         ValidateManifest(dev, data, chunks);
         var devDigest = dev.Digest();
         var progress = store.Load();
-        var started = clock.Elapsed;
+        Budget budget;
         if (progress is null)
         {
             progress = new Progress { DevDigest = devDigest, Generation = dev.SourceGeneration };
+            budget = new Budget(clock, dev.Caps.TimeSeconds);
             store.Save(progress);
         }
         else
@@ -111,12 +120,13 @@ public static class Inventory
                 throw new ExtractRefusal("resume.differentManifest", "Saved progress belongs to a different manifest.");
             progress.Restarts++;
             if (progress.Restarts > MaxRestarts) throw new ExtractRefusal("caps.restarts", "More than one restart in this run.");
+            budget = new Budget(clock, dev.Caps.TimeSeconds, progress.ElapsedSeconds);
             await RecheckLastPageAsync(dev, data, chunks, progress, ct);
+            budget.Check();
             store.Save(progress);
         }
 
         var thisRunPages = 0;
-        double Elapsed() => progress.ElapsedSeconds + (clock.Elapsed - started).TotalSeconds;
         while (progress.PrefixIndex < dev.PrefixAllowlist.Count)
         {
             var prefix = dev.PrefixAllowlist[progress.PrefixIndex];
@@ -124,7 +134,7 @@ public static class Inventory
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                if (Elapsed() > dev.Caps.TimeSeconds) throw new ExtractRefusal("caps.time", "The time cap was exceeded.");
+                budget.Check();
                 var token = progress.Token;
                 var page = await source.ListAsync(prefix, token, PageSize, ct);
                 if (page.Items.Count > PageSize) throw new ExtractRefusal("page.tooLarge", "The source returned more than the page size.");
@@ -135,10 +145,11 @@ public static class Inventory
                     if (progress.LastKey is not null && string.CompareOrdinal(item.Key, progress.LastKey) <= 0)
                         throw new ExtractRefusal("page.notAscending", "Keys repeated or went backwards, so the cursor cannot be trusted.");
                     progress.LastKey = item.Key;
+                    budget.Check();
                     await AddAsync(dev, source, SourceName(prefix), item, progress, ct);
                 }
                 progress.LastPageToken = token;
-                progress.LastPageSignature = page.Items.Select(i => $"{i.Key}|{i.Size}|{i.ETag}|{i.VersionId}").ToList();
+                progress.LastPageSignature = page.Items.Select(Signature).ToList();
                 progress.Pages++;
                 thisRunPages++;
                 if (page.Next is not null)
@@ -156,39 +167,55 @@ public static class Inventory
                     progress.LastPageToken = null;
                     progress.LastPageSignature = [];
                 }
-                progress.ElapsedSeconds = Elapsed();
-                started = clock.Elapsed;
+                progress.ElapsedSeconds = budget.Used;
                 store.Save(progress);
                 if (stopAfterPages is { } stop && thisRunPages >= stop) throw new OperationCanceledException("Simulated interruption.");
                 if (page.Next is null) break;
             }
         }
 
-        await SecondPassAsync(dev, data, chunks, progress, ct);
+        await SecondPassAsync(dev, data, chunks, progress, budget, ct);
         var entries = progress.Entries.OrderBy(e => e.Source, StringComparer.Ordinal).ThenBy(e => e.Key, StringComparer.Ordinal).ToList();
         var findings = new List<Finding>(progress.Findings);
-        findings.AddRange(await Verifier.VerifyAsync(entries, (e, token) => ReadAsync(e, data, chunks, token), chunkReference, dev.AllowedScopes, ct));
-        return new Manifest(dev.SourceGeneration, devDigest, entries, findings, Manifest.ComputeDigest(entries));
+        findings.AddRange(await Verifier.VerifyAsync(entries, CheckedReader(data, chunks, budget), chunkReference, dev.AllowedScopes, ct));
+        var sorted = Manifest.SortFindings(findings);
+        return new Manifest(dev.SourceGeneration, devDigest, entries, sorted, Manifest.ComputeDigest(dev.SourceGeneration, devDigest, entries, sorted));
     }
+
+    private static string Signature(ObjectInfo i) => $"{i.Key}|{i.Size}|{i.ETag}|{i.VersionId}";
 
     private static IExtractSource SourceFor(string prefix, IExtractSource data, IExtractSource? chunks) =>
         prefix.StartsWith(Keys.ChunksRoot, StringComparison.Ordinal) ? chunks! : data;
 
     private static string SourceName(string prefix) => prefix.StartsWith(Keys.ChunksRoot, StringComparison.Ordinal) ? "chunks" : "data";
 
-    private static Task<ObjectData?> ReadAsync(Entry entry, IExtractSource data, IExtractSource? chunks, CancellationToken ct) =>
-        (entry.Source == "chunks" ? chunks! : data).ReadAsync(entry.Key, ct);
+    /// <summary>A reader that spends the shared time budget and refuses any re-read that differs from the frozen entry.</summary>
+    public static Func<Entry, CancellationToken, Task<ObjectData?>> CheckedReader(IExtractSource data, IExtractSource? chunks, Budget budget) =>
+        async (entry, ct) =>
+        {
+            budget.Check();
+            var read = await (entry.Source == "chunks" ? chunks! : data).ReadAsync(entry.Key, ct)
+                ?? throw new ExtractRefusal("drift.verify", $"'{entry.Key}' disappeared before it could be verified.");
+            if (entry.Mismatch(read) is { } why)
+                throw new ExtractRefusal("drift.verify", $"'{entry.Key}' changed ({why}) since the first pass.");
+            return read;
+        };
 
     private static async Task AddAsync(DevManifest dev, IExtractSource source, string sourceName, ObjectInfo item, Progress progress, CancellationToken ct)
     {
+        // Every listed row, classified or not, spends the object and byte caps.
+        if (progress.Listed + 1 > dev.Caps.Objects) throw new ExtractRefusal("caps.objects", "The object cap was exceeded.");
+        if (progress.Bytes + item.Size > dev.Caps.Bytes) throw new ExtractRefusal("caps.bytes", "The byte cap was exceeded.");
+        progress.Listed++;
+
         var classified = Keys.Classify(item.Key);
         if (classified.Problem is not null)
         {
+            progress.Bytes += item.Size;
+            progress.Unclassified.Add($"{sourceName}|{Signature(item)}");
             progress.Findings.Add(new("error", classified.Problem, item.Key, "Unclassifiable key. Stop for review."));
             return;
         }
-        if (progress.Entries.Count + 1 > dev.Caps.Objects) throw new ExtractRefusal("caps.objects", "The object cap was exceeded.");
-        if (progress.Bytes + item.Size > dev.Caps.Bytes) throw new ExtractRefusal("caps.bytes", "The byte cap was exceeded.");
         var data = await source.ReadAsync(item.Key, ct) ?? throw new ExtractRefusal("object.vanished", $"'{item.Key}' was listed but cannot be read.");
         if (data.Info.ETag != item.ETag || data.Info.VersionId != item.VersionId)
             throw new ExtractRefusal("etag.changed", $"'{item.Key}' changed while it was being read.");
@@ -221,42 +248,64 @@ public static class Inventory
         if (progress.LastPageSignature.Count == 0 || progress.PrefixIndex >= dev.PrefixAllowlist.Count) return;
         var prefix = dev.PrefixAllowlist[progress.PrefixIndex];
         var page = await SourceFor(prefix, data, chunks).ListAsync(prefix, progress.LastPageToken, PageSize, ct);
-        var now = page.Items.Select(i => $"{i.Key}|{i.Size}|{i.ETag}|{i.VersionId}").ToList();
-        if (!now.SequenceEqual(progress.LastPageSignature))
+        if (!page.Items.Select(Signature).SequenceEqual(progress.LastPageSignature))
             throw new ExtractRefusal("resume.drift", "The last verified page changed since the interruption.");
     }
 
-    private static async Task SecondPassAsync(DevManifest dev, IExtractSource data, IExtractSource? chunks, Progress progress, CancellationToken ct)
+    /// <summary>
+    /// Lists everything again. Any row that is new, duplicated, out of order, outside its prefix, unclassifiable-but-unrecorded,
+    /// or different in size, ETag, version, bytes, content type or metadata ends the run. Spends the same time budget.
+    /// </summary>
+    private static async Task SecondPassAsync(DevManifest dev, IExtractSource data, IExtractSource? chunks, Progress progress, Budget budget, CancellationToken ct)
     {
         var expected = progress.Entries.ToDictionary(e => e.Source + "|" + e.Key, e => e);
+        var expectedUnclassified = progress.Unclassified.ToHashSet(StringComparer.Ordinal);
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var seenUnclassified = new HashSet<string>(StringComparer.Ordinal);
+        var listed = 0;
         foreach (var prefix in dev.PrefixAllowlist)
         {
             var source = SourceFor(prefix, data, chunks);
-            string? token = null;
+            var sourceName = SourceName(prefix);
+            string? token = null, last = null;
             var tokens = new HashSet<string>();
             do
             {
+                budget.Check();
                 var page = await source.ListAsync(prefix, token, PageSize, ct);
+                if (page.Items.Count > PageSize) throw new ExtractRefusal("page.tooLarge", "The source returned more than the page size.");
                 foreach (var item in page.Items)
                 {
-                    if (Keys.Classify(item.Key).Problem is not null) continue;
-                    var id = SourceName(prefix) + "|" + item.Key;
+                    budget.Check();
+                    if (!item.Key.StartsWith(prefix, StringComparison.Ordinal))
+                        throw new ExtractRefusal("page.outsidePrefix", $"'{item.Key}' is outside '{prefix}'.");
+                    if (last is not null && string.CompareOrdinal(item.Key, last) <= 0)
+                        throw new ExtractRefusal("page.notAscending", "Second-pass keys repeated or went backwards.");
+                    last = item.Key;
+                    if (++listed > dev.Caps.Objects) throw new ExtractRefusal("caps.objects", "The second pass listed more rows than the object cap.");
+                    var id = sourceName + "|" + item.Key;
+                    if (Keys.Classify(item.Key).Problem is not null)
+                    {
+                        var row = $"{sourceName}|{Signature(item)}";
+                        if (!expectedUnclassified.Contains(row)) throw new ExtractRefusal("drift.secondPass", $"Unclassifiable key '{item.Key}' appeared or changed after the first pass.");
+                        if (!seenUnclassified.Add(row)) throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' was listed twice.");
+                        continue;
+                    }
                     if (!expected.TryGetValue(id, out var entry))
                         throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' appeared after the first pass.");
+                    if (!seen.Add(id)) throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' was listed twice.");
                     if (entry.ETag != item.ETag || entry.Size != item.Size || entry.VersionId != item.VersionId)
                         throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' changed after the first pass.");
                     var read = await source.ReadAsync(item.Key, ct);
-                    if (read is null || Hashing.Sha256(read.Bytes) != entry.Digest)
-                        throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' bytes changed after the first pass.");
-                    seen.Add(id);
+                    if (read is null) throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' disappeared after the first pass.");
+                    if (entry.Mismatch(read) is { } why) throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' changed ({why}) after the first pass.");
                 }
                 token = page.Next;
                 if (token is not null && !tokens.Add(token)) throw new ExtractRefusal("cursor.loop", "The source repeated a continuation token.");
             }
             while (token is not null);
         }
-        var missing = expected.Keys.FirstOrDefault(k => !seen.Contains(k));
+        var missing = expected.Keys.FirstOrDefault(k => !seen.Contains(k)) ?? expectedUnclassified.FirstOrDefault(k => !seenUnclassified.Contains(k));
         if (missing is not null) throw new ExtractRefusal("drift.secondPass", $"'{missing}' disappeared after the first pass.");
     }
 }

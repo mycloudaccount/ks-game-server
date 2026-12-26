@@ -454,6 +454,7 @@ internal static class CatalogWriterChecks
                          ["AzureBlobProxy:StorageBaseUrl"] = "s3://fake-assets", ["AzureBlobProxy:UserGamesStorageBaseUrl"] = "s3://fake-games",
                          ["AzureBlobProxy:UserPreferencesStorageBaseUrl"] = "s3://fake-prefs", ["AzureBlobProxy:ClientMessagesStorageBaseUrl"] = "s3://fake-messages",
                          ["AzureBlobProxy:StackStampsStorageBaseUrl"] = "s3://fake-stamps", ["AzureBlobProxy:ParticleEffectsStorageBaseUrl"] = "s3://fake-effects",
+                         ["Chunks:BucketName"] = "fake-chunks",
                      })
                 builder.UseSetting(key, value);
             builder.ConfigureTestServices(services =>
@@ -530,5 +531,7 @@ internal static class CatalogWriterChecks
         private MemoryS3 State => (MemoryS3)(object)Client;
         internal List<(string Op, string Bucket, string Key)> Writes => State.Writes.Where(w => w.Bucket == "fake-games").ToList();
         internal int Calls(bool gamesOnly) => State.Reads.Count(r => !gamesOnly || r == "fake-games") + Writes.Count;
+        internal int WritesIn(string bucket) => State.Writes.Count(w => w.Bucket == bucket);
+        internal int ReadsIn(string bucket) => State.Reads.Count(r => r == bucket);
     }
 }

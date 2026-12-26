@@ -119,7 +119,9 @@ public static class WorldEndpoints
             var generatedMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
 
             var bucket = options.Value.BucketName;
-            if (!string.IsNullOrWhiteSpace(bucket))
+            // #155: with the isolated registry injected the chunk cache is not an independent writer. Chunks are still
+            // generated and served (the same bytes), but nothing is stored, so no unmanaged writer can touch the bucket.
+            if (!string.IsNullOrWhiteSpace(bucket) && registry.Verified == null)
             {
                 try
                 {

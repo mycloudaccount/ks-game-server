@@ -1247,6 +1247,7 @@ public partial class AzureBlobProxyService
         string? continuationToken,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogListEffectsAsync(catalog, scopeKey, effectType, prefix, limit, continuationToken, cancellationToken);
         var normalizedPrefix = prefix?.Trim();
         var pageSize = Math.Clamp(limit ?? 50, 1, 200);
         var rootPrefix = BuildUserParticleEffectsRootPrefix(scopeKey, effectType);
@@ -1314,6 +1315,7 @@ public partial class AzureBlobProxyService
         string particleEffectId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogGetEffectAsync(catalog, scopeKey, effectType, particleEffectId, cancellationToken);
         var normalizedParticleEffectId = NormalizeParticleEffectId(particleEffectId);
         var relativeBlobPath = BuildParticleEffectRelativePath(normalizedParticleEffectId);
         var blobName = BuildBlobName(BuildUserParticleEffectsRootPrefix(scopeKey, effectType), relativeBlobPath);
@@ -1385,6 +1387,8 @@ public partial class AzureBlobProxyService
         bool createOnly,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogSaveEffectAsync(catalog, scopeKey, effectType, particleEffectId, name, effect, ifMatchEtag, createOnly, cancellationToken);
+        RequireLegacyWriter();
         var normalizedParticleEffectId = NormalizeParticleEffectId(particleEffectId);
         var relativeBlobPath = BuildParticleEffectRelativePath(normalizedParticleEffectId);
         var blobName = BuildBlobName(BuildUserParticleEffectsRootPrefix(scopeKey, effectType), relativeBlobPath);
@@ -1451,6 +1455,8 @@ public partial class AzureBlobProxyService
         string particleEffectId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await catalog.DeleteBundleAsync(scopeKey, EffectKind(effectType), NormalizeParticleEffectId(particleEffectId), cancellationToken);
+        RequireLegacyWriter();
         var normalizedParticleEffectId = NormalizeParticleEffectId(particleEffectId);
         var blobName = BuildBlobName(
             BuildUserParticleEffectsRootPrefix(scopeKey, effectType),

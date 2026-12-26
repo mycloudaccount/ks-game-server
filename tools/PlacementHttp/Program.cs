@@ -23,6 +23,11 @@ if (args is ["--adapter"])
     await AdapterChecks.Run();
     return;
 }
+if (args is ["--catalog-slice3"])
+{
+    await Slice3Checks.Run();
+    return;
+}
 if (args is ["--catalog-bundles"])
 {
     await BundleChecks.Run(Input());

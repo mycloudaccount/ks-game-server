@@ -32,6 +32,6 @@ Checks:
 Findings printed by the run (not failures):
 
 - Fenced writers fail closed and answer **409** over HTTP (`CatalogExceptionFilter`; they answered 500 before slice 1). Catalog-aware replacements for games are in slice 1 (`tools/PlacementHttp/CatalogWriters.md`); stamps and characters follow.
-- Still active with the registry injected, outside placement inputs: preferences save/delete, client message read/dismiss/read-all (stored in the preferences bucket), player memory, and the **chunk cache writer** for built-in world versions (`WorldEndpoints` writes `chunks/{version}/...` to the chunk bucket). The proposal requires the chunk cache writer to be included before activation.
-- Particle effect rows are not exercised: the bodies used are rejected with 400, so the matrix shows no write either way. Effects still need pinning or blocking before activation.
+- Still active with the registry injected, outside placement inputs: preferences save/delete, client message read/dismiss/read-all (stored in the preferences bucket) and player memory. Since slice 3 the chunk cache writer is fenced (chunks are served but not stored), built-in worlds included.
+- Particle effect rows use valid payloads since slice 3. The control run proves they write the effects store; with the registry injected they are fenced (409, no write).
 - Unauthorized access is not covered here (configured identity). Legacy publish and unpublish answer 404 in the control run (no published world), so only their injected no-write result is evidence.

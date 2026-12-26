@@ -35,9 +35,9 @@ internal static class WriterMatrix
         new("update character", HttpMethod.Put, "/api/characters/{char}", () => Json(new { name = "C2", eTag = CharacterETag, definition = CharacterDefinition(), thumbnailImageBase64 = Png }), true, true),
         new("character sprites", HttpMethod.Put, "/api/characters/{char}/sprites", () => Json(new { sheetImageBase64 = Png, manifest = new { frames = 1 } }), true, true),
         new("delete character", HttpMethod.Delete, "/api/characters/{char}", () => null, true, true),
-        new("create foot trail", HttpMethod.Post, "/api/assets/particle-effects/foot-trails", () => Json(new { name = "E", effect = new { rate = 1 } }), false),
-        new("create landing impact", HttpMethod.Post, "/api/assets/particle-effects/landing-impacts", () => Json(new { name = "L", effect = new { rate = 1 } }), false),
-        new("delete foot trail", HttpMethod.Delete, "/api/assets/particle-effects/foot-trails/fx-fixed", () => null, false),
+        new("create foot trail", HttpMethod.Post, "/api/assets/particle-effects/foot-trails", () => Json(new { name = "E", effect = FootTrail("fx-trail") }), true),
+        new("create landing impact", HttpMethod.Post, "/api/assets/particle-effects/landing-impacts", () => Json(new { name = "L", effect = LandingImpact("fx-land") }), true),
+        new("delete foot trail", HttpMethod.Delete, "/api/assets/particle-effects/foot-trails/fx-trail", () => null, true),
         new("save preferences", HttpMethod.Post, "/api/preferences", () => Json(new { preferences = new { theme = "dark" } }), false),
         new("delete preferences", HttpMethod.Delete, "/api/preferences", () => null, false),
         new("message read", HttpMethod.Post, "/api/client-messages/m1/read", () => Json(new { }), false),
@@ -46,7 +46,7 @@ internal static class WriterMatrix
         new("player memory", HttpMethod.Put, "/api/worlds/forgotten-kingdom/memory", () => Json(new { progress = new { } }), false),
         new("legacy publish", HttpMethod.Post, "/api/worlds/publish", () => Json(new { gameId = "g1" }), true),
         new("unpublish", HttpMethod.Delete, "/api/worlds/world-x", () => null, true),
-        new("public chunk (built-in world)", HttpMethod.Get, "", () => null, false),
+        new("public chunk (built-in world)", HttpMethod.Get, "", () => null, true),
     ];
 
     // ETags of the seeded objects, read when an update body is built.
@@ -57,6 +57,26 @@ internal static class WriterMatrix
         schemaVersion = 1,
         origin = new { dx = 0, dy = 0 },
         entries = new[] { new { entryId = "e1", entityType = "tile", entitySubtype = (string?)null, dx = 0, dy = 0, payload = new { tileId = "minecraft_stone" } } },
+    };
+
+    internal static object FootTrail(string id) => new
+    {
+        id, type = "footTrail",
+        config = new
+        {
+            shape = "circle", primaryColor = "#ff0000", secondaryColor = "#00ff00", sizeMin = 1, sizeMax = 2, endSizeMin = 0, endSizeMax = 1,
+            lifeMinMs = 100, lifeMaxMs = 200, spawnRateMs = 50, spawnCount = 1, stepMode = "alternate", leftOffset = new { x = 0, y = 0 }, rightOffset = new { x = 0, y = 0 },
+        },
+    };
+
+    internal static object LandingImpact(string id) => new
+    {
+        id, type = "landingImpact",
+        config = new
+        {
+            shape = "square", primaryColor = "#0000ff", secondaryColor = "#ffffff", sizeMin = 1, sizeMax = 3, lifeMinMs = 100, lifeMaxMs = 300,
+            burstCount = 3, spreadAngleDeg = 90, forceMin = 1, forceMax = 2, originOffset = new { x = 0, y = 0 },
+        },
     };
 
     private static object CharacterDefinition() => new
@@ -134,9 +154,14 @@ internal static class WriterMatrix
         Require(unproven.Count == 0, "the control run writes a placement input for every fenced source writer, so the bodies are valid: missing " + string.Join(", ", unproven));
         Pass($"control (ordinary start-up): all {proven.Count} fenced source writers write placement inputs with these request bodies ({string.Join(", ", proven)})");
 
+        var reached = new[] { "create foot trail", "create landing impact", "delete foot trail" }.Where(n => control[n].Writes.Any(w => w.Bucket == "fake-effects")).Count();
+        Require(reached == 3 && control["public chunk (built-in world)"].Writes.Any(w => w.Bucket == "fake-chunks"),
+            "the control run writes particle effects and the chunk cache, so those rows are exercised");
+        Pass("control (ordinary start-up): particle-effect create and delete write the effects store and a built-in chunk writes the chunk cache");
+
         var leaks = Rows.Where(r => r.Fenced && fenced[r.Name].Writes.Count > 0).Select(r => $"{r.Name}: {Describe(fenced[r.Name].Writes)}").ToList();
         Require(leaks.Count == 0, "fenced rows make no storage writes with the registry injected: " + string.Join("; ", leaks));
-        Pass("injected registry: every fenced row (saves, raw uploads, game delete, stamps, characters, sprites, legacy publish, unpublish) makes zero storage writes");
+        Pass("injected registry: every fenced row (saves, raw uploads, game delete, stamps, characters, sprites, particle effects, legacy publish, unpublish, chunk cache) makes zero storage writes");
 
         var inputs = Rows.SelectMany(r => fenced[r.Name].Writes.Where(w => Input(w.Bucket, w.Key) != null).Select(w => $"{r.Name}: {w.Bucket}/{w.Key}")).ToList();
         Require(inputs.Count == 0, "no row writes a placement input with the registry injected: " + string.Join("; ", inputs));

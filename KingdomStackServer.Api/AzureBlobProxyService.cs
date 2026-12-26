@@ -317,8 +317,36 @@ public partial class AzureBlobProxyService
             .ToArray();
     }
 
-    public async Task<UserGameSaveResult> SaveUserGameJsonAsync(
+    /// <summary>Whether this composition can move a game atomically (catalog mode only).</summary>
+    public bool SupportsAtomicMove => catalogSources is not null;
+
+    /// <summary>
+    /// Moves or copies a save to another game id in one catalog transaction (see CatalogSources.MoveAsync). Catalog mode
+    /// only; the legacy store has no atomic move.
+    /// </summary>
+    public async Task<UserGameSaveResult> MoveUserGameJsonAsync(
         string scopeKey,
+        string fromGameId,
+        string toGameId,
+        string name,
+        string jsonContent,
+        string storedFormat,
+        string? storedSchema,
+        int? storedVersion,
+        bool keepSource,
+        CancellationToken cancellationToken)
+    {
+        if (catalogSources is not { } catalog) throw new NotSupportedException("Moving a game needs the catalog store.");
+        var from = NormalizeGameId(fromGameId);
+        var id = NormalizeGameId(toGameId);
+        var moved = await catalog.MoveAsync(scopeKey, $"{from}.json", new Publishing.GameWrite(
+            $"{id}.json", System.Text.Encoding.UTF8.GetBytes(jsonContent), "application/json",
+            id, name, storedFormat, storedSchema, storedVersion), keepSource, cancellationToken);
+        return new UserGameSaveResult(id, name, moved.Path, _userGamesStore.GetUri(BuildBlobName(BuildUserGamesRootPrefix(scopeKey), moved.Path)),
+            moved.Created, moved.Modified, moved.Length);
+    }
+
+    public async Task<UserGameSaveResult> SaveUserGameJsonAsync(        string scopeKey,
         string gameId,
         string name,
         string jsonContent,

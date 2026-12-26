@@ -1,0 +1,3 @@
+# Reviewed start-up differences from the baseline (#155). One per line: <part> <=|=> <entry>.
+# Batch 5: the atomic move/copy route (catalog mode only; the legacy composition answers 501 without storage calls).
+routes => POST api/games/{fromId}/move

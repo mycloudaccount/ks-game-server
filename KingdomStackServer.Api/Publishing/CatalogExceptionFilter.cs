@@ -18,6 +18,7 @@ internal sealed class CatalogExceptionFilter : IExceptionFilter
         {
             CatalogRefused { Outcome: CatalogOutcomes.KeyReused } refused => (StatusCodes.Status422UnprocessableEntity, refused.Outcome, refused.Message),
             CatalogRefused { Outcome: CatalogOutcomes.RevisionRequired } refused => (StatusCodes.Status428PreconditionRequired, refused.Outcome, refused.Message),
+            CatalogRefused { Outcome: CatalogOutcomes.SourceMissing } refused => (StatusCodes.Status404NotFound, refused.Outcome, refused.Message),
             CatalogRefused refused => (StatusCodes.Status409Conflict, refused.Outcome, refused.Message),
             // RequireLegacyWriter: a legacy writer while the isolated registry is injected.
             PublicationConflict => (StatusCodes.Status409Conflict, CatalogOutcomes.Fenced, "Writes to this store are fenced. Refresh and retry later."),

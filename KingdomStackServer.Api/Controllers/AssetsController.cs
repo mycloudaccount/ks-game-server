@@ -308,51 +308,9 @@ public class AssetsController : ControllerBase
         }
 
         var userContext = await _azureBlobProxyService.GetStorageUserContextAsync(cancellationToken);
-        var requestName = request.Name?.Trim();
-        var payload = hasDocument ? request.Document!.Value : request.Game!.Value;
-        string storedFormat;
-        string? storedSchema = null;
-        int? storedVersion = null;
-        string? embeddedGameId;
-        string? embeddedGameName;
-
-        if (hasDocument)
-        {
-            storedFormat = StoredFormatCanonical;
-            storedSchema = CanonicalSave.TryGetNestedString(payload, "document", "schema");
-            storedVersion = CanonicalSave.TryGetNestedInt(payload, "document", "version");
-            embeddedGameId = CanonicalSave.TryGetNestedString(payload, "document", "id");
-            embeddedGameName = CanonicalSave.TryGetNestedString(payload, "document", "name");
-
-            if (CanonicalSave.Validate(payload, gameId, requestName) is { } issue)
-                return CanonicalValidationFailed(issue);
-        }
-        else
-        {
-            storedFormat = StoredFormatLegacy;
-            embeddedGameId = TryGetEmbeddedString(payload, "gameId")
-                ?? TryGetEmbeddedString(payload, "id");
-            embeddedGameName = TryGetEmbeddedString(payload, "name");
-        }
-
-        if (!string.IsNullOrWhiteSpace(embeddedGameId)
-            && !string.Equals(embeddedGameId, gameId, StringComparison.Ordinal))
-        {
-            return BadRequest("request.gameId must match the embedded game's id.");
-        }
-
-        if (!string.IsNullOrWhiteSpace(requestName)
-            && !string.IsNullOrWhiteSpace(embeddedGameName)
-            && !string.Equals(embeddedGameName, requestName, StringComparison.Ordinal))
-        {
-            return BadRequest("request.name must match the embedded game's name when provided.");
-        }
-
-        var name = !string.IsNullOrWhiteSpace(requestName)
-            ? requestName
-            : !string.IsNullOrWhiteSpace(embeddedGameName)
-                ? embeddedGameName
-                : gameId;
+        if (PrepareSave(request, gameId, hasDocument) is not { } prepared)
+            return preparedError!;
+        var (payload, name, storedFormat, storedSchema, storedVersion) = prepared;
 
         var result = await _azureBlobProxyService.SaveUserGameJsonAsync(
             userContext.ScopeKey,
@@ -378,6 +336,141 @@ public class AssetsController : ControllerBase
             storedVersion));
     }
 
+    private sealed record PreparedSave(JsonElement Payload, string Name, string Format, string? Schema, int? Version);
+
+    /// <summary>The refusal from the last <see cref="PrepareSave"/> that returned null.</summary>
+    private IActionResult? preparedError;
+
+    /// <summary>
+    /// The payload checks a save and a move share (after sign-in): canonical validation, embedded id and name, and the
+    /// stored format metadata. Null with <see cref="preparedError"/> set when the payload is refused.
+    /// </summary>
+    private PreparedSave? PrepareSave(SaveGameRequest request, string gameId, bool hasDocument)
+    {
+        var requestName = request.Name?.Trim();
+        var payload = hasDocument ? request.Document!.Value : request.Game!.Value;
+        string storedFormat;
+        string? storedSchema = null;
+        int? storedVersion = null;
+        string? embeddedGameId;
+        string? embeddedGameName;
+
+        if (hasDocument)
+        {
+            storedFormat = StoredFormatCanonical;
+            storedSchema = CanonicalSave.TryGetNestedString(payload, "document", "schema");
+            storedVersion = CanonicalSave.TryGetNestedInt(payload, "document", "version");
+            embeddedGameId = CanonicalSave.TryGetNestedString(payload, "document", "id");
+            embeddedGameName = CanonicalSave.TryGetNestedString(payload, "document", "name");
+
+            if (CanonicalSave.Validate(payload, gameId, requestName) is { } issue)
+            {
+                preparedError = CanonicalValidationFailed(issue);
+                return null;
+            }
+        }
+        else
+        {
+            storedFormat = StoredFormatLegacy;
+            embeddedGameId = TryGetEmbeddedString(payload, "gameId")
+                ?? TryGetEmbeddedString(payload, "id");
+            embeddedGameName = TryGetEmbeddedString(payload, "name");
+        }
+
+        if (!string.IsNullOrWhiteSpace(embeddedGameId)
+            && !string.Equals(embeddedGameId, gameId, StringComparison.Ordinal))
+        {
+            preparedError = BadRequest("request.gameId must match the embedded game's id.");
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(requestName)
+            && !string.IsNullOrWhiteSpace(embeddedGameName)
+            && !string.Equals(embeddedGameName, requestName, StringComparison.Ordinal))
+        {
+            preparedError = BadRequest("request.name must match the embedded game's name when provided.");
+            return null;
+        }
+
+        var name = !string.IsNullOrWhiteSpace(requestName)
+            ? requestName
+            : !string.IsNullOrWhiteSpace(embeddedGameName)
+                ? embeddedGameName
+                : gameId;
+        return new PreparedSave(payload, name, storedFormat, storedSchema, storedVersion);
+    }
+
+    /// <summary>
+    /// Moves (or, with keepSource, copies) a save to a new game id as one catalog transaction: the source must still be at
+    /// the If-Match revision and the destination must not exist. Requires an Idempotency-Key; resending the same request
+    /// with the same key returns the original result and ETag. The source's published world and link are not touched.
+    /// Catalog mode only: the legacy store has no atomic move and answers 501 without touching storage.
+    /// </summary>
+    [HttpPost("/api/games/{fromId}/move")]
+    public async Task<IActionResult> MoveGame(
+        string fromId,
+        [FromBody] MoveGameRequest request,
+        CancellationToken cancellationToken)
+    {
+        var sourceId = fromId?.Trim();
+        var gameId = request.ToGameId?.Trim();
+        if (string.IsNullOrWhiteSpace(sourceId) || string.IsNullOrWhiteSpace(gameId))
+        {
+            return BadRequest("The source game id and toGameId are required.");
+        }
+
+        var hasDocument = request.Document is { ValueKind: not JsonValueKind.Undefined and not JsonValueKind.Null };
+        var hasGame = request.Game is { ValueKind: not JsonValueKind.Undefined and not JsonValueKind.Null };
+        if (hasDocument == hasGame)
+        {
+            return BadRequest("Send exactly one of a canonical document or a legacy game payload.");
+        }
+
+        if (!_azureBlobProxyService.SupportsAtomicMove)
+        {
+            return StatusCode(StatusCodes.Status501NotImplemented, "Moving a game needs the catalog store.");
+        }
+
+        var userContext = await _azureBlobProxyService.GetStorageUserContextAsync(cancellationToken);
+        var save = new SaveGameRequest { GameId = gameId, Name = request.Name, Document = request.Document, Game = request.Game };
+        if (PrepareSave(save, gameId, hasDocument) is not { } prepared)
+            return preparedError!;
+        if (!hasDocument)
+        {
+            // An ordinary legacy save may omit its embedded id and name; a move must state the destination's exactly.
+            var embeddedId = TryGetEmbeddedString(prepared.Payload, "gameId") ?? TryGetEmbeddedString(prepared.Payload, "id");
+            if (!string.Equals(embeddedId, gameId, StringComparison.Ordinal)
+                || !string.Equals(TryGetEmbeddedString(prepared.Payload, "name"), prepared.Name, StringComparison.Ordinal))
+            {
+                return BadRequest("A moved legacy game must embed the destination id and name.");
+            }
+        }
+
+        var result = await _azureBlobProxyService.MoveUserGameJsonAsync(
+            userContext.ScopeKey,
+            sourceId,
+            gameId,
+            prepared.Name,
+            prepared.Payload.GetRawText(),
+            prepared.Format,
+            prepared.Schema,
+            prepared.Version,
+            request.KeepSource == true,
+            cancellationToken);
+
+        return Ok(new UserGameMetadataResponse(
+            result.GameId,
+            result.Name,
+            result.BlobPath,
+            string.Empty,
+            $"{Request.Scheme}://{Request.Host}/api/games/{result.GameId}",
+            result.CreatedAt,
+            result.LastModified,
+            result.ContentLength,
+            prepared.Format,
+            prepared.Schema,
+            prepared.Version));
+    }
     [HttpGet("/api/games")]
     public async Task<IActionResult> ListGames(
         [FromQuery] string? prefix,

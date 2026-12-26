@@ -2,8 +2,10 @@
 # Builds the baseline in a temporary worktree of this repository (removed afterwards), runs the same inventory tool
 # against both builds (in-process routes, registrations and probes, plus the published packages over loopback) and
 # reports any difference. Network off; no credentials.
-#   powershell -NoProfile -File tools/StartupInventory/compare-baseline.ps1 [-Baseline d3d68a5]
-param([string]$Baseline = 'd3d68a5ae08a85b3b63572c9872ece4bb084950d')
+#   powershell -NoProfile -File tools/StartupInventory/compare-baseline.ps1 [-Baseline d3d68a5] [-Expected file]
+# -Expected (default expected-changes.txt beside this script, if present) lists reviewed differences, one per line as
+# "<part> <=|=> <entry>". Each listed difference must occur exactly, and any difference not listed fails the comparison.
+param([string]$Baseline = 'd3d68a5ae08a85b3b63572c9872ece4bb084950d', [string]$Expected = "$PSScriptRoot\expected-changes.txt")
 # Native tools write progress to stderr, so failures are detected from exit codes rather than error records.
 $ErrorActionPreference = 'Continue'
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
@@ -26,14 +28,22 @@ try {
     }
     $base = $results['baseline']; $head = $results['head']
     $failed = $false
+    $allowed = @(if (Test-Path $Expected) { Get-Content $Expected | Where-Object { $_ -and -not $_.StartsWith('#') } })
+    $seen = @()
     foreach ($part in 'routes', 'registrations', 'inProcess', 'packaged') {
-        $diff = Compare-Object @($base.$part) @($head.$part)
-        if ($diff) {
+        $diff = @(Compare-Object @($base.$part) @($head.$part) | ForEach-Object { "$part $($_.SideIndicator) $($_.InputObject)" })
+        $unexpected = @($diff | Where-Object { $_ -notin $allowed })
+        $seen += @($diff | Where-Object { $_ -in $allowed })
+        if ($unexpected.Count -gt 0) {
             $failed = $true
             "DIFF $part"
-            $diff | ForEach-Object { "  $($_.SideIndicator) $($_.InputObject)" }
+            $unexpected | ForEach-Object { "  $_" }
+        } elseif ($diff.Count -gt 0) {
+            "EXPECTED $part ($(@($head.$part).Count) entries; $($diff.Count) reviewed difference(s))"
+            $diff | ForEach-Object { "  $_" }
         } else { "SAME $part ($(@($head.$part).Count) entries)" }
     }
+    foreach ($entry in $allowed) { if ($entry -notin $seen) { $failed = $true; "MISSING expected difference: $entry" } }
     if ($base.storageCalls -ne 0 -or $head.storageCalls -ne 0) { $failed = $true; "DIFF storage calls baseline=$($base.storageCalls) head=$($head.storageCalls)" } else { "SAME storage calls (0)" }
     if ($failed) { "BASELINE COMPARISON FAILED"; exit 1 } else { "BASELINE COMPARISON PASS (baseline $($Baseline.Substring(0, 7)) vs head $((git -C $repo rev-parse --short HEAD)))" }
 }

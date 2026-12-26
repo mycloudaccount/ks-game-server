@@ -239,14 +239,45 @@ public static partial class PublishedAssets
 
     // --- Reading references from JSON (the shape Studio and the fixture use)
 
+    /// <summary>
+    /// Builds from raw, untrusted JSON. Shapes the typed reader would silently treat as empty (images, sounds or variants
+    /// that are not lists) are problems here, listed before the payload's own problems; nothing throws.
+    /// </summary>
+    public static AssetsPayload BuildFromJson(JsonNode? worldId, JsonNode? images, JsonNode? sounds)
+    {
+        var shape = ShapeProblems(images, sounds);
+        var built = Build(Str(worldId), ReadImages(images), ReadSounds(sounds));
+        return shape.Count == 0 ? built : built with { Text = null, AssetsHash = null, Problems = [.. shape, .. built.Problems] };
+    }
+
+    public static IReadOnlyList<string> ShapeProblems(JsonNode? images, JsonNode? sounds)
+    {
+        var problems = new List<string>();
+        if (images is not JsonArray imageList) problems.Add("images is not a list");
+        else
+            for (var i = 0; i < imageList.Count; i++)
+            {
+                if (imageList[i] is not JsonObject image) problems.Add($"image {i}: not an object");
+                else if (image["variants"] is not JsonArray) problems.Add($"image {i}: variants is not a list");
+            }
+        if (sounds is not JsonArray soundList) problems.Add("sounds is not a list");
+        else
+            for (var i = 0; i < soundList.Count; i++)
+            {
+                if (soundList[i] is not JsonObject sound) problems.Add($"sound {i}: not an object");
+                else if (sound["roles"] is not JsonArray) problems.Add($"sound {i}: roles is not a list");
+            }
+        return problems;
+    }
+
     public static IReadOnlyList<AssetImage> ReadImages(JsonNode? array) =>
         Items(array).Select(node => new AssetImage(Str(node, "library"), Str(node, "id"), Str(node, "contentHash"),
-            Items(node?["variants"]).Select(v => new AssetVariant(Str(v, "key"), Str(v, "fit"), Focus(v), Dbl(v, "w"), Dbl(v, "h"),
+            Items(Prop(node, "variants")).Select(v => new AssetVariant(Str(v, "key"), Str(v, "fit"), Focus(v), Dbl(v, "w"), Dbl(v, "h"),
                 Str(v, "type"), Dbl(v, "bytes"), Str(v, "bytesHash"))).ToList())).ToList();
 
     public static IReadOnlyList<AssetSound> ReadSounds(JsonNode? array) =>
         Items(array).Select(node => new AssetSound(Str(node, "id"), Str(node, "contentHash"), Str(node, "type"), Dbl(node, "bytes"),
-            Str(node, "bytesHash"), Dbl(node, "decodedBytes"), Dbl(node, "durationMs"), Strings(node?["roles"]))).ToList();
+            Str(node, "bytesHash"), Dbl(node, "decodedBytes"), Dbl(node, "durationMs"), Strings(Prop(node, "roles")))).ToList();
 
     public static AssetsEnvelope ReadEnvelope(JsonNode? node) =>
         new(Dbl(node, "schema"), Str(node, "worldId"), Str(node, "revision"), Str(node, "assetsHash"));
@@ -267,7 +298,9 @@ public static partial class PublishedAssets
     internal static bool Has(JsonNode? node, string property) => node is JsonObject o && o.ContainsKey(property);
 
     private static AssetFocus? Focus(JsonNode? variant) =>
-        !Has(variant, "focus") ? null : new AssetFocus(Dbl(variant!["focus"], "x"), Dbl(variant!["focus"], "y"));
+        !Has(variant, "focus") ? null : new AssetFocus(Dbl(Prop(variant, "focus"), "x"), Dbl(Prop(variant, "focus"), "y"));
+
+    internal static JsonNode? Prop(JsonNode? node, string property) => node is JsonObject o ? o[property] : null;
 
     // --- Envelope and verification
 
@@ -313,7 +346,7 @@ public static partial class PublishedAssets
         if (Dbl(root, "schema") != PayloadSchema) problems.Add("unknown payload schema");
         if (Str(root, "worldId") != worldId) problems.Add("payload is for another world");
         if (problems.Count > 0) return problems;
-        var rebuilt = Build(worldId, ReadImages(root["images"]), ReadSounds(root["sounds"]));
+        var rebuilt = BuildFromJson(root["worldId"], root["images"], root["sounds"]);
         return rebuilt.Text == text ? [] : ["payload is not canonical"];
     }
 

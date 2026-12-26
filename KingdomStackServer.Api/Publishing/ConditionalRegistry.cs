@@ -97,7 +97,13 @@ internal sealed partial class ConditionalRegistry : IDisposable
     }
 
     internal sealed record Candidate(string Ticket, PlacementSession.Revision Revision,
-        string[] Keys, string[] SceneIds, string[] StudioIds, IReadOnlyList<string> Warnings, BuiltAssets? Assets = null);
+        string[] Keys, string[] SceneIds, string[] StudioIds, IReadOnlyList<string> Warnings, BuiltAssets? Assets = null,
+        IReadOnlyList<string>? PublishProblems = null);
+
+    /// <summary>How long a superseded version's assets stay readable for players still on it. Unpublishing revokes at once.</summary>
+    internal static TimeSpan RetainFor { get; set; } = TimeSpan.FromHours(24);
+
+    internal sealed record Retained(string Version, DateTimeOffset Until);
 
     /// <summary>The server's own pictures and sounds for published worlds. Null: any media reference refuses the publish.</summary>
     internal IAuthoritativeMedia? Media { get; init; }
@@ -113,17 +119,27 @@ internal sealed partial class ConditionalRegistry : IDisposable
     {
         if (Resolve(version) is not { } revision) return null;
         var (world, pinned) = revision.Describe((w, _) => (w.Id, w.AssetsHash));
-        if (pinned is null || Index().Get<AssetsRow>("assets/" + pinned) is not { } row || row.World != world) return null;
+        if (pinned is null) return null;
+        var state = Index();
+        // Authorization on every read: the world is published and this is its current version, or a superseded version
+        // still inside its retention window. Unpublished, revoked, expired or other-world versions are not served.
+        if (state.Get<HeadRow>("head/" + world)?.Active is not { } active) return null;
+        if (active.Version != version
+            && state.Get<List<Retained>>("retained/" + world)?.Any(r => r.Version == version && r.Until > objects.Now) != true) return null;
+        // A pinned version whose row is missing or names another world is an integrity failure, never a substitute.
+        if (state.Get<AssetsRow>("assets/" + pinned) is not { } row || row.World != world)
+            throw new InvalidDataException("The pinned assets row is missing or belongs to another world.");
         var payload = Verified(row.Payload, MaxPayload);
         if (PublishedAssets.Verify(payload, world, pinned).Count != 0) throw new InvalidDataException("Published assets differ from their pin.");
         if (bytesHash is null) return (payload, "application/json");
         if (!PublishedAssets.IsHash(bytesHash) || !row.Bodies.TryGetValue(bytesHash, out var body)) return null;
         var listed = System.Text.Json.Nodes.JsonNode.Parse(payload)!;
-        var types = PublishedAssets.ReadImages(listed["images"]).SelectMany(i => i.Variants.Select(v => (v.BytesHash, v.Type)))
-            .Concat(PublishedAssets.ReadSounds(listed["sounds"]).Select(s => (s.BytesHash, s.Type)));
-        if (!types.Any(t => t.BytesHash == bytesHash && t.Type == body.Type)) return null;
+        var types = PublishedAssets.ReadImages(listed["images"]).SelectMany(i => i.Variants.Select(v => (v.BytesHash, v.Type, v.Bytes)))
+            .Concat(PublishedAssets.ReadSounds(listed["sounds"]).Select(s => (s.BytesHash, s.Type, s.Bytes)));
+        if (types.FirstOrDefault(t => t.BytesHash == bytesHash) is not { BytesHash: not null } entry) return null;
+        if (entry.Type != body.Type || entry.Bytes != body.Blob.Length) throw new InvalidDataException("A pinned body's row differs from its payload entry.");
         var bytes = Verified(body.Blob, MaxAssetBody);
-        if (PublishedAssets.Sha256Hex(bytes) != bytesHash) throw new InvalidDataException("A published asset differs from its hash.");
+        if (bytes.Length != entry.Bytes || PublishedAssets.Sha256Hex(bytes) != bytesHash) throw new InvalidDataException("A published asset differs from its hash.");
         return (bytes, body.Type);
     }
     private readonly object creators = new();
@@ -209,6 +225,10 @@ internal sealed partial class ConditionalRegistry : IDisposable
         var saved = overlay ?? Load<JsonElement>("save", gameId);
         var game = GameWorldBuilder.Read(saved);
         var (mediaReferences, mediaProblems) = PublishedAssetsSources.StoryScreenMedia(saved);
+        // Built before the ticket and bound into it: if the authoritative media changes after a preview, the ticket
+        // changes too, so a publish can never pin different contents than the preview showed.
+        var id0 = state.Get<WorldLink>("game/" + PublicationIndex.Id(owner, "game", gameId))?.World ?? GameWorldBuilder.NewWorldId(owner, gameId, game?.Name ?? "");
+        var assets = PublishedAssetsSources.Build(id0, mediaReferences, mediaProblems, Media);
         if (game == null || game.Id != gameId) throw new InvalidDataException();
         var stampIds = GameWorldBuilder.StackStampIds(game);
         var characterIds = GameWorldBuilder.CharacterIds(game);
@@ -234,7 +254,8 @@ internal sealed partial class ConditionalRegistry : IDisposable
             throw new PublicationConflict();
 
         var ticket = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            new { state.Epoch, owner, gameId, id, link, head, overlay, inputs, schema = PlacementPlan.Version, ChunkJson.FormatVersion })));
+            new { state.Epoch, owner, gameId, id, link, head, overlay, inputs, schema = PlacementPlan.Version, ChunkJson.FormatVersion,
+                assets = new { assets.AssetsHash, assets.Problems, Bodies = assets.Bodies.Keys.Order(StringComparer.Ordinal).ToArray() } })));
         // Unsaved previews use their persisted plan on first pan. Saved previews
         // can share the same bounded cache after all input checks have passed.
         return overlay.HasValue ? Construct() : Cached(ticket, Construct);
@@ -244,16 +265,18 @@ internal sealed partial class ConditionalRegistry : IDisposable
             Builds++;
             var warnings = new List<string>();
             var world = GameWorldBuilder.BuildCore(id, game, warnings, stamps, characters, true);
-            // The server builds the published-assets payload from the save's references and its own media, and pins it.
-            var assets = PublishedAssetsSources.Build(id, mediaReferences, mediaProblems, Media);
+            // The server built the published-assets payload from the save's references and its own media; pin it, and
+            // publish the used Story Screens against exactly that payload.
             if (assets.HasAssets) world = world with { AssetsHash = assets.AssetsHash };
+            var story = StoryScreensBuilder.Build(saved, world, assets);
+            world = StoryScreensBuilder.Apply(world, story);
             PlacementSession.Admit(world);
             var digest = world.CanonicalDigest();
             var key = $"{PlacementPlan.Version}/{ChunkJson.FormatVersion}/{digest}";
             var revision = new PlacementSession.Revision(world, digest[..16], key, ct);
             ct.ThrowIfCancellationRequested();
             return new(ticket, revision, inputs.Keys.ToArray(), world.Scenes.Select(s => s.Id).ToArray(),
-                game.Scenes.Select(s => s.Id).ToArray(), warnings.AsReadOnly(), assets);
+                game.Scenes.Select(s => s.Id).ToArray(), warnings.AsReadOnly(), assets, [.. assets.Problems, .. story.Problems]);
         }
     }
 
@@ -269,7 +292,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
         if (candidate.Ticket != ticket) throw new PublicationConflict();
         var revision = candidate.Revision;
         if (revision.Issues.Count != 0) throw new PublishException("Resolve blocked placements before publishing.");
-        if (candidate.Assets is { Problems.Count: > 0 } refused) throw new PublishException(string.Join(" ", refused.Problems));
+        if (candidate.PublishProblems is { Count: > 0 } refused) throw new PublishException(string.Join(" ", refused));
         var head = revision.Describe((world, version) => new PublishedWorld(world.Id, world.Name,
             creator, owner, gameId, version, world.Scenes.Count, world.StartingScene, DateTimeOffset.UtcNow));
         if (Worlds.FindByVersionHash(head.Version) != null) throw new PublicationConflict();
@@ -292,10 +315,20 @@ internal sealed partial class ConditionalRegistry : IDisposable
             var key = "assets/" + assets.AssetsHash;
             if (state.Get<AssetsRow>(key) is { } pinned)
             {
-                if (pinned.World != row.World || pinned.Payload != row.Payload) throw new PublicationConflict();
+                // An existing pin must be identical in every field (payload, each body's blob and type), and is
+                // condition-checked so it cannot change under this transaction.
+                if (JsonSerializer.Serialize(pinned with { Bodies = new SortedDictionary<string, AssetBody>(pinned.Bodies.ToDictionary(), StringComparer.Ordinal) })
+                    != JsonSerializer.Serialize(row with { Bodies = new SortedDictionary<string, AssetBody>(row.Bodies.ToDictionary(), StringComparer.Ordinal) }))
+                    throw new PublicationConflict();
+                state.Check(write, key);
             }
             else state.Put(write, key, row);
         }
+        // Retention: the version this publish supersedes stays readable for RetainFor; expired entries are pruned.
+        var previous = state.Get<HeadRow>("head/" + head.WorldId)?.Active;
+        var retained = (state.Get<List<Retained>>("retained/" + head.WorldId) ?? []).Where(r => r.Until > objects.Now && r.Version != head.Version).ToList();
+        if (previous != null && previous.Version != head.Version) retained.Add(new Retained(previous.Version, objects.Now + RetainFor));
+        state.Put(write, "retained/" + head.WorldId, retained);
         state.Put(write, "head/" + head.WorldId, new HeadRow(Guid.NewGuid().ToString("N"), owner, gameId, head));
         state.Put(write, "game/" + PublicationIndex.Id(owner, "game", gameId), new WorldLink(owner, gameId, head.WorldId));
         state.Put(write, operation, new Receipt(request, head));
@@ -317,6 +350,8 @@ internal sealed partial class ConditionalRegistry : IDisposable
         if (head.OwnerKey != owner) return UnpublishResult.NotOwner;
         var write = state.Write();
         state.Put(write, "head/" + id, new HeadRow(Guid.NewGuid().ToString("N"), owner, head.GameId, null));
+        // Unpublishing revokes every retained version's assets at once.
+        state.Put(write, "retained/" + id, new List<Retained>());
         Commit(write, ct);
         return UnpublishResult.Removed;
     }

@@ -41,7 +41,7 @@ the version and head. The row is `AssetsRow`: world, payload and bodies by SHA-2
   hashes to the version's pin.
 - `GET /assets/{version}/{bytesHash}` serves a body only if it is listed in that version's payload with the same
   type and its bytes hash to it.
-- Both are immutable, version-addressed and anonymous. A stored object that fails verification answers 503 with
+- Both are version-addressed and anonymous. Since batch 8 they are `no-store` and authorized on every read (see CatalogBatch8.md). A stored object that fails verification answers 503 with
   `no-store`. Unknown, unlisted or malformed addresses answer 404. Ordinary mode answers 404 (it pins no assets).
 - `/api/worlds/{id}` adds `assetsHash` and `assetsUrl` only for worlds that pin assets. Other worlds' details are
   byte-identical to before.

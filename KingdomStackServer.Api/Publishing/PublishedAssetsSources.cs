@@ -106,6 +106,29 @@ internal static class PublishedAssetsSources
     private static int Round(double value) => (int)Math.Floor(value + 0.5);
 
     /// <summary>
+    /// The variant key after the source hash for a use's framing: ":cover:x,y:WxH" (focus in hundredths, default the
+    /// middle) or ":contain:centred:WxH". Null when the framing is not valid.
+    /// </summary>
+    internal static string? Framing(string? fitText, double? focusX, double? focusY, out int? fx, out int? fy)
+    {
+        (fx, fy) = (null, null);
+        var fit = fitText ?? "cover";
+        if (fit == "contain") return $":contain:centred:{OutW}x{OutH}";
+        if (fit != "cover") return null;
+        var (x, y) = (focusX ?? 0.5, focusY ?? 0.5);
+        if (!double.IsFinite(x) || !double.IsFinite(y) || x is < 0 or > 1 || y is < 0 or > 1) return null;
+        (fx, fy) = (Round(x * 100), Round(y * 100));
+        return $":cover:{fx / 100}.{fx % 100:00},{fy / 100}.{fy % 100:00}:{OutW}x{OutH}";
+    }
+
+    internal static string? VariantFor(string? fit, JsonElement? focus)
+    {
+        double? Coord(string axis) => focus is { ValueKind: JsonValueKind.Object } f && f.TryGetProperty(axis, out var n) && n.ValueKind == JsonValueKind.Number ? n.GetDouble() : null;
+        if (focus is { } f0 && f0.ValueKind != JsonValueKind.Object) return null;
+        return Framing(fit, Coord("x"), Coord("y"), out _, out _);
+    }
+
+    /// <summary>
     /// Resolves every reference against the authoritative media, measures and hashes the bodies itself, and builds the
     /// canonical payload. Every problem is listed; nothing is built when there is one. No references gives no payload.
     /// </summary>
@@ -126,17 +149,9 @@ internal static class PublishedAssetsSources
                 if (reference.Library != "curated" || !ImageId.IsMatch(reference.Id)) { problems.Add($"{reference.Where}: the picture reference is not valid."); continue; }
                 if (media.Image(reference.Library, reference.Id) is not { } source) { problems.Add($"{reference.Where}: the picture {reference.Id} is not in the curated library."); continue; }
                 var fit = reference.Fit ?? "cover";
-                if (fit is not ("cover" or "contain")) { problems.Add($"{reference.Where}: the picture framing '{fit}' is not supported."); continue; }
-                int? fx = null, fy = null;
-                if (fit == "cover")
-                {
-                    var (x, y) = (reference.FocusX ?? 0.5, reference.FocusY ?? 0.5);
-                    if (!double.IsFinite(x) || !double.IsFinite(y) || x is < 0 or > 1 || y is < 0 or > 1) { problems.Add($"{reference.Where}: the picture focus must be between 0 and 1."); continue; }
-                    (fx, fy) = (Round(x * 100), Round(y * 100));
-                }
-                var key = fit == "cover"
-                    ? $"v1:{source.ContentHash}:cover:{fx / 100}.{fx % 100:00},{fy / 100}.{fy % 100:00}:{OutW}x{OutH}"
-                    : $"v1:{source.ContentHash}:contain:centred:{OutW}x{OutH}";
+                if (Framing(reference.Fit, reference.FocusX, reference.FocusY, out var fx, out var fy) is not { } framing)
+                { problems.Add($"{reference.Where}: the picture framing is not valid (cover with a focus between 0 and 1, or contain)."); continue; }
+                var key = $"v1:{source.ContentHash}{framing}";
                 if (!source.Renditions.TryGetValue(key, out var bytes)) { problems.Add($"{reference.Where}: the curated library has no {fit} rendition of {reference.Id} at this framing."); continue; }
                 var sniffed = MediaSniff.Image(bytes);
                 if (sniffed.Kind is not ("webp" or "png" or "jpeg") || sniffed.Animated || MediaSniff.Dimensions(bytes, sniffed.Kind) is not { } size || size.W != OutW || size.H != OutH)

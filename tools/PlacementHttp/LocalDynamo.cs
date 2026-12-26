@@ -116,35 +116,10 @@ internal sealed partial class LocalDynamo
             .OrderByDescending(h => h.PublishedAt).ToArray();
     }
 
-    internal static TransactWriteItemsRequest Build(CatalogWrite plan)
-    {
-        plan.Preflight();
-        var request = new TransactWriteItemsRequest { TransactItems = [] };
-        foreach (var change in plan.Actions)
-        {
-            var attributes = new Dictionary<string, AttributeValue> { ["pk"] = new() { S = change.Key } };
-            var absent = change.Expected == null;
-            var condition = absent ? "attribute_not_exists(#pk)" : "#body = :expected";
-            var names = absent ? new Dictionary<string, string> { ["#pk"] = "pk" }
-                : new Dictionary<string, string> { ["#body"] = "body" };
-            var values = absent ? null : new Dictionary<string, AttributeValue> { [":expected"] = new() { S = change.Expected } };
-            if (change.Replacement is { } body)
-            {
-                attributes.Add("body", new() { S = body });
-                request.TransactItems.Add(new() { Put = new Put
-                {
-                    TableName = Table, Item = attributes, ConditionExpression = condition,
-                    ExpressionAttributeNames = names, ExpressionAttributeValues = values
-                } });
-            }
-            else request.TransactItems.Add(new() { ConditionCheck = new ConditionCheck
-            {
-                TableName = Table, Key = attributes, ConditionExpression = condition,
-                ExpressionAttributeNames = names, ExpressionAttributeValues = values
-            } });
-        }
-        return request;
-    }
+    // Request construction is shared with the adapter so these checks run the real requests.
+    internal static TransactWriteItemsRequest Build(CatalogWrite plan, string? token = null) =>
+        DynamoRequests.Build(plan, Table, token);
+    internal const string TableName = Table;
 
     // Execute the actual request's expressions, not a second copy of the change plan.
     internal bool Execute(TransactWriteItemsRequest request, DateTimeOffset? clock = null)

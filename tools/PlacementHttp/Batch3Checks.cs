@@ -368,6 +368,8 @@ internal static class Batch3Checks
             generation["checkpoints"]![0]!["cutaway"] = cutaway("once");
             generation["checkpoints"]![1]!["id"] = "flag-end";
             generation["checkpoints"]![1]!["completes"] = true;
+            // The final milestone must show a screen (Patches' rule 5, refused at publish otherwise).
+            generation["checkpoints"]![1]!["cutaway"] = cutaway("once");
             generation["arrivals"]![0]!["cutaway"] = cutaway("once");
             generation["exits"]![0]!["cutaway"] = cutaway("every");
             game["cutaways"] = new JsonArray(new JsonObject
@@ -437,14 +439,15 @@ internal static class Batch3Checks
             var published = await Json(owner.PostAsJsonAsync("/api/worlds/publish", new { gameId = "story", operationId = "story-1", placementTicket = preview["placementTicket"]!.GetValue<string>() }));
             var world = await (await Expect(owner.GetAsync($"/api/worlds/{published["worldId"]!.GetValue<string>()}"), 200)).Content.ReadAsStringAsync();
             // Today's publish contract has no Story Screens or effects: they are carried by the save and dropped by publish.
-            Require(!world.Contains("cutaway-intro") && !world.Contains("flag-end") && !world.Contains("cue-1"), "the published world carries none of the additive fields yet");
+            // Since batch 8 the used Story Screens and milestones are typed fields of the published world; effects wait for v1.
+            Require(world.Contains("\"storyScreens\"") && world.Contains("cutaway-intro") && world.Contains("flag-end") && !world.Contains("cue-1"), "the published world carries the typed Story Screens and milestones, and no effects yet");
         }
         finally
         {
             await legacy.DisposeAsync();
             await catalog.DisposeAsync();
         }
-        Pass("#166 additive fields (marker cutaways, milestone id and completes, game.cutaways, game.opening, opaque game.effects) round-trip exactly through /api/games in legacy and catalog modes, leave the parsed scene settings and the published world definition unchanged, and the document previews and publishes through the catalog host; the published world carries none of the typed fields yet (they wait for the confirmed shapes), and since batch 7 it pins the screens' media by assetsHash");
+        Pass("#166 additive fields (marker cutaways, milestone id and completes, game.cutaways, game.opening, opaque game.effects) round-trip exactly through /api/games in legacy and catalog modes, leave the parsed scene settings and the published world definition unchanged, and the document previews and publishes through the catalog host; the published world carries the typed Story Screens and milestones (batch 8) with their media pinned by assetsHash (batch 7), and no effects yet");
     }
 
     // --- #59 review: strict mode enforces the expected revision and a durable key on DELETE

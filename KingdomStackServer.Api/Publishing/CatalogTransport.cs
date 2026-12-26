@@ -47,6 +47,8 @@ internal static class CatalogOutcomes
     internal const string RevisionRequired = "revision-required";
     /// <summary>The source of a move or copy does not exist for this owner (404). Another owner's game looks the same.</summary>
     internal const string SourceMissing = "source-missing";
+    /// <summary>A stored object failed verification on read (503); it is never substituted or cached.</summary>
+    internal const string Integrity = "integrity";
     internal const string Header = "X-Ks-Outcome";
 }
 

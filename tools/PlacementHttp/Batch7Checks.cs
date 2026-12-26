@@ -97,7 +97,7 @@ internal static class Batch7Checks
         Require(manifest.IsSuccessStatusCode, $"the manifest of {version} is served, got {(int)manifest.StatusCode}");
         var bytes = await manifest.Content.ReadAsByteArrayAsync();
         Require(PublishedAssets.Verify(bytes, worldId, assetsHash).Count == 0, "the served manifest is canonical for the world and hashes to the pinned assetsHash");
-        Require(manifest.Headers.CacheControl?.ToString().Contains("immutable") == true, "and is served as immutable");
+        Require(manifest.Headers.CacheControl?.ToString() == "no-store", "and is never cached (no-store) until a CDN revocation policy is approved");
         return new Published(worldId, version, assetsHash, JsonNode.Parse(bytes)!);
     }
 
@@ -147,7 +147,7 @@ internal static class Batch7Checks
         await Expect(guest.GetAsync($"/assets/{published.Version}/{H('9')}"), 404);
         await Expect(guest.GetAsync($"/assets/{published.Version}/not-a-hash"), 404);
         await Expect(guest.GetAsync($"/assets/0000000000000000/manifest.json"), 404);
-        Pass($"pin and read: publishing a world whose opening Story Screen uses a curated picture, music and a cue pins assetsHash {published.AssetsHash[..8]}…; the payload's bytes, types, sizes, durations and decoded sizes are the server's own; /assets/{{version}}/manifest.json verifies against the pin and each listed body is served byte-for-byte with its type; unlisted, malformed and unknown addresses answer 404");
+        Pass($"pin and read: publishing a world whose opening Story Screen uses a curated picture, music and a cue pins assetsHash {published.AssetsHash[..8]}…; the payload's bytes, types, sizes, durations and decoded sizes are the server's own; /assets/{{version}}/manifest.json verifies against the pin, is served no-store, and each listed body is served byte-for-byte with its type; unlisted, malformed and unknown addresses answer 404");
         return published;
     }
 

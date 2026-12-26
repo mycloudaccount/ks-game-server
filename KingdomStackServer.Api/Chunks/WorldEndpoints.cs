@@ -150,21 +150,23 @@ public static class WorldEndpoints
 
         // #155: a published version's pictures and sounds, pinned by the version's assetsHash and verified on every read
         // (the payload must be canonical and hash to the pin; a body must be listed in it and match its hash). Only the
-        // isolated registry pins assets; ordinary mode has none. Version-addressed, so the bytes never change.
+        // isolated registry pins assets; ordinary mode has none. Every read is authorized against the world's current or
+        // retained versions, so nothing is cached (no-store) until a CDN policy for revocation is approved.
         IResult Asset(string version, string? bytesHash, WorldRegistry registry, HttpContext context)
         {
             if (registry.Verified is not { } verified || version.Length != 16 || !version.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
                 return Results.NotFound();
             try
             {
+                context.Response.Headers.CacheControl = "no-store";
                 if (verified.Asset(version, bytesHash) is not { } asset) return Results.NotFound();
-                context.Response.Headers.CacheControl = ImmutableCacheControl;
                 return Results.Bytes(asset.Bytes, asset.Type);
             }
             catch (InvalidDataException)
             {
                 context.Response.Headers.CacheControl = "no-store";
-                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+                context.Response.Headers[CatalogOutcomes.Header] = CatalogOutcomes.Integrity;
+                return Results.Problem("The published assets failed verification.", statusCode: StatusCodes.Status503ServiceUnavailable);
             }
         }
         app.MapGet("/assets/{version}/manifest.json", (string version, WorldRegistry registry, HttpContext context) => Asset(version, null, registry, context)).AllowAnonymous();
@@ -408,10 +410,18 @@ public static class WorldEndpoints
     /// </summary>
     private static IResult WithAssets<T>(WorldDefinition world, string version, T details)
     {
-        if (world.AssetsHash is not { } assetsHash) return Results.Ok(details);
+        if (world.AssetsHash is null && world.StoryScreens is null && world.Scenes.All(s => s.Milestones is null)) return Results.Ok(details);
+        var web = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web) { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
         var node = System.Text.Json.JsonSerializer.SerializeToNode(details, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!.AsObject();
-        node["assetsHash"] = assetsHash;
-        node["assetsUrl"] = $"/assets/{version}/manifest.json";
+        // #166: the published Story Screens and each scene's milestones, exactly as in the version (nulls left out).
+        if (world.StoryScreens is { } screens) node["storyScreens"] = System.Text.Json.JsonSerializer.SerializeToNode(screens, web);
+        for (var i = 0; i < world.Scenes.Count; i++)
+            if (world.Scenes[i].Milestones is { } milestones) node["scenes"]![i]!["milestones"] = System.Text.Json.JsonSerializer.SerializeToNode(milestones, web);
+        if (world.AssetsHash is { } assetsHash)
+        {
+            node["assetsHash"] = assetsHash;
+            node["assetsUrl"] = $"/assets/{version}/manifest.json";
+        }
         return Results.Ok(node);
     }
 

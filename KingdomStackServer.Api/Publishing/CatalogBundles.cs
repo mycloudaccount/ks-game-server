@@ -7,8 +7,8 @@ namespace KingdomStackServer.Api.Publishing;
 internal sealed record BundleFile(string Digest, long Length, string ContentType);
 
 /// <summary>
-/// A stack stamp or saved character as the catalog lists it: the stored document plus its named sidecar files
-/// (preview.png, thumbnail.png, sprites.png, sprites.json). Deleted rows are tombstones with no files.
+/// A stack stamp, saved character or particle effect as the catalog lists it: the stored document plus its named sidecar
+/// files (preview.png, thumbnail.png, sprites.png, sprites.json). Deleted rows are tombstones with no files.
 /// </summary>
 internal sealed record BundleListing(
     string Kind,
@@ -19,7 +19,9 @@ internal sealed record BundleListing(
     DateTimeOffset Created,
     DateTimeOffset Modified,
     bool Deleted = false,
-    string? DocumentRevision = null)
+    string? DocumentRevision = null,
+    string? Name = null,
+    string? Summary = null)
 {
     /// <summary>
     /// The revision clients see as the document's ETag. Sidecar-only changes (sprites) keep it, as the legacy store keeps
@@ -28,21 +30,33 @@ internal sealed record BundleListing(
     internal string ClientRevision => DocumentRevision ?? Revision;
 }
 
+/// <summary>Which bundle holds a name within an owner and kind. A null Id is a released name.</summary>
+internal sealed record NameRow(string? Id);
+
 /// <summary>
 /// One bundle change. A null Document keeps the stored document. A null PlacementInput leaves the registry's source row
-/// untouched (so publication tickets stay valid); otherwise it becomes the new source body the registry reads.
+/// untouched (so publication tickets stay valid); otherwise it becomes the new source body the registry reads. Name is
+/// claimed atomically for kinds with unique names; Summary is what list pages show, so listing never reads documents.
 /// </summary>
 internal sealed record BundleWrite(
     byte[]? Document,
     IReadOnlyDictionary<string, (byte[] Bytes, string ContentType)> Put,
     IReadOnlyCollection<string> Remove,
-    byte[]? PlacementInput);
+    byte[]? PlacementInput,
+    string? Name = null,
+    string? Summary = null);
 
 public sealed partial class CatalogSources
 {
     internal static string BundlePartition(string owner, string kind) => "listing/" + PublicationIndex.Id(owner, "listing", kind);
 
     internal static string BundleKey(string owner, string kind, string id) => BundlePartition(owner, kind) + "/" + id;
+
+    /// <summary>Stamps and characters have names unique per owner, compared case-insensitively, as the legacy controllers enforce.</summary>
+    private static bool HasUniqueNames(string kind) => kind is "stamp" or "character";
+
+    internal static string NameKey(string owner, string kind, string name) =>
+        "name/" + PublicationIndex.Id(owner, "name:" + kind, name.Trim().ToLowerInvariant());
 
     /// <summary>The registry's source row for kinds it reads as placement inputs; null for other bundles (particle effects).</summary>
     private static string? BundleSource(string owner, string kind, string id) =>
@@ -74,34 +88,51 @@ public sealed partial class CatalogSources
         return (entry, entry.Document is { } document ? await Body(document, ct) : []);
     }
 
-    /// <summary>One live sidecar file of a bundle.</summary>
+    /// <summary>
+    /// One live sidecar file of a bundle. When the caller pins a bundle revision (RequestPin) and the bundle has moved on,
+    /// the read is refused as stale instead of returning a file of a different revision.
+    /// </summary>
     internal async Task<(BundleListing Entry, BundleFile File, byte[] Bytes)?> ReadBundleFileAsync(string owner, string kind, string id, string name, CancellationToken ct)
     {
         var state = await catalog.SnapshotAsync(ct, BundleKey(owner, kind, id));
-        if (state.Get<BundleListing>(BundleKey(owner, kind, id)) is not { Deleted: false } entry
-            || !entry.Files.TryGetValue(name, out var file)) return null;
+        if (state.Get<BundleListing>(BundleKey(owner, kind, id)) is not { Deleted: false } entry) return null;
+        if (RequestPin?.Invoke() is { Length: > 0 } pin && PinnedRevision(pin) != entry.Revision)
+            throw new CatalogRefused(CatalogOutcomes.Stale, "The bundle changed since the pinned revision. Reload it and its files together.");
+        if (!entry.Files.TryGetValue(name, out var file)) return null;
         return (entry, file, await Body(file, ct));
     }
 
-    /// <summary>Live bundles of one kind for an owner, in id order, each with its document bytes.</summary>
-    internal async Task<IReadOnlyList<(BundleListing Entry, byte[] Document)>> ListBundlesAsync(string owner, string kind, CancellationToken ct)
+    /// <summary>
+    /// Live bundles of one kind for an owner, in id order. Rows written with a summary are returned without reading their
+    /// documents; only older rows without one fall back to a document read. Bounded by the partition page limit.
+    /// </summary>
+    internal async Task<IReadOnlyList<(BundleListing Entry, byte[]? Document)>> ListBundlesAsync(string owner, string kind, CancellationToken ct)
     {
         var rows = await catalog.ListPartitionAsync(BundlePartition(owner, kind), ct);
-        var result = new List<(BundleListing, byte[])>();
+        var result = new List<(BundleListing, byte[]?)>();
         foreach (var (_, body) in rows)
         {
             var entry = JsonSerializer.Deserialize<BundleListing>(body) ?? throw new InvalidDataException("Unreadable bundle row.");
-            if (entry is { Deleted: false, Document: { } document }) result.Add((entry, await Body(document, ct)));
+            if (entry is not { Deleted: false, Document: { } document }) continue;
+            result.Add((entry, entry.Summary == null ? await Body(document, ct) : null));
         }
         return result;
     }
 
+    /// <summary>Whether another live bundle of this kind already holds the name. One point read; no listing.</summary>
+    internal async Task<bool> NameTakenAsync(string owner, string kind, string name, string? excludeId, CancellationToken ct)
+    {
+        var key = NameKey(owner, kind, name);
+        var state = await catalog.SnapshotAsync(ct, key);
+        return state.Get<NameRow>(key)?.Id is { } holder && !string.Equals(holder, excludeId, StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>
-    /// Commits a bundle change as one transaction over the listing row and (when the placement input changes) the
-    /// registry's source row. <paramref name="expectedRevision"/> is the revision the caller built the change from, or
-    /// null when the bundle must not exist. Every new file is staged before the transaction, so the document and its
-    /// sidecars always change together or not at all. <paramref name="fingerprint"/> identifies the request for an
-    /// Idempotency-Key receipt committed in the same transaction.
+    /// Commits a bundle change as one transaction over the listing row, the registry's source row (when the placement input
+    /// changes) and the name rows (when the name changes). <paramref name="expectedRevision"/> is the revision the caller
+    /// built the change from, or null when the bundle must not exist. Every new file is staged before the transaction, so
+    /// the document and its sidecars always change together or not at all. <paramref name="fingerprint"/> identifies the
+    /// request for an Idempotency-Key receipt committed in the same transaction.
     /// </summary>
     internal async Task<BundleListing> CommitBundleAsync(string owner, string kind, string id, string? expectedRevision, BundleWrite write, string fingerprint, CancellationToken ct)
     {
@@ -130,11 +161,13 @@ public sealed partial class CatalogSources
         var document = write.Document is { } doc ? Stage(doc, "application/json") : live!.Document;
         var now = time.GetUtcNow();
         var revision = NewRevision();
+        var newName = write.Name ?? live?.Name;
         var entry = new BundleListing(kind, id, revision, document, files, live?.Created ?? now, now,
-            DocumentRevision: write.Document != null ? revision : live!.ClientRevision);
+            DocumentRevision: write.Document != null ? revision : live!.ClientRevision, Name: newName, Summary: write.Summary ?? live?.Summary);
 
         var plan = Plan(state);
         state.Put(plan, listingKey, entry);
+        await ClaimName(state, plan, owner, kind, id, live?.Name, newName, ct);
         if (write.PlacementInput is { } placement)
         {
             if (sourceKey == null) throw new InvalidOperationException($"Bundles of kind '{kind}' have no placement input.");
@@ -148,7 +181,28 @@ public sealed partial class CatalogSources
         return entry;
     }
 
-    /// <summary>Tombstones a bundle and its registry source in one transaction. False when nothing live exists.</summary>
+    /// <summary>
+    /// Moves a unique name from <paramref name="oldName"/> to <paramref name="newName"/> inside the same transaction. The
+    /// new name row must be free (or already this bundle's); otherwise the write is refused, so two concurrent requests can
+    /// never both take one name.
+    /// </summary>
+    private async Task ClaimName(PublicationIndex state, CatalogWrite plan, string owner, string kind, string id, string? oldName, string? newName, CancellationToken ct)
+    {
+        if (!HasUniqueNames(kind)) return;
+        var oldKey = oldName is { } o ? NameKey(owner, kind, o) : null;
+        var newKey = newName is { } n ? NameKey(owner, kind, n) : null;
+        if (oldKey == newKey) return;
+        await state.PreloadAsync(new[] { oldKey, newKey }.OfType<string>(), ct);
+        if (newKey != null)
+        {
+            if (state.Get<NameRow>(newKey)?.Id is { } holder && holder != id)
+                throw new CatalogRefused(CatalogOutcomes.Stale, "Another item already has this name.");
+            state.Put(plan, newKey, new NameRow(id));
+        }
+        if (oldKey != null) state.Put(plan, oldKey, new NameRow(null));
+    }
+
+    /// <summary>Tombstones a bundle, its registry source and its name in one transaction. False when nothing live exists.</summary>
     internal async Task<bool> DeleteBundleAsync(string owner, string kind, string id, CancellationToken ct)
     {
         var fingerprint = Fingerprint("delete-bundle", kind, id);
@@ -156,15 +210,32 @@ public sealed partial class CatalogSources
         var sourceKey = BundleSource(owner, kind, id);
         var state = await BundleSnapshot(owner, kind, id, ct, withReceipt: true);
         if (StoredReplay(state, owner, fingerprint) is { } replayed) return replayed == "true";
-        if (state.Get<BundleListing>(listingKey) is not { Deleted: false } prior) return false;
+        if (state.Get<BundleListing>(listingKey) is not { Deleted: false } prior)
+        {
+            await RecordNoOp(state, owner, fingerprint, ct);
+            return false;
+        }
         var revision = NewRevision();
         var plan = Plan(state);
-        state.Put(plan, listingKey, prior with { Revision = revision, Document = null, Files = new Dictionary<string, BundleFile>(), Modified = time.GetUtcNow(), Deleted = true });
+        state.Put(plan, listingKey, prior with { Revision = revision, Document = null, Files = new Dictionary<string, BundleFile>(), Modified = time.GetUtcNow(), Deleted = true, Name = null, Summary = null });
         if (sourceKey != null) state.Put(plan, sourceKey, new SourceRef(revision, null));
+        await ClaimName(state, plan, owner, kind, id, prior.Name, null, ct);
         AddReceipt(state, plan, owner, fingerprint, "true");
         catalog.Admit(state, plan);
         await Commit(state, plan, $"bundle-delete/{owner}/{kind}/{id}/{revision}", ct);
         return true;
+    }
+
+    /// <summary>
+    /// The bundle revision named by a pin. Accepts the ETag exactly as asset responses publish it (optionally weak,
+    /// quoted, with the "v2-" prefix from AssetResponseHeaders) or the bare revision.
+    /// </summary>
+    private static string PinnedRevision(string pin)
+    {
+        var value = pin.Trim();
+        if (value.StartsWith("W/", StringComparison.Ordinal)) value = value[2..];
+        value = value.Trim('"');
+        return value.StartsWith("v2-", StringComparison.Ordinal) ? value[3..] : value;
     }
 
     private async Task<byte[]> Body(BundleFile file, CancellationToken ct)

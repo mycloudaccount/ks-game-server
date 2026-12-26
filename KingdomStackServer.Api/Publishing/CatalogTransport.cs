@@ -43,6 +43,8 @@ internal static class CatalogOutcomes
     internal const string KeyReused = "key-reused";
     /// <summary>The Idempotency-Key's receipt has expired; the original result can no longer be recovered.</summary>
     internal const string KeyExpired = "key-expired";
+    /// <summary>The composition requires an expected revision (If-Match, or If-None-Match: * to create) and none was sent.</summary>
+    internal const string RevisionRequired = "revision-required";
     internal const string Header = "X-Ks-Outcome";
 }
 

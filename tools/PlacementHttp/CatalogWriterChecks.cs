@@ -426,9 +426,10 @@ internal static class CatalogWriterChecks
         internal readonly RecordingS3 S3;
         private readonly CatalogOptions? catalogOptions;
         private readonly string? worldsBucket;
+        private readonly bool requireRevision;
 
         // The registry reserves a share of the process-wide worker budget, so only hosts that publish create one.
-        internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null)
+        internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null, bool requireRevision = false)
         {
             this.storage = storage;
             this.catalog = catalog;
@@ -436,6 +437,7 @@ internal static class CatalogWriterChecks
             catalogOptions = options;
             S3 = s3 ?? new RecordingS3();
             this.worldsBucket = worldsBucket;
+            this.requireRevision = requireRevision;
             Transport = new FakeCatalog(storage.db, () => storage.Now);
             _ = Server;
         }
@@ -479,6 +481,19 @@ internal static class CatalogWriterChecks
                     {
                         // The composition supplies the caller's Idempotency-Key from the request headers.
                         RequestKey = () => sp.GetRequiredService<IHttpContextAccessor>().HttpContext?.Request.Headers["Idempotency-Key"].ToString(),
+                        // Expected revision from If-Match / If-None-Match: *, the revision back as the ETag header, and ?rev= as a read pin.
+                        RequestRevision = () =>
+                        {
+                            var request = sp.GetRequiredService<IHttpContextAccessor>().HttpContext?.Request;
+                            return (request?.Headers.IfMatch.ToString(), request?.Headers.IfNoneMatch.ToString() == "*");
+                        },
+                        ReportRevision = revision =>
+                        {
+                            if (sp.GetRequiredService<IHttpContextAccessor>().HttpContext?.Response is { HasStarted: false } response)
+                                response.Headers.ETag = $"\"{revision}\"";
+                        },
+                        RequestPin = () => sp.GetRequiredService<IHttpContextAccessor>().HttpContext?.Request.Query["rev"].ToString(),
+                        RequireRevision = requireRevision,
                     });
                 // The registry's own request gate and error mapping, as the separately reviewed composition would add it.
                 services.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter>(_ => new DispatchFilter(() => registry));
@@ -504,8 +519,10 @@ internal static class CatalogWriterChecks
     }
 
     // Private bodies stored where the registry reads them, named by digest.
-    private sealed class StorageBodies(FakePublication storage) : IPrivateBodies
+    internal sealed class StorageBodies(FakePublication storage) : IPrivateBodies
     {
+        /// <summary>Body reads across all hosts, so checks can prove a listing reads no documents.</summary>
+        internal static int Reads;
         public Task PutAsync(string digest, byte[] data, CancellationToken ct)
         {
             if (storage.Stage(data).Digest != digest) throw new InvalidDataException("Body does not match its digest.");
@@ -514,6 +531,7 @@ internal static class CatalogWriterChecks
 
         public Task<byte[]?> GetAsync(string digest, int maxBytes, CancellationToken ct)
         {
+            Interlocked.Increment(ref Reads);
             try { return Task.FromResult<byte[]?>(storage.Fetch(new BlobRef(digest, 0), maxBytes)); }
             catch (KeyNotFoundException) { return Task.FromResult<byte[]?>(null); }
         }

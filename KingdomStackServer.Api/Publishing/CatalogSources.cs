@@ -67,6 +67,38 @@ public sealed partial class CatalogSources
     /// <summary>Budget for each private body staging or read, inside the request's overall deadline.</summary>
     internal TimeSpan BodyDeadline { get; init; } = TimeSpan.FromSeconds(20);
 
+    /// <summary>
+    /// The caller's expected game revision for the current request: If-Match (the revision it loaded) or If-None-Match: *
+    /// (create only). Supplied by the composition from the request headers.
+    /// </summary>
+    internal Func<(string? IfMatch, bool CreateOnly)>? RequestRevision { get; init; }
+
+    /// <summary>
+    /// When true, a write to an existing game must state the revision it was built from, so a draft loaded before a
+    /// competing save can never overwrite it. Off by default to keep legacy clients working unchanged.
+    /// </summary>
+    internal bool RequireRevision { get; init; }
+
+    /// <summary>Receives the committed or read game revision, so the composition can return it as the ETag header.</summary>
+    internal Action<string>? ReportRevision { get; init; }
+
+    /// <summary>A bundle revision the caller pins a sidecar read to (for example ?rev=), so files of two revisions are never mixed.</summary>
+    internal Func<string?>? RequestPin { get; init; }
+
+    private (string? IfMatch, bool CreateOnly) ExpectedRevision()
+    {
+        var (ifMatch, createOnly) = RequestRevision?.Invoke() ?? (null, false);
+        return (string.IsNullOrWhiteSpace(ifMatch) ? null : ifMatch.Trim().Trim('"'), createOnly);
+    }
+
+    private static void CheckExpected(string? liveRevision, string? ifMatch, bool createOnly, bool required)
+    {
+        if (createOnly && liveRevision != null) throw new CatalogRefused(CatalogOutcomes.Stale, "The object already exists.");
+        if (ifMatch != null && ifMatch != liveRevision) throw new CatalogRefused(CatalogOutcomes.Stale, "The object changed since this revision was loaded.");
+        if (required && liveRevision != null && ifMatch == null && !createOnly)
+            throw new CatalogRefused(CatalogOutcomes.RevisionRequired, "State the revision this write was built from (If-Match).");
+    }
+
     // ---- keys ----
 
     /// <summary>A top-level "{id}.json" is a save; anything else under the games root is an upload.</summary>
@@ -152,12 +184,19 @@ public sealed partial class CatalogSources
     internal async Task<bool> DeleteAsync(string owner, string path, CancellationToken ct)
     {
         path = NormalizePath(path);
-        var fingerprint = Fingerprint("delete-game", path);
+        var (ifMatch, _) = ExpectedRevision();
+        var fingerprint = Fingerprint("delete-game", path, ifMatch);
         var source = SourceKey(owner, path);
         var listing = ListingKey(owner, path);
         var state = await Snapshot(owner, ct, source, listing);
         if (StoredReplay(state, owner, fingerprint) is { } replayed) return replayed == "true";
-        if (state.Get<GameListing>(listing) is not { Deleted: false } prior) return false;
+        if (state.Get<GameListing>(listing) is not { Deleted: false } prior)
+        {
+            // A definite no-op is recorded too, so replaying this key after the id is re-created cannot delete the new object.
+            await RecordNoOp(state, owner, fingerprint, ct);
+            return false;
+        }
+        CheckExpected(prior.Revision, ifMatch, false, false);
         var plan = Plan(state);
         var revision = NewRevision();
         state.Put(plan, source, new SourceRef(revision, null));
@@ -174,16 +213,22 @@ public sealed partial class CatalogSources
         if (removed == path) throw new SourceRejected("A move needs two different paths.");
         if (write.Data.Length > MaxBody) throw new CatalogLimit($"The object is {write.Data.Length} bytes. The limit is {MaxBody}.");
         var digest = Convert.ToHexString(SHA256.HashData(write.Data));
-        var fingerprint = Fingerprint("write-game", path, removed, digest, write.ContentType, write.GameId, write.Name, write.Format, write.Schema, write.SchemaVersion);
+        var (ifMatch, createOnly) = ExpectedRevision();
+        var fingerprint = Fingerprint("write-game", path, removed, digest, write.ContentType, write.GameId, write.Name, write.Format, write.Schema, write.SchemaVersion, ifMatch, createOnly);
         var source = SourceKey(owner, path);
         var listing = ListingKey(owner, path);
         var keys = new List<string> { source, listing };
         if (removed != null) keys.AddRange([SourceKey(owner, removed), ListingKey(owner, removed)]);
         var state = await Snapshot(owner, ct, keys.ToArray());
         if (StoredReplay(state, owner, fingerprint) is { } replayed)
-            return JsonSerializer.Deserialize<GameListing>(replayed) ?? throw new InvalidDataException("Unreadable receipt.");
+        {
+            var original = JsonSerializer.Deserialize<GameListing>(replayed) ?? throw new InvalidDataException("Unreadable receipt.");
+            ReportRevision?.Invoke(original.Revision);
+            return original;
+        }
 
         var prior = state.Get<GameListing>(listing);
+        CheckExpected(prior is { Deleted: false } ? prior.Revision : null, ifMatch, createOnly, RequireRevision);
         var now = time.GetUtcNow();
         var revision = NewRevision();
         var entry = new GameListing(path, IsSavePath(path) ? "save" : "upload", write.GameId, write.Name, write.Format, write.Schema,
@@ -205,7 +250,18 @@ public sealed partial class CatalogSources
         catalog.Admit(state, plan);
         await PutBody(digest, write.Data, ct);
         await Commit(state, plan, $"write/{owner}/{path}/{revision}", ct);
+        ReportRevision?.Invoke(revision);
         return entry;
+    }
+
+    /// <summary>Commits only the receipt for a request that definitely changed nothing (when it carries a key).</summary>
+    private async Task RecordNoOp(PublicationIndex state, string owner, string fingerprint, CancellationToken ct)
+    {
+        if (CurrentKey() is null) return;
+        var plan = Plan(state);
+        AddReceipt(state, plan, owner, fingerprint, "false");
+        catalog.Admit(state, plan);
+        await Commit(state, plan, $"no-op/{owner}/{fingerprint[..16]}", ct);
     }
 
     /// <summary>A write plan against the pinned route, or a fenced refusal when the route is not writable.</summary>
@@ -268,6 +324,7 @@ public sealed partial class CatalogSources
             throw new InvalidDataException("The listing and source rows disagree.");
         var data = await GetBody(blob.Digest, ct) ?? throw new InvalidDataException("A committed body is missing.");
         if (data.Length != blob.Length) throw new InvalidDataException("A committed body has the wrong length.");
+        ReportRevision?.Invoke(entry.Revision);
         return (entry, data);
     }
 

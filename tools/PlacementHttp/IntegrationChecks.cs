@@ -85,10 +85,25 @@ internal static class IntegrationChecks
         var recovered = await Json(Keyed(aliceQuick, key, c => c.PostAsJsonAsync("/api/games", Canonical("o2", "Unknown", 1))));
         Require(Seq(storage) == seq && recovered["gameId"]!.GetValue<string>() == "o2", "resending with the same key after an unknown outcome recovers the committed write without writing again");
 
+        // Admitted saves are held at their write until every other request has been answered, so the flood overlaps
+        // deterministically instead of depending on machine timing (it passed or failed by load before).
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        a.Transport.BeforeWrite = () => gate.Task;
         var flood = Enumerable.Range(0, 30).Select(i => alice.PostAsJsonAsync("/api/games", Canonical($"busy{i}", "Busy", i))).ToList();
+        var settled = System.Diagnostics.Stopwatch.StartNew();
+        var answered = -1;
+        while (settled.Elapsed < TimeSpan.FromSeconds(10))
+        {
+            var now = flood.Count(t => t.IsCompleted);
+            if (now == answered && now > 0 && settled.Elapsed > TimeSpan.FromSeconds(1)) break;
+            answered = now;
+            await Task.Delay(100);
+        }
+        a.Transport.BeforeWrite = null;
+        gate.SetResult();
         await Task.WhenAll(flood);
         var busy = flood.Where(t => t.Result.StatusCode == HttpStatusCode.ServiceUnavailable).ToList();
-        Require(busy.Count > 0 && busy.All(t => t.Result.Headers.TryGetValues(CatalogOutcomes.Header, out var v) && v.Single() == CatalogOutcomes.Busy), "admission refusals say busy");
+        Require(busy.Count > 0 && busy.All(t => t.Result.Headers.TryGetValues(CatalogOutcomes.Header, out var v) && v.Single() == CatalogOutcomes.Busy), "admission refusals say busy: " + string.Join(", ", flood.GroupBy(t => $"{(int)t.Result.StatusCode}/{(t.Result.Headers.TryGetValues(CatalogOutcomes.Header, out var o) ? o.Single() : "-")}").Select(g => $"{g.Key} x{g.Count()}")));
         Pass($"machine-readable outcomes: a lost race answers 409 stale, a closed attempt 409 retry, a frozen route 409 fenced, an unrecoverable commit 503 unknown (resolved by resending the same key, no second write), and {busy.Count} admission refusals 503 busy");
     }
 

@@ -1,6 +1,6 @@
 # #155 batch 4: bounded listing and legacy import reconciliation (#59 review)
 
-Run: `dotnet run -c Release --project tools/PlacementHttp -- --catalog-batch4` (7 checks, offline, no cloud).
+Run: `dotnet run -c Release --project tools/PlacementHttp -- --catalog-batch4` (8 checks, offline, no cloud).
 
 The import is internal and unwired. Nothing at startup, no route and no registration calls it, so the startup inventory
 is unchanged.
@@ -50,6 +50,9 @@ unique name, list summary and registry placement input.
 | `import.idMismatch` | The document's id differs from its key. |
 | `import.duplicatePath` | Two games-root objects normalize to the same path. |
 | `import.duplicateId` | Two bundles share an id. |
+| `import.badPath` | A games-root path that is empty or ambiguous. |
+| `import.tooLarge` | A save, document or sidecar over `MaxBody`. |
+| `import.caps` | Over 2048 objects or 128 MiB, or over 512 named items in one owner and kind. |
 
 ### `ApplyAsync`
 
@@ -92,7 +95,15 @@ the name row holder and the registry source row.
    - an untrimmed name.
 
    They give 6 sorted findings, and the blocked import writes no row.
-7. **Conflict.** A different game already at an imported path stops the import with `import.conflict`, and the existing
+7. **Preflight (#61 review).** Each of these is a finding before any write:
+   - an ambiguous path;
+   - a save or sidecar over `MaxBody`;
+   - a torn save, or a save that is not a JSON object;
+   - save metadata naming another game;
+   - a duplicate id.
+
+   The caps (2048 objects, 128 MiB, and 512 named items per owner and kind) refuse oversized input before any pairwise comparison. `VerifyAsync` reads every stored sidecar and placement-input body back and compares its bytes.
+8. **Conflict.** A different game already at an imported path stops the import with `import.conflict`, and the existing
    game is unchanged.
 
 ## Not done here

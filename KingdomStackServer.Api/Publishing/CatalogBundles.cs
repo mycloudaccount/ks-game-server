@@ -298,6 +298,10 @@ public sealed partial class CatalogSources
         return value.StartsWith("v2-", StringComparison.Ordinal) ? value[3..] : value;
     }
 
+    /// <summary>A committed private body by digest and length, for import verification.</summary>
+    internal Task<byte[]> ReadBodyAsync(string digest, long length, string contentType, CancellationToken ct) =>
+        Body(new BundleFile(digest, length, contentType), ct);
+
     private async Task<byte[]> Body(BundleFile file, CancellationToken ct)
     {
         var bytes = await GetBody(file.Digest, ct) ?? throw new InvalidDataException("A committed bundle file is missing.");

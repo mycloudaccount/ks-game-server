@@ -36,10 +36,43 @@ internal static class CatalogImport
 {
     private static bool HasUniqueNames(string kind) => kind is "stamp" or "character";
 
+    /// <summary>Input caps, the extractor's: objects, total bytes, and named items compared per owner and kind.</summary>
+    internal const int MaxObjects = 2048;
+    internal const long MaxBytes = 128L * 1024 * 1024;
+    internal const int MaxNamedPerScope = 512;
+
     /// <summary>Every blocking finding for this import, sorted. Empty means it can be applied.</summary>
     internal static IReadOnlyList<ImportFinding> Check(IReadOnlyList<LegacySave> saves, IReadOnlyList<LegacyBundle> bundles, Func<string, byte[], DescribedBundle> describe)
     {
         var findings = new List<ImportFinding>();
+        // Caps first: nothing else is examined (or compared pairwise) for an input past them.
+        var objects = saves.Count + bundles.Sum(b => 1 + b.Files.Count);
+        var bytes = saves.Sum(s => (long)s.Write.Data.Length) + bundles.Sum(b => (long)b.Document.Length + b.Files.Values.Sum(f => (long)f.Bytes.Length));
+        if (objects > MaxObjects || bytes > MaxBytes)
+            return [new("import.caps", "", "input", $"{objects} objects, {bytes} bytes", $"The input is over {MaxObjects} objects or {MaxBytes} bytes.")];
+        foreach (var save in saves)
+        {
+            string path;
+            try { path = CatalogSources.NormalizePath(save.Write.Path); }
+            catch (SourceRejected) { findings.Add(new("import.badPath", save.Owner, "game", save.Write.Path, "The path is empty or ambiguous.")); continue; }
+            if (save.Write.Data.Length > CatalogSources.MaxBody)
+                findings.Add(new("import.tooLarge", save.Owner, "game", path, $"{save.Write.Data.Length} bytes; the limit is {CatalogSources.MaxBody}."));
+            if (!CatalogSources.IsSavePath(path)) continue;
+            var id = path[..^5];
+            if (save.Write.GameId != id)
+                findings.Add(new("import.idMismatch", save.Owner, "game", path, $"The save's metadata names game '{save.Write.GameId}'."));
+            try
+            {
+                using var document = System.Text.Json.JsonDocument.Parse(save.Write.Data, new System.Text.Json.JsonDocumentOptions { MaxDepth = 256 });
+                if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+                    findings.Add(new("import.unreadable", save.Owner, "game", path, "A save must be a JSON object."));
+            }
+            catch (System.Text.Json.JsonException e) { findings.Add(new("import.unreadable", save.Owner, "game", path, e.Message)); }
+        }
+        foreach (var bundle in bundles)
+            foreach (var (name, size) in bundle.Files.Select(f => (f.Key, f.Value.Bytes.Length)).Prepend(("document", bundle.Document.Length)))
+                if (size > CatalogSources.MaxBody)
+                    findings.Add(new("import.tooLarge", bundle.Owner, bundle.Kind, $"{bundle.Id}/{name}", $"{size} bytes; the limit is {CatalogSources.MaxBody}."));
         foreach (var group in saves.GroupBy(s => (s.Owner, Path: s.Write.Path.Replace('\\', '/').Trim('/'))).Where(g => g.Count() > 1))
             findings.Add(new("import.duplicatePath", group.Key.Owner, "game", group.Key.Path, $"{group.Count()} objects normalize to this path."));
         foreach (var group in bundles.GroupBy(b => (b.Owner, b.Kind, b.Id)).Where(g => g.Count() > 1))
@@ -73,6 +106,11 @@ internal static class CatalogImport
         foreach (var scope in named.GroupBy(n => (n.Bundle.Owner, n.Bundle.Kind)))
         {
             var items = scope.ToList();
+            if (items.Count > MaxNamedPerScope)
+            {
+                findings.Add(new("import.caps", scope.Key.Owner, scope.Key.Kind, $"{items.Count} named items", $"At most {MaxNamedPerScope} named items per owner and kind are compared."));
+                continue;
+            }
             // Pairs where the legacy rule (OrdinalIgnoreCase) and the catalog key (invariant upper case) disagree.
             for (var i = 0; i < items.Count; i++)
                 for (var j = i + 1; j < items.Count; j++)
@@ -154,6 +192,13 @@ internal static class CatalogImport
                 findings.Add(new("verify.bundle", bundle.Owner, bundle.Kind, bundle.Id, "The imported bundle, its files or its summary differ."));
                 continue;
             }
+            // The bodies themselves, not just their listed digests: every sidecar file and the document.
+            foreach (var (name, file) in row.Entry.Files)
+            {
+                var body = await sources.ReadBodyAsync(file.Digest, file.Length, file.ContentType, ct);
+                if (!bundle.Files.TryGetValue(name, out var legacyFile) || !body.AsSpan().SequenceEqual(legacyFile.Bytes) || Digest(body) != file.Digest)
+                    findings.Add(new("verify.body", bundle.Owner, bundle.Kind, $"{bundle.Id}/{name}", "The stored file differs from the legacy file."));
+            }
             if (HasUniqueNames(bundle.Kind) && await sources.NameHolderAsync(bundle.Owner, bundle.Kind, described.Name!, ct) != bundle.Id)
                 findings.Add(new("verify.name", bundle.Owner, bundle.Kind, bundle.Id, "The name row does not point at this bundle."));
             if (described.PlacementInput is { } input)
@@ -161,6 +206,8 @@ internal static class CatalogImport
                 var source = await sources.BundleSourceAsync(bundle.Owner, bundle.Kind, bundle.Id, ct);
                 if (source?.Blob is not { } blob || blob.Digest != Digest(input) || blob.Length != input.Length)
                     findings.Add(new("verify.source", bundle.Owner, bundle.Kind, bundle.Id, "The registry source row does not hold this placement input."));
+                else if (!(await sources.ReadBodyAsync(blob.Digest, blob.Length, "application/json", ct)).AsSpan().SequenceEqual(input))
+                    findings.Add(new("verify.source", bundle.Owner, bundle.Kind, bundle.Id, "The stored placement input differs from the expected bytes."));
             }
         }
         return findings;

@@ -49,8 +49,13 @@ internal static class Entry
     private static void Pass(string text) => Console.WriteLine($"PASS startup {++checks}: {text}");
     private static void Require(bool ok, string text) { if (!ok) throw new InvalidOperationException("FAIL startup: " + text); }
 
-    private static async Task<int> Main()
+    private static async Task<int> Main(string[] args)
     {
+        if (args is ["--writers"])
+        {
+            try { return await WriterMatrix.Run(); }
+            catch (InvalidOperationException failure) { Console.Error.WriteLine(failure.Message); return 1; }
+        }
         try
         {
             var inProcess = new List<Snapshot>();

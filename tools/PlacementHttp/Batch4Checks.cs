@@ -55,6 +55,7 @@ internal static class Batch4Checks
         var legacy = await LegacyObjects();
         await ImportParity(legacy);
         ImportRefusals(legacy);
+        Preflight(legacy);
         await ImportConflicts(legacy);
         Console.WriteLine($"BATCH4 ALL PASS ({passed})");
     }
@@ -344,7 +345,7 @@ internal static class Batch4Checks
     private static void ImportRefusals(Legacy legacy)
     {
         var rock = legacy.Bundles.First(b => b.Kind == "stamp" && Describe(b.Kind, b.Document).Name == "Rock");
-        var guard = legacy.Bundles.First(b => b.Kind == "character");
+        var guard = legacy.Bundles.First(b => b.Kind == "character" && Describe(b.Kind, b.Document).Name == "Guard");
         var bundles = new List<LegacyBundle>(legacy.Bundles)
         {
             Renamed(rock, "rock-2", "ROCK"),
@@ -384,6 +385,35 @@ internal static class Batch4Checks
         }
         finally { catalog.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
         Pass($"import refusals: legacy duplicate names (Rock/ROCK/rock, Guard/guard), a duplicate save path, an id mismatch, an unreadable document and an untrimmed stored name are blocking findings ({findings.Count} in one sorted list); nothing is chosen and nothing is written");
+    }
+
+    private static void Preflight(Legacy legacy)
+    {
+        var save = legacy.Saves.First(s => s.Write.Path == "story.json");
+        var stamp = legacy.Bundles.First(b => b.Kind == "stamp");
+        var saves = new List<LegacySave>(legacy.Saves)
+        {
+            save with { Write = save.Write with { Path = "../escape.json" } },
+            save with { Write = save.Write with { Path = "big.json", GameId = "big", Data = new byte[CatalogSources.MaxBody + 1] } },
+            save with { Write = save.Write with { Path = "torn.json", GameId = "torn", Data = Encoding.UTF8.GetBytes("{\"document\":") } },
+            save with { Write = save.Write with { Path = "list.json", GameId = "list", Data = Encoding.UTF8.GetBytes("[1,2]") } },
+            save with { Write = save.Write with { Path = "named.json", GameId = "other" } },
+        };
+        var bundles = new List<LegacyBundle>(legacy.Bundles)
+        {
+            stamp with { Id = stamp.Id, Files = new Dictionary<string, (byte[], string)> { ["preview.png"] = (new byte[CatalogSources.MaxBody + 1], "image/png") } },
+        };
+        var got = CatalogImport.Check(saves, bundles, Describe).Select(f => $"{f.Code} {f.Subject}").ToList();
+        foreach (var want in new[] { "import.badPath ../escape.json", "import.tooLarge big.json", "import.unreadable torn.json", "import.unreadable list.json",
+                     "import.idMismatch named.json", $"import.tooLarge {stamp.Id}/preview.png", $"import.duplicateId {stamp.Id}" })
+            Require(got.Contains(want), $"preflight finding '{want}'; got:\n  {string.Join("\n  ", got)}");
+        var many = Enumerable.Range(0, CatalogImport.MaxObjects + 1).Select(i => save with { Write = save.Write with { Path = $"g{i}.json", GameId = $"g{i}" } }).ToList();
+        var caps = CatalogImport.Check(many, [], Describe);
+        Require(caps.Count == 1 && caps[0].Code == "import.caps", "an input over the object cap is refused before anything else is examined");
+        var named = Enumerable.Range(0, CatalogImport.MaxNamedPerScope + 1).Select(i => Renamed(stamp, $"s{i:D4}", $"Stamp {i:D4}")).ToList();
+        var scoped = CatalogImport.Check([], named, Describe);
+        Require(scoped.Count == 1 && scoped[0].Code == "import.caps", "more named items per owner and kind than the comparison bound is refused, not compared pairwise");
+        Pass($"import preflight (#61 review): an ambiguous path, an over-limit save and sidecar, a torn save, a non-object save, metadata naming another game and a duplicate id are all findings before any write; {CatalogImport.MaxObjects + 1} objects, or {CatalogImport.MaxNamedPerScope + 1} named items in one owner and kind, are refused by the caps before any pairwise comparison; verification reads every stored sidecar and placement-input body back and compares bytes");
     }
 
     private static async Task ImportConflicts(Legacy legacy)

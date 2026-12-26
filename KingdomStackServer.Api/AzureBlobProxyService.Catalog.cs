@@ -116,6 +116,67 @@ public partial class AzureBlobProxyService
     private static async Task<AzureBlobContent?> CatalogBundleFileAsync(CatalogSources catalog, string scopeKey, string kind, string id, string file, CancellationToken ct) =>
         await catalog.ReadBundleFileAsync(scopeKey, kind, id, file, ct) is { } found ? BundleContent(found.Entry, found.File, found.Bytes) : null;
 
+    // ---- particle effects ----
+    // Not placement inputs today, so they have no registry source row. In catalog mode the catalog is their only writer,
+    // so their revisions are pinned in the same ordered log a later published-assets pin can reference.
+
+    private static string EffectKind(string effectType) => "effect-" + effectType;
+
+    private static StoredParticleEffectDocument EffectDocument(byte[] bytes) =>
+        DeserializeStoredParticleEffectDocument(System.Text.Encoding.UTF8.GetString(bytes));
+
+    private static async Task<UserParticleEffectListResult> CatalogListEffectsAsync(
+        CatalogSources catalog, string scopeKey, string effectType, string? prefix, int? limit, string? continuationToken, CancellationToken ct)
+    {
+        var pageSize = Math.Clamp(limit ?? 50, 1, 200);
+        var normalizedPrefix = prefix?.Trim().Trim('/');
+        var matching = (await catalog.ListBundlesAsync(scopeKey, EffectKind(effectType), ct))
+            .Select(b => (b.Entry, Document: EffectDocument(b.Document)))
+            .Select(b => new UserParticleEffectListItem(b.Document.Id, b.Document.Name, b.Document.Type, BuildParticleEffectRelativePath(b.Document.Id),
+                b.Document.SchemaVersion, b.Document.Version, b.Entry.Created, b.Entry.Modified, Quote(b.Entry.ClientRevision)))
+            .Where(item => string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal))
+            .Where(item => continuationToken == null || string.CompareOrdinal(item.Id, continuationToken) > 0)
+            .ToList();
+        var page = matching.Take(pageSize).ToArray();
+        return new UserParticleEffectListResult(page, matching.Count > page.Length ? page[^1].Id : null);
+    }
+
+    private static async Task<UserParticleEffectContent?> CatalogGetEffectAsync(CatalogSources catalog, string scopeKey, string effectType, string particleEffectId, CancellationToken ct)
+    {
+        var id = NormalizeParticleEffectId(particleEffectId);
+        if (await catalog.ReadBundleAsync(scopeKey, EffectKind(effectType), id, ct) is not { } found) return null;
+        var document = EffectDocument(found.Document);
+        return new UserParticleEffectContent(document.Id, document.Name, document.Type, BuildParticleEffectRelativePath(id), document.SchemaVersion,
+            document.Version, found.Entry.Created, found.Entry.Modified, Quote(found.Entry.ClientRevision), document.Effect);
+    }
+
+    private static async Task<UserParticleEffectSaveResult> CatalogSaveEffectAsync(
+        CatalogSources catalog, string scopeKey, string effectType, string particleEffectId, string name, JsonElement effect,
+        string? ifMatchEtag, bool createOnly, CancellationToken ct)
+    {
+        var id = NormalizeParticleEffectId(particleEffectId);
+        var kind = EffectKind(effectType);
+        var current = await catalog.ReadBundleAsync(scopeKey, kind, id, ct);
+        StoredParticleEffectDocument? existing = null;
+        if (createOnly)
+        {
+            if (current != null) throw new BlobConditionFailedException(409, $"Particle effect '{id}' already exists.");
+        }
+        else
+        {
+            if (current is not { } live) throw new FileNotFoundException($"Particle effect '{id}' was not found.");
+            EnsureWriteConditionIsValid(ifMatchEtag, createOnly);
+            if (Unquote(ifMatchEtag) != live.Entry.ClientRevision) throw new BlobConditionFailedException(412, "The particle effect was modified by another request.");
+            existing = EffectDocument(live.Document);
+        }
+
+        var document = new StoredParticleEffectDocument(id, name, effectType, 1, (existing?.Version ?? 0) + 1, effect);
+        var entry = await catalog.CommitBundleAsync(scopeKey, kind, id, current?.Entry.Revision,
+            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), new Dictionary<string, (byte[], string)>(), [], null), ct);
+        return new UserParticleEffectSaveResult(document.Id, document.Name, document.Type, BuildParticleEffectRelativePath(id), document.SchemaVersion,
+            document.Version, entry.Created, entry.Modified, Quote(entry.ClientRevision), document.Effect);
+    }
+
     // ---- saved characters ----
 
     private static StoredEditorCharacterDocument CharacterDocument(byte[] bytes) =>

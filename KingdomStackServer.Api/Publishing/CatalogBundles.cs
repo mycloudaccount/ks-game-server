@@ -44,10 +44,19 @@ public sealed partial class CatalogSources
 
     internal static string BundleKey(string owner, string kind, string id) => BundlePartition(owner, kind) + "/" + id;
 
+    /// <summary>The registry's source row for kinds it reads as placement inputs; null for other bundles (particle effects).</summary>
+    private static string? BundleSource(string owner, string kind, string id) =>
+        kind is "stamp" or "character" ? RevisionSources.Key(owner, kind, id) : null;
+
+    private Task<PublicationIndex> BundleSnapshot(string owner, string kind, string id, CancellationToken ct) =>
+        BundleSource(owner, kind, id) is { } source
+            ? catalog.SnapshotAsync(ct, BundleKey(owner, kind, id), source)
+            : catalog.SnapshotAsync(ct, BundleKey(owner, kind, id));
+
     /// <summary>The live bundle and its document bytes, from one snapshot of the listing and source rows.</summary>
     internal async Task<(BundleListing Entry, byte[] Document)?> ReadBundleAsync(string owner, string kind, string id, CancellationToken ct)
     {
-        var state = await catalog.SnapshotAsync(ct, BundleKey(owner, kind, id), RevisionSources.Key(owner, kind, id));
+        var state = await BundleSnapshot(owner, kind, id, ct);
         if (state.Get<BundleListing>(BundleKey(owner, kind, id)) is not { Deleted: false, Document: { } document } entry) return null;
         return (entry, await Body(document, ct));
     }
@@ -83,8 +92,8 @@ public sealed partial class CatalogSources
     internal async Task<BundleListing> CommitBundleAsync(string owner, string kind, string id, string? expectedRevision, BundleWrite write, CancellationToken ct)
     {
         var listingKey = BundleKey(owner, kind, id);
-        var sourceKey = RevisionSources.Key(owner, kind, id);
-        var state = await catalog.SnapshotAsync(ct, listingKey, sourceKey);
+        var sourceKey = BundleSource(owner, kind, id);
+        var state = await BundleSnapshot(owner, kind, id, ct);
         var prior = state.Get<BundleListing>(listingKey);
         var live = prior is { Deleted: false } ? prior : null;
         if (live?.Revision != expectedRevision) throw new PublicationConflict();
@@ -113,6 +122,7 @@ public sealed partial class CatalogSources
         BlobRef? input = null;
         if (write.PlacementInput is { } placement)
         {
+            if (sourceKey == null) throw new InvalidOperationException($"Bundles of kind '{kind}' have no placement input.");
             var file = Stage(placement, "application/json");
             input = new BlobRef(file.Digest, placement.Length);
             state.Put(plan, sourceKey, new SourceRef(revision, input));
@@ -127,13 +137,13 @@ public sealed partial class CatalogSources
     internal async Task<bool> DeleteBundleAsync(string owner, string kind, string id, CancellationToken ct)
     {
         var listingKey = BundleKey(owner, kind, id);
-        var sourceKey = RevisionSources.Key(owner, kind, id);
-        var state = await catalog.SnapshotAsync(ct, listingKey, sourceKey);
+        var sourceKey = BundleSource(owner, kind, id);
+        var state = await BundleSnapshot(owner, kind, id, ct);
         if (state.Get<BundleListing>(listingKey) is not { Deleted: false } prior) return false;
         var revision = NewRevision();
         var plan = state.Write();
         state.Put(plan, listingKey, prior with { Revision = revision, Document = null, Files = new Dictionary<string, BundleFile>(), Modified = time.GetUtcNow(), Deleted = true });
-        state.Put(plan, sourceKey, new SourceRef(revision, null));
+        if (sourceKey != null) state.Put(plan, sourceKey, new SourceRef(revision, null));
         catalog.Admit(state, plan);
         await Commit(state, plan, $"bundle-delete/{owner}/{kind}/{id}/{revision}", ct);
         return true;

@@ -97,6 +97,25 @@ public sealed class Budget(IClock clock, int capSeconds, double usedSeconds = 0)
     {
         if (Used > capSeconds) throw new ExtractRefusal("caps.time", "The time cap was exceeded.");
     }
+
+    /// <summary>
+    /// Runs one source call. A call that never returns is cancelled when the budget runs out, and a call that
+    /// returns after the budget is spent is refused, so the last read cannot finish past the cap.
+    /// </summary>
+    public async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> call, CancellationToken ct)
+    {
+        Check();
+        using var scope = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        scope.CancelAfter(TimeSpan.FromSeconds(Math.Max(0.001, capSeconds - Used)));
+        T result;
+        try { result = await call(scope.Token); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new ExtractRefusal("caps.time", "A source call did not finish inside the time cap.");
+        }
+        Check();
+        return result;
+    }
 }
 
 public static class EntryChecks

@@ -121,7 +121,7 @@ public static class Inventory
             progress.Restarts++;
             if (progress.Restarts > MaxRestarts) throw new ExtractRefusal("caps.restarts", "More than one restart in this run.");
             budget = new Budget(clock, dev.Caps.TimeSeconds, progress.ElapsedSeconds);
-            await RecheckLastPageAsync(dev, data, chunks, progress, ct);
+            await RecheckLastPageAsync(dev, data, chunks, progress, budget, ct);
             budget.Check();
             store.Save(progress);
         }
@@ -136,7 +136,7 @@ public static class Inventory
                 ct.ThrowIfCancellationRequested();
                 budget.Check();
                 var token = progress.Token;
-                var page = await source.ListAsync(prefix, token, PageSize, ct);
+                var page = await budget.RunAsync(t => source.ListAsync(prefix, token, PageSize, t), ct);
                 if (page.Items.Count > PageSize) throw new ExtractRefusal("page.tooLarge", "The source returned more than the page size.");
                 foreach (var item in page.Items)
                 {
@@ -146,7 +146,7 @@ public static class Inventory
                         throw new ExtractRefusal("page.notAscending", "Keys repeated or went backwards, so the cursor cannot be trusted.");
                     progress.LastKey = item.Key;
                     budget.Check();
-                    await AddAsync(dev, source, SourceName(prefix), item, progress, ct);
+                    await AddAsync(dev, source, SourceName(prefix), item, progress, budget, ct);
                 }
                 progress.LastPageToken = token;
                 progress.LastPageSignature = page.Items.Select(Signature).ToList();
@@ -179,6 +179,7 @@ public static class Inventory
         var findings = new List<Finding>(progress.Findings);
         findings.AddRange(await Verifier.VerifyAsync(entries, CheckedReader(data, chunks, budget), chunkReference, dev.AllowedScopes, ct));
         var sorted = Manifest.SortFindings(findings);
+        budget.Check();
         return new Manifest(dev.SourceGeneration, devDigest, entries, sorted, Manifest.ComputeDigest(dev.SourceGeneration, devDigest, entries, sorted));
     }
 
@@ -194,14 +195,14 @@ public static class Inventory
         async (entry, ct) =>
         {
             budget.Check();
-            var read = await (entry.Source == "chunks" ? chunks! : data).ReadAsync(entry.Key, ct)
+            var read = await budget.RunAsync(t => (entry.Source == "chunks" ? chunks! : data).ReadAsync(entry.Key, t), ct)
                 ?? throw new ExtractRefusal("drift.verify", $"'{entry.Key}' disappeared before it could be verified.");
             if (entry.Mismatch(read) is { } why)
                 throw new ExtractRefusal("drift.verify", $"'{entry.Key}' changed ({why}) since the first pass.");
             return read;
         };
 
-    private static async Task AddAsync(DevManifest dev, IExtractSource source, string sourceName, ObjectInfo item, Progress progress, CancellationToken ct)
+    private static async Task AddAsync(DevManifest dev, IExtractSource source, string sourceName, ObjectInfo item, Progress progress, Budget budget, CancellationToken ct)
     {
         // Every listed row, classified or not, spends the object and byte caps.
         if (progress.Listed + 1 > dev.Caps.Objects) throw new ExtractRefusal("caps.objects", "The object cap was exceeded.");
@@ -216,7 +217,7 @@ public static class Inventory
             progress.Findings.Add(new("error", classified.Problem, item.Key, "Unclassifiable key. Stop for review."));
             return;
         }
-        var data = await source.ReadAsync(item.Key, ct) ?? throw new ExtractRefusal("object.vanished", $"'{item.Key}' was listed but cannot be read.");
+        var data = await budget.RunAsync(t => source.ReadAsync(item.Key, t), ct) ?? throw new ExtractRefusal("object.vanished", $"'{item.Key}' was listed but cannot be read.");
         if (data.Info.ETag != item.ETag || data.Info.VersionId != item.VersionId)
             throw new ExtractRefusal("etag.changed", $"'{item.Key}' changed while it was being read.");
         if (data.Bytes.LongLength != item.Size) throw new ExtractRefusal("size.changed", $"'{item.Key}' size differs from its listing.");
@@ -243,11 +244,11 @@ public static class Inventory
             classified.Kind, classified.Scope, classified.Id, classified.Part));
     }
 
-    private static async Task RecheckLastPageAsync(DevManifest dev, IExtractSource data, IExtractSource? chunks, Progress progress, CancellationToken ct)
+    private static async Task RecheckLastPageAsync(DevManifest dev, IExtractSource data, IExtractSource? chunks, Progress progress, Budget budget, CancellationToken ct)
     {
         if (progress.LastPageSignature.Count == 0 || progress.PrefixIndex >= dev.PrefixAllowlist.Count) return;
         var prefix = dev.PrefixAllowlist[progress.PrefixIndex];
-        var page = await SourceFor(prefix, data, chunks).ListAsync(prefix, progress.LastPageToken, PageSize, ct);
+        var page = await budget.RunAsync(t => SourceFor(prefix, data, chunks).ListAsync(prefix, progress.LastPageToken, PageSize, t), ct);
         if (!page.Items.Select(Signature).SequenceEqual(progress.LastPageSignature))
             throw new ExtractRefusal("resume.drift", "The last verified page changed since the interruption.");
     }
@@ -256,6 +257,10 @@ public static class Inventory
     /// Lists everything again. Any row that is new, duplicated, out of order, outside its prefix, unclassifiable-but-unrecorded,
     /// or different in size, ETag, version, bytes, content type or metadata ends the run. Spends the same time budget.
     /// </summary>
+    /// <summary>A fresh listing of every approved prefix must match the frozen entries exactly. Used by staging.</summary>
+    internal static Task RelistAsync(DevManifest dev, IExtractSource data, IExtractSource? chunks, IReadOnlyList<Entry> entries, Budget budget, CancellationToken ct) =>
+        SecondPassAsync(dev, data, chunks, new Progress { Entries = entries.ToList() }, budget, ct);
+
     private static async Task SecondPassAsync(DevManifest dev, IExtractSource data, IExtractSource? chunks, Progress progress, Budget budget, CancellationToken ct)
     {
         var expected = progress.Entries.ToDictionary(e => e.Source + "|" + e.Key, e => e);
@@ -272,7 +277,7 @@ public static class Inventory
             do
             {
                 budget.Check();
-                var page = await source.ListAsync(prefix, token, PageSize, ct);
+                var page = await budget.RunAsync(t => source.ListAsync(prefix, token, PageSize, t), ct);
                 if (page.Items.Count > PageSize) throw new ExtractRefusal("page.tooLarge", "The source returned more than the page size.");
                 foreach (var item in page.Items)
                 {
@@ -296,7 +301,7 @@ public static class Inventory
                     if (!seen.Add(id)) throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' was listed twice.");
                     if (entry.ETag != item.ETag || entry.Size != item.Size || entry.VersionId != item.VersionId)
                         throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' changed after the first pass.");
-                    var read = await source.ReadAsync(item.Key, ct);
+                    var read = await budget.RunAsync(t => source.ReadAsync(item.Key, t), ct);
                     if (read is null) throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' disappeared after the first pass.");
                     if (entry.Mismatch(read) is { } why) throw new ExtractRefusal("drift.secondPass", $"'{item.Key}' changed ({why}) after the first pass.");
                 }

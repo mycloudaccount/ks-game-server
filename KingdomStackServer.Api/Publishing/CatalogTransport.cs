@@ -24,6 +24,35 @@ internal sealed record PartitionPage(IReadOnlyList<(string Sort, string Body)> R
 internal sealed class SourceRejected(string message) : Exception(message);
 
 /// <summary>
+/// Machine-readable outcome of a refused or undetermined write, sent as the problem "outcome" field and the X-Ks-Outcome
+/// header so clients never infer it from a status code or message.
+/// </summary>
+internal static class CatalogOutcomes
+{
+    /// <summary>The stored object changed since it was read. Keep the local draft, reload, and resolve explicitly.</summary>
+    internal const string Stale = "stale";
+    /// <summary>Definitely not committed (contention or a closed attempt). Retry the same request with the same key.</summary>
+    internal const string Retry = "retry";
+    /// <summary>Writes are fenced by the route (frozen or rotated). Stop this write and refresh routing.</summary>
+    internal const string Fenced = "fenced";
+    /// <summary>The commit outcome is not known. Resend the same request with the same Idempotency-Key; never start a new save.</summary>
+    internal const string Unknown = "unknown";
+    /// <summary>Refused at admission before any work. Back off and retry.</summary>
+    internal const string Busy = "busy";
+    /// <summary>The Idempotency-Key was already used for a different request.</summary>
+    internal const string KeyReused = "key-reused";
+    /// <summary>The Idempotency-Key's receipt has expired; the original result can no longer be recovered.</summary>
+    internal const string KeyExpired = "key-expired";
+    internal const string Header = "X-Ks-Outcome";
+}
+
+/// <summary>A write the catalog did not apply, with its machine-readable outcome.</summary>
+internal sealed class CatalogRefused(string outcome, string message) : Exception(message)
+{
+    internal string Outcome { get; } = outcome;
+}
+
+/// <summary>
 /// Asynchronous catalog access. Implementations map their own faults onto CatalogTransient and CatalogAmbiguous.
 /// All reads are strongly consistent. Writes are one atomic transaction.
 /// </summary>

@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace KingdomStackServer.Api.Publishing;
@@ -31,6 +32,12 @@ internal sealed record GameWrite(
     int? SchemaVersion = null);
 
 /// <summary>
+/// The durable record of one idempotent write: the request fingerprint it answered and its result, committed in the same
+/// transaction as the write itself. A compacted (expired) receipt has no fingerprint.
+/// </summary>
+internal sealed record WriteReceipt(string? Fingerprint, string? Result);
+
+/// <summary>
 /// #155 catalog-backed replacement for the legacy user-games writers and readers. Every write is one catalog transaction
 /// over the source row, the owner's listing row and (for moves) the second path, checked against the exact rows read in
 /// the same snapshot (source compare-and-swap). Bodies are staged create-only by digest before the transaction and are
@@ -51,6 +58,15 @@ public sealed partial class CatalogSources
         this.time = time ?? TimeProvider.System;
     }
 
+    /// <summary>
+    /// The caller's Idempotency-Key for the current request, if any. Supplied by the composition (for example from the
+    /// request headers). Scoped to the authenticated owner, so one owner can never replay another's receipt.
+    /// </summary>
+    internal Func<string?>? RequestKey { get; init; }
+
+    /// <summary>Budget for each private body staging or read, inside the request's overall deadline.</summary>
+    internal TimeSpan BodyDeadline { get; init; } = TimeSpan.FromSeconds(20);
+
     // ---- keys ----
 
     /// <summary>A top-level "{id}.json" is a save; anything else under the games root is an upload.</summary>
@@ -65,6 +81,8 @@ public sealed partial class CatalogSources
 
     internal static string ListingKey(string owner, string path) => ListingPartition(owner) + "/" + path;
 
+    internal static string ReceiptKey(string owner, string key) => "receipt/" + PublicationIndex.Id(owner, "idempotency", key);
+
     /// <summary>The legacy path rule plus refusal of anything that could address another object.</summary>
     internal static string NormalizePath(string path)
     {
@@ -74,6 +92,52 @@ public sealed partial class CatalogSources
             throw new SourceRejected("The path is empty or ambiguous.");
         return normalized;
     }
+
+    internal static string Fingerprint(params object?[] parts) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(parts)));
+
+    private string? CurrentKey()
+    {
+        var key = RequestKey?.Invoke();
+        if (string.IsNullOrWhiteSpace(key)) return null;
+        if (key.Length > 200) throw new SourceRejected("The Idempotency-Key is longer than 200 characters.");
+        return key;
+    }
+
+    // ---- idempotent replay ----
+
+    /// <summary>
+    /// When the request carries an Idempotency-Key that already has a receipt: the stored result if the fingerprint
+    /// matches, a refusal if it was used for a different request, or a refusal if the receipt expired. Null otherwise.
+    /// </summary>
+    internal async Task<string?> ReplayAsync(string owner, string fingerprint, CancellationToken ct)
+    {
+        if (CurrentKey() is not { } key) return null;
+        var state = await catalog.SnapshotAsync(ct, ReceiptKey(owner, key));
+        return Replayed(state.Get<WriteReceipt>(ReceiptKey(owner, key)), fingerprint);
+    }
+
+    private static string? Replayed(WriteReceipt? receipt, string fingerprint) => receipt switch
+    {
+        null => null,
+        { Fingerprint: null } => throw new CatalogRefused(CatalogOutcomes.KeyExpired, "This Idempotency-Key's receipt has expired."),
+        { Fingerprint: var used } when used != fingerprint => throw new CatalogRefused(CatalogOutcomes.KeyReused, "This Idempotency-Key was already used for a different request."),
+        _ => receipt.Result,
+    };
+
+    /// <summary>Adds the receipt for this request's key (if any) to the plan, create-only.</summary>
+    private void AddReceipt(PublicationIndex state, CatalogWrite plan, string owner, string fingerprint, string result)
+    {
+        if (CurrentKey() is not { } key) return;
+        state.Put(plan, ReceiptKey(owner, key), new WriteReceipt(fingerprint, result));
+    }
+
+    /// <summary>Snapshot of the given rows plus this request's receipt row, if it has a key.</summary>
+    private Task<PublicationIndex> Snapshot(string owner, CancellationToken ct, params string[] keys) =>
+        CurrentKey() is { } key ? catalog.SnapshotAsync(ct, [.. keys, ReceiptKey(owner, key)]) : catalog.SnapshotAsync(ct, keys);
+
+    private string? StoredReplay(PublicationIndex state, string owner, string fingerprint) =>
+        CurrentKey() is { } key ? Replayed(state.Get<WriteReceipt>(ReceiptKey(owner, key)), fingerprint) : null;
 
     // ---- writes ----
 
@@ -88,16 +152,19 @@ public sealed partial class CatalogSources
     internal async Task<bool> DeleteAsync(string owner, string path, CancellationToken ct)
     {
         path = NormalizePath(path);
+        var fingerprint = Fingerprint("delete-game", path);
         var source = SourceKey(owner, path);
         var listing = ListingKey(owner, path);
-        var state = await catalog.SnapshotAsync(ct, source, listing);
+        var state = await Snapshot(owner, ct, source, listing);
+        if (StoredReplay(state, owner, fingerprint) is { } replayed) return replayed == "true";
         if (state.Get<GameListing>(listing) is not { Deleted: false } prior) return false;
-        var write = state.Write();
+        var plan = Plan(state);
         var revision = NewRevision();
-        state.Put(write, source, new SourceRef(revision, null));
-        state.Put(write, listing, prior with { Revision = revision, Modified = time.GetUtcNow(), Deleted = true });
-        catalog.Admit(state, write);
-        await Commit(state, write, $"delete/{owner}/{path}/{revision}", ct);
+        state.Put(plan, source, new SourceRef(revision, null));
+        state.Put(plan, listing, prior with { Revision = revision, Modified = time.GetUtcNow(), Deleted = true });
+        AddReceipt(state, plan, owner, fingerprint, "true");
+        catalog.Admit(state, plan);
+        await Commit(state, plan, $"delete/{owner}/{path}/{revision}", ct);
         return true;
     }
 
@@ -106,21 +173,24 @@ public sealed partial class CatalogSources
         var path = NormalizePath(write.Path);
         if (removed == path) throw new SourceRejected("A move needs two different paths.");
         if (write.Data.Length > MaxBody) throw new CatalogLimit($"The object is {write.Data.Length} bytes. The limit is {MaxBody}.");
+        var digest = Convert.ToHexString(SHA256.HashData(write.Data));
+        var fingerprint = Fingerprint("write-game", path, removed, digest, write.ContentType, write.GameId, write.Name, write.Format, write.Schema, write.SchemaVersion);
         var source = SourceKey(owner, path);
         var listing = ListingKey(owner, path);
         var keys = new List<string> { source, listing };
         if (removed != null) keys.AddRange([SourceKey(owner, removed), ListingKey(owner, removed)]);
-        var state = await catalog.SnapshotAsync(ct, keys.ToArray());
+        var state = await Snapshot(owner, ct, keys.ToArray());
+        if (StoredReplay(state, owner, fingerprint) is { } replayed)
+            return JsonSerializer.Deserialize<GameListing>(replayed) ?? throw new InvalidDataException("Unreadable receipt.");
 
         var prior = state.Get<GameListing>(listing);
         var now = time.GetUtcNow();
         var revision = NewRevision();
-        var digest = Convert.ToHexString(SHA256.HashData(write.Data));
         var entry = new GameListing(path, IsSavePath(path) ? "save" : "upload", write.GameId, write.Name, write.Format, write.Schema,
             write.SchemaVersion, write.ContentType, write.Data.Length, revision,
             prior is { Deleted: false } ? prior.Created : now, now);
 
-        var plan = state.Write();
+        var plan = Plan(state);
         state.Put(plan, source, new SourceRef(revision, new BlobRef(digest, write.Data.Length)));
         state.Put(plan, listing, entry);
         if (removed != null)
@@ -130,21 +200,59 @@ public sealed partial class CatalogSources
             state.Put(plan, SourceKey(owner, removed), new SourceRef(revision, null));
             state.Put(plan, ListingKey(owner, removed), old with { Revision = revision, Modified = now, Deleted = true });
         }
+        AddReceipt(state, plan, owner, fingerprint, JsonSerializer.Serialize(entry));
         // Limits are checked with every extra row before any body is staged.
         catalog.Admit(state, plan);
-        await bodies.PutAsync(digest, write.Data, ct);
+        await PutBody(digest, write.Data, ct);
         await Commit(state, plan, $"write/{owner}/{path}/{revision}", ct);
         return entry;
+    }
+
+    /// <summary>A write plan against the pinned route, or a fenced refusal when the route is not writable.</summary>
+    private static CatalogWrite Plan(PublicationIndex state)
+    {
+        try { return state.Write(); }
+        catch (PublicationConflict) { throw new CatalogRefused(CatalogOutcomes.Fenced, "Writes are fenced by the current route."); }
     }
 
     private async Task Commit(PublicationIndex state, CatalogWrite write, string operation, CancellationToken ct)
     {
         var result = await catalog.CommitAsync(state, write, ct, operation);
-        // A lost condition, a moved route or exhausted contention all mean the caller's view was stale.
-        if (!result.Committed) throw new PublicationConflict();
+        if (result.Committed) return;
+        throw result.Reason switch
+        {
+            "route" => new CatalogRefused(CatalogOutcomes.Fenced, "Writes are fenced by the current route."),
+            "conflict" => new CatalogRefused(CatalogOutcomes.Stale, "The stored object changed since it was read."),
+            // contention, aborted and lost-race all mean this attempt definitely did not commit.
+            _ => new CatalogRefused(CatalogOutcomes.Retry, "The write was not committed. Retry the same request."),
+        };
     }
 
     private static string NewRevision() => Guid.NewGuid().ToString("N");
+
+    // ---- bounded body I/O ----
+
+    private async Task PutBody(string digest, byte[] data, CancellationToken ct)
+    {
+        using var scope = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        scope.CancelAfter(BodyDeadline);
+        try { await bodies.PutAsync(digest, data, scope.Token); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new CatalogTransient("Staging a body exceeded its deadline; nothing was committed.");
+        }
+    }
+
+    private async Task<byte[]?> GetBody(string digest, CancellationToken ct)
+    {
+        using var scope = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        scope.CancelAfter(BodyDeadline);
+        try { return await bodies.GetAsync(digest, MaxBody, scope.Token); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new CatalogTransient("Reading a body exceeded its deadline.");
+        }
+    }
 
     // ---- reads ----
 
@@ -158,7 +266,7 @@ public sealed partial class CatalogSources
         if (state.Get<GameListing>(listing) is not { Deleted: false } entry) return null;
         if (state.Get<SourceRef>(source) is not { Blob: { } blob } current || current.Revision != entry.Revision)
             throw new InvalidDataException("The listing and source rows disagree.");
-        var data = await bodies.GetAsync(blob.Digest, MaxBody, ct) ?? throw new InvalidDataException("A committed body is missing.");
+        var data = await GetBody(blob.Digest, ct) ?? throw new InvalidDataException("A committed body is missing.");
         if (data.Length != blob.Length) throw new InvalidDataException("A committed body has the wrong length.");
         return (entry, data);
     }
@@ -172,5 +280,19 @@ public sealed partial class CatalogSources
             .Select(row => JsonSerializer.Deserialize<GameListing>(row.Body) ?? throw new InvalidDataException("Unreadable listing row."))
             .Where(entry => !entry.Deleted && (normalized == null || entry.Path.StartsWith(normalized, StringComparison.Ordinal)))
             .ToList();
+    }
+
+    /// <summary>Reads at most <see cref="MaxBody"/> bytes from an upload stream, refusing anything larger before buffering it.</summary>
+    internal static async Task<byte[]> ReadBoundedAsync(Stream content, CancellationToken ct)
+    {
+        using var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        int read;
+        while ((read = await content.ReadAsync(chunk, ct)) > 0)
+        {
+            if (buffer.Length + read > MaxBody) throw new CatalogLimit($"The object is larger than {MaxBody} bytes.");
+            buffer.Write(chunk, 0, read);
+        }
+        return buffer.ToArray();
     }
 }

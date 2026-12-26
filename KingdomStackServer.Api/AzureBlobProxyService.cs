@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace KingdomStackServer.Api;
 
-public class AzureBlobProxyService
+public partial class AzureBlobProxyService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private const string StoredFormatCanonical = "canonical";
@@ -682,6 +682,7 @@ public class AzureBlobProxyService
         string? continuationToken,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogListStampsAsync(catalog, scopeKey, prefix, search, tag, limit, continuationToken, cancellationToken);
         var normalizedPrefix = prefix?.Trim();
         var normalizedSearch = search?.Trim();
         var normalizedTag = tag?.Trim();
@@ -731,6 +732,7 @@ public class AzureBlobProxyService
         string? excludeStackStampId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogStampNameExistsAsync(catalog, scopeKey, name, excludeStackStampId, cancellationToken);
         var rootPrefix = BuildUserStackStampsRootPrefix(scopeKey);
         var normalizedName = name.Trim();
         var normalizedExcludedId = string.IsNullOrWhiteSpace(excludeStackStampId)
@@ -770,6 +772,7 @@ public class AzureBlobProxyService
         string stackStampId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogGetStampAsync(catalog, scopeKey, stackStampId, cancellationToken);
         var normalizedStackStampId = NormalizeStackStampId(stackStampId);
         var relativeBlobPath = BuildStackStampDefinitionRelativePath(normalizedStackStampId);
         var blobName = BuildBlobName(BuildUserStackStampsRootPrefix(scopeKey), relativeBlobPath);
@@ -811,6 +814,7 @@ public class AzureBlobProxyService
         bool createOnly,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogSaveStampAsync(catalog, scopeKey, stackStampId, name, description, tags, definition, previewBytes, previewContentType, ifMatchEtag, clearPreview, createOnly, cancellationToken);
         RequireLegacyWriter();
         var normalizedStackStampId = NormalizeStackStampId(stackStampId);
         var relativeBlobPath = BuildStackStampDefinitionRelativePath(normalizedStackStampId);
@@ -882,6 +886,7 @@ public class AzureBlobProxyService
         string stackStampId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogBundleFileAsync(catalog, scopeKey, StampKind, NormalizeStackStampId(stackStampId), "preview.png", cancellationToken);
         var normalizedStackStampId = NormalizeStackStampId(stackStampId);
         return await GetAssetAsync(
             _stackStampsStore,
@@ -895,6 +900,7 @@ public class AzureBlobProxyService
         string stackStampId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await catalog.DeleteBundleAsync(scopeKey, StampKind, NormalizeStackStampId(stackStampId), cancellationToken);
         RequireLegacyWriter();
         var normalizedStackStampId = NormalizeStackStampId(stackStampId);
         var rootPrefix = BuildUserStackStampsRootPrefix(scopeKey);
@@ -916,6 +922,7 @@ public class AzureBlobProxyService
         string? continuationToken,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogListCharactersAsync(catalog, scopeKey, prefix, limit, continuationToken, cancellationToken);
         var normalizedPrefix = prefix?.Trim();
         var pageSize = Math.Clamp(limit ?? 50, 1, 200);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
@@ -963,6 +970,7 @@ public class AzureBlobProxyService
         string? excludeCharacterId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogCharacterNameExistsAsync(catalog, scopeKey, name, excludeCharacterId, cancellationToken);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
         var normalizedName = name.Trim();
         var normalizedExcludedId = string.IsNullOrWhiteSpace(excludeCharacterId)
@@ -1002,6 +1010,7 @@ public class AzureBlobProxyService
         string characterId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogGetCharacterAsync(catalog, scopeKey, characterId, cancellationToken);
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var relativeBlobPath = BuildEditorCharacterDefinitionRelativePath(normalizedCharacterId);
         var blobName = BuildBlobName(BuildUserEditorCharactersRootPrefix(scopeKey), relativeBlobPath);
@@ -1040,6 +1049,7 @@ public class AzureBlobProxyService
         bool createOnly,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogSaveCharacterAsync(catalog, scopeKey, characterId, name, definition, thumbnailBytes, thumbnailContentType, ifMatchEtag, clearThumbnail, createOnly, cancellationToken);
         RequireLegacyWriter();
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var relativeBlobPath = BuildEditorCharacterDefinitionRelativePath(normalizedCharacterId);
@@ -1108,6 +1118,7 @@ public class AzureBlobProxyService
         string characterId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogBundleFileAsync(catalog, scopeKey, CharacterKind, NormalizeCharacterId(characterId), "thumbnail.png", cancellationToken);
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         return await GetAssetAsync(
             _assetsStore,
@@ -1121,6 +1132,7 @@ public class AzureBlobProxyService
         string characterId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await catalog.DeleteBundleAsync(scopeKey, CharacterKind, NormalizeCharacterId(characterId), cancellationToken);
         RequireLegacyWriter();
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
@@ -1155,6 +1167,7 @@ public class AzureBlobProxyService
         string manifestJson,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogSaveSpritesAsync(catalog, scopeKey, characterId, sheetBytes, manifestJson, cancellationToken);
         RequireLegacyWriter();
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
@@ -1184,6 +1197,7 @@ public class AzureBlobProxyService
         string fileName,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog && EditorCharacterSpriteFileNames.Contains(fileName)) return await CatalogBundleFileAsync(catalog, scopeKey, CharacterKind, NormalizeCharacterId(characterId), fileName, cancellationToken);
         if (!EditorCharacterSpriteFileNames.Contains(fileName))
         {
             throw new ArgumentException($"Unknown sprite file '{fileName}'.", nameof(fileName));

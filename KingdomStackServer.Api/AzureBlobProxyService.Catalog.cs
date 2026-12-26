@@ -1,0 +1,213 @@
+using System.Text.Json;
+using KingdomStackServer.Api.Publishing;
+using KingdomStackServer.Api.Storage;
+
+namespace KingdomStackServer.Api;
+
+// #155 slice 2: catalog branches for stack stamps and saved characters. Each public stamp and character method in
+// AzureBlobProxyService calls one of these only when CatalogSources was injected by an explicit test-host composition.
+// They keep the legacy request and response semantics (409 for an existing id on create, not-found for a missing update,
+// 412 for a mismatched If-Match) and add one guarantee: a document, its sidecar files and the placement input the
+// registry reads always change in one transaction.
+public partial class AzureBlobProxyService
+{
+    private const string StampKind = "stamp";
+    private const string CharacterKind = "character";
+
+    private static string Unquote(string? etag) => (etag ?? string.Empty).Trim().Trim('"');
+
+    private static string Quote(string revision) => $"\"{revision}\"";
+
+    private static AzureBlobContent BundleContent(BundleListing entry, BundleFile file, byte[] bytes) => new()
+    {
+        Content = new MemoryStream(bytes, writable: false),
+        ContentType = file.ContentType,
+        ContentLength = bytes.Length,
+        ETag = Quote(entry.Revision),
+        LastModified = entry.Modified
+    };
+
+    // ---- stack stamps ----
+
+    private static StoredStackStampDocument StampDocument(byte[] bytes) =>
+        DeserializeStoredStackStampDocument(System.Text.Encoding.UTF8.GetString(bytes));
+
+    private static UserStackStampListItem StampItem(BundleListing entry, StoredStackStampDocument document) => new(
+        document.Id, document.Name, document.Description, BuildStackStampDefinitionRelativePath(document.Id), document.HasPreview,
+        document.SchemaVersion, document.Version, document.Tags, document.Footprint, document.EntryCount, document.TileReferences,
+        document.CharacterReferences, entry.Created, entry.Modified, Quote(entry.ClientRevision));
+
+    private static async Task<UserStackStampListResult> CatalogListStampsAsync(
+        CatalogSources catalog, string scopeKey, string? prefix, string? search, string? tag, int? limit, string? continuationToken, CancellationToken ct)
+    {
+        var pageSize = Math.Clamp(limit ?? 50, 1, 200);
+        var normalizedPrefix = prefix?.Trim().Trim('/');
+        var matching = (await catalog.ListBundlesAsync(scopeKey, StampKind, ct))
+            .Select(b => StampItem(b.Entry, StampDocument(b.Document)))
+            .Where(item => string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal))
+            .Where(item => MatchesStackStampFilters(item, search?.Trim(), tag?.Trim()))
+            .Where(item => continuationToken == null || string.CompareOrdinal(item.Id, continuationToken) > 0)
+            .ToList();
+        var page = matching.Take(pageSize).ToArray();
+        return new UserStackStampListResult(page, matching.Count > page.Length ? page[^1].Id : null);
+    }
+
+    private static async Task<bool> CatalogStampNameExistsAsync(CatalogSources catalog, string scopeKey, string name, string? excludeId, CancellationToken ct)
+    {
+        var excluded = string.IsNullOrWhiteSpace(excludeId) ? null : NormalizeStackStampId(excludeId);
+        return (await catalog.ListBundlesAsync(scopeKey, StampKind, ct))
+            .Select(b => StampDocument(b.Document))
+            .Any(d => !string.Equals(d.Id, excluded, StringComparison.OrdinalIgnoreCase) && string.Equals(d.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static async Task<UserStackStampContent?> CatalogGetStampAsync(CatalogSources catalog, string scopeKey, string stackStampId, CancellationToken ct)
+    {
+        var id = NormalizeStackStampId(stackStampId);
+        if (await catalog.ReadBundleAsync(scopeKey, StampKind, id, ct) is not { } found) return null;
+        var document = StampDocument(found.Document);
+        return new UserStackStampContent(document.Id, document.Name, document.Description, BuildStackStampDefinitionRelativePath(id),
+            document.HasPreview, document.SchemaVersion, document.Version, document.Tags, found.Entry.Created, found.Entry.Modified,
+            Quote(found.Entry.ClientRevision), document.Definition);
+    }
+
+    private static async Task<UserStackStampSaveResult> CatalogSaveStampAsync(
+        CatalogSources catalog, string scopeKey, string stackStampId, string name, string? description, IReadOnlyList<string>? tags,
+        StackStampDefinitionDto definition, byte[]? previewBytes, string? previewContentType, string? ifMatchEtag, bool clearPreview,
+        bool createOnly, CancellationToken ct)
+    {
+        var id = NormalizeStackStampId(stackStampId);
+        var current = await catalog.ReadBundleAsync(scopeKey, StampKind, id, ct);
+        StoredStackStampDocument? existing = null;
+        if (createOnly)
+        {
+            if (current != null) throw new BlobConditionFailedException(409, $"Stack stamp '{id}' already exists.");
+        }
+        else
+        {
+            if (current is not { } live) throw new FileNotFoundException($"Stack stamp '{id}' was not found.");
+            EnsureWriteConditionIsValid(ifMatchEtag, createOnly);
+            if (Unquote(ifMatchEtag) != live.Entry.ClientRevision) throw new BlobConditionFailedException(412, "The stack stamp was modified by another request.");
+            existing = StampDocument(live.Document);
+        }
+
+        var put = new Dictionary<string, (byte[], string)>();
+        var remove = new List<string>();
+        var hasPreview = existing?.HasPreview ?? false;
+        if (previewBytes is not null)
+        {
+            put["preview.png"] = (previewBytes, string.IsNullOrWhiteSpace(previewContentType) ? "image/png" : previewContentType);
+            hasPreview = true;
+        }
+        else if (clearPreview)
+        {
+            remove.Add("preview.png");
+            hasPreview = false;
+        }
+
+        var document = BuildStoredStackStampDocument(id, name, description, NormalizeTags(tags), definition, existing?.Version, hasPreview);
+        var input = JsonSerializer.SerializeToUtf8Bytes(StackStampLibrary.ToSource(id, document.Name, definition));
+        var entry = await catalog.CommitBundleAsync(scopeKey, StampKind, id, current?.Entry.Revision,
+            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), put, remove, input), ct);
+        return new UserStackStampSaveResult(document.Id, document.Name, document.Description, BuildStackStampDefinitionRelativePath(id),
+            document.HasPreview, document.SchemaVersion, document.Version, document.Tags, entry.Created, entry.Modified,
+            Quote(entry.ClientRevision), document.Definition);
+    }
+
+    private static async Task<AzureBlobContent?> CatalogBundleFileAsync(CatalogSources catalog, string scopeKey, string kind, string id, string file, CancellationToken ct) =>
+        await catalog.ReadBundleFileAsync(scopeKey, kind, id, file, ct) is { } found ? BundleContent(found.Entry, found.File, found.Bytes) : null;
+
+    // ---- saved characters ----
+
+    private static StoredEditorCharacterDocument CharacterDocument(byte[] bytes) =>
+        DeserializeStoredEditorCharacterDocument(System.Text.Encoding.UTF8.GetString(bytes));
+
+    private static async Task<UserEditorCharacterListResult> CatalogListCharactersAsync(
+        CatalogSources catalog, string scopeKey, string? prefix, int? limit, string? continuationToken, CancellationToken ct)
+    {
+        var pageSize = Math.Clamp(limit ?? 50, 1, 200);
+        var normalizedPrefix = prefix?.Trim().Trim('/');
+        var matching = (await catalog.ListBundlesAsync(scopeKey, CharacterKind, ct))
+            .Select(b => (b.Entry, Document: CharacterDocument(b.Document)))
+            .Select(b => new UserEditorCharacterListItem(b.Document.Id, b.Document.Name, BuildEditorCharacterDefinitionRelativePath(b.Document.Id),
+                b.Document.HasThumbnail, b.Document.SchemaVersion, b.Document.Version, b.Document.SelectedPackId, b.Entry.Created,
+                b.Entry.Modified, Quote(b.Entry.ClientRevision)))
+            .Where(item => string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal))
+            .Where(item => continuationToken == null || string.CompareOrdinal(item.Id, continuationToken) > 0)
+            .ToList();
+        var page = matching.Take(pageSize).ToArray();
+        return new UserEditorCharacterListResult(page, matching.Count > page.Length ? page[^1].Id : null);
+    }
+
+    private static async Task<bool> CatalogCharacterNameExistsAsync(CatalogSources catalog, string scopeKey, string name, string? excludeId, CancellationToken ct)
+    {
+        var excluded = string.IsNullOrWhiteSpace(excludeId) ? null : NormalizeCharacterId(excludeId);
+        return (await catalog.ListBundlesAsync(scopeKey, CharacterKind, ct))
+            .Select(b => CharacterDocument(b.Document))
+            .Any(d => !string.Equals(d.Id, excluded, StringComparison.OrdinalIgnoreCase) && string.Equals(d.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static async Task<UserEditorCharacterContent?> CatalogGetCharacterAsync(CatalogSources catalog, string scopeKey, string characterId, CancellationToken ct)
+    {
+        var id = NormalizeCharacterId(characterId);
+        if (await catalog.ReadBundleAsync(scopeKey, CharacterKind, id, ct) is not { } found) return null;
+        var document = CharacterDocument(found.Document);
+        return new UserEditorCharacterContent(document.Id, document.Name, BuildEditorCharacterDefinitionRelativePath(id), document.HasThumbnail,
+            document.SchemaVersion, document.Version, document.SelectedPackId, found.Entry.Created, found.Entry.Modified,
+            Quote(found.Entry.ClientRevision), document.Definition);
+    }
+
+    private static async Task<UserEditorCharacterSaveResult> CatalogSaveCharacterAsync(
+        CatalogSources catalog, string scopeKey, string characterId, string name, EditorCharacterDefinitionDto definition,
+        byte[]? thumbnailBytes, string? thumbnailContentType, string? ifMatchEtag, bool clearThumbnail, bool createOnly, CancellationToken ct)
+    {
+        var id = NormalizeCharacterId(characterId);
+        var current = await catalog.ReadBundleAsync(scopeKey, CharacterKind, id, ct);
+        StoredEditorCharacterDocument? existing = null;
+        if (createOnly)
+        {
+            if (current != null) throw new BlobConditionFailedException(409, $"Character '{id}' already exists.");
+        }
+        else
+        {
+            if (current is not { } live) throw new FileNotFoundException($"Character '{id}' was not found.");
+            EnsureWriteConditionIsValid(ifMatchEtag, createOnly);
+            if (Unquote(ifMatchEtag) != live.Entry.ClientRevision) throw new BlobConditionFailedException(412, "The character was modified by another request.");
+            existing = CharacterDocument(live.Document);
+        }
+
+        var put = new Dictionary<string, (byte[], string)>();
+        var remove = new List<string>();
+        var hasThumbnail = existing?.HasThumbnail ?? false;
+        if (thumbnailBytes is not null)
+        {
+            put["thumbnail.png"] = (thumbnailBytes, string.IsNullOrWhiteSpace(thumbnailContentType) ? "image/png" : thumbnailContentType);
+            hasThumbnail = true;
+        }
+        else if (clearThumbnail)
+        {
+            remove.Add("thumbnail.png");
+            hasThumbnail = false;
+        }
+
+        var document = new StoredEditorCharacterDocument(id, name, 1, (existing?.Version ?? 0) + 1, definition.SelectedPackId, hasThumbnail, definition);
+        var input = JsonSerializer.SerializeToUtf8Bytes(CharacterLibrary.ToWorldCharacter(id, document.Name, definition));
+        var entry = await catalog.CommitBundleAsync(scopeKey, CharacterKind, id, current?.Entry.Revision,
+            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), put, remove, input), ct);
+        return new UserEditorCharacterSaveResult(document.Id, document.Name, BuildEditorCharacterDefinitionRelativePath(id), document.HasThumbnail,
+            document.SchemaVersion, document.Version, document.SelectedPackId, entry.Created, entry.Modified, Quote(entry.ClientRevision), document.Definition);
+    }
+
+    /// <summary>Sheet and manifest change together. The placement input is untouched, so publication tickets stay valid.</summary>
+    private static async Task<bool> CatalogSaveSpritesAsync(CatalogSources catalog, string scopeKey, string characterId, byte[] sheetBytes, string manifestJson, CancellationToken ct)
+    {
+        var id = NormalizeCharacterId(characterId);
+        if (await catalog.ReadBundleAsync(scopeKey, CharacterKind, id, ct) is not { } current) return false;
+        await catalog.CommitBundleAsync(scopeKey, CharacterKind, id, current.Entry.Revision, new BundleWrite(null,
+            new Dictionary<string, (byte[], string)>
+            {
+                ["sprites.png"] = (sheetBytes, "image/png"),
+                ["sprites.json"] = (System.Text.Encoding.UTF8.GetBytes(manifestJson), "application/json"),
+            }, [], null), ct);
+        return true;
+    }
+}

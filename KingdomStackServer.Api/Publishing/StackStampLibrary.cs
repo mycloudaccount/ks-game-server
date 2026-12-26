@@ -29,13 +29,19 @@ public static class StackStampLibrary
             {
                 continue;
             }
-            var tiles = (definition.Entries ?? [])
-                .Where(entry => string.Equals(entry.EntityType, "tile", StringComparison.Ordinal))
-                .Select(entry => new StackStampTile(entry.Dx, entry.Dy, TileId(entry.Payload)))
-                .ToList();
-            result[id] = new StackStampSource(id, string.IsNullOrWhiteSpace(stamp.Name) ? id : stamp.Name, tiles);
+            result[id] = ToSource(id, stamp.Name, definition);
         }
         return result;
+    }
+
+    /// <summary>The placement input a saved stamp contributes. Shared by the legacy loader and the #155 catalog writer.</summary>
+    internal static StackStampSource ToSource(string id, string? name, StackStampDefinitionDto definition)
+    {
+        var tiles = (definition.Entries ?? [])
+            .Where(entry => string.Equals(entry.EntityType, "tile", StringComparison.Ordinal))
+            .Select(entry => new StackStampTile(entry.Dx, entry.Dy, TileId(entry.Payload)))
+            .ToList();
+        return new StackStampSource(id, string.IsNullOrWhiteSpace(name) ? id : name, tiles);
     }
 
     private static string? TileId(JsonElement payload) =>

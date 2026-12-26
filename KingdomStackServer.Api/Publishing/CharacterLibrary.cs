@@ -34,9 +34,15 @@ public static class CharacterLibrary
             {
                 continue;
             }
-            var name = string.IsNullOrWhiteSpace(character.Name) ? "Character" : character.Name.Trim();
-            result[id] = new WorldCharacter(id, name.Length > 40 ? name[..40] : name, JsonSerializer.SerializeToElement(character.Definition, Json));
+            result[id] = ToWorldCharacter(id, character.Name, character.Definition);
         }
         return result;
+    }
+
+    /// <summary>The placement input a saved character contributes. Shared by the legacy loader and the #155 catalog writer.</summary>
+    internal static WorldCharacter ToWorldCharacter(string id, string? characterName, EditorCharacterDefinitionDto definition)
+    {
+        var name = string.IsNullOrWhiteSpace(characterName) ? "Character" : characterName.Trim();
+        return new WorldCharacter(id, name.Length > 40 ? name[..40] : name, JsonSerializer.SerializeToElement(definition, Json));
     }
 }

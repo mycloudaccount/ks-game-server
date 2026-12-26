@@ -37,7 +37,7 @@ internal sealed record GameWrite(
 /// visible only through a committed source row. Disabled: ordinary start-up never constructs or registers this type;
 /// only an explicit test-host composition does.
 /// </summary>
-public sealed class CatalogSources
+public sealed partial class CatalogSources
 {
     internal const int MaxBody = 8 * 1024 * 1024;
     private readonly AsyncCatalog catalog;

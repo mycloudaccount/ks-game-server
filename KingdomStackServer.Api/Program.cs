@@ -77,7 +77,12 @@ else
 builder.Services.AddSingleton<AzureBlobProxyService>();
 builder.AddNakamaSessions();
 builder.AddWorlds();
-builder.Services.AddControllers(options => options.Filters.Add<AssetFileResultFilter>());
+builder.Services.AddControllers(options =>
+{
+    options.Filters.Add<AssetFileResultFilter>();
+    // Only acts on catalog and fence exceptions, which ordinary start-up never produces.
+    options.Filters.Add<KingdomStackServer.Api.Publishing.CatalogExceptionFilter>();
+});
 builder.Services.AddSwaggerGen();
 builder.Services.AddCors(options =>
 {

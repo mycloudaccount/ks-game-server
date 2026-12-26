@@ -17,6 +17,12 @@ internal sealed record WriteOutcome(bool Committed, IReadOnlyList<string> Failed
 /// <summary>One page of active heads. Bodies are HeadRow JSON.</summary>
 internal sealed record ActivePage(IReadOnlyList<string> Bodies, string? Next);
 
+/// <summary>One page of a partition: sort keys with their bodies.</summary>
+internal sealed record PartitionPage(IReadOnlyList<(string Sort, string Body)> Rows, string? Next);
+
+/// <summary>A write the catalog refuses to accept as a source (unclassified or malformed input). Maps to 400.</summary>
+internal sealed class SourceRejected(string message) : Exception(message);
+
 /// <summary>
 /// Asynchronous catalog access. Implementations map their own faults onto CatalogTransient and CatalogAmbiguous.
 /// All reads are strongly consistent. Writes are one atomic transaction.
@@ -28,6 +34,9 @@ internal interface ICatalogTransport
     Task<WriteOutcome> WriteAsync(TransactWriteItemsRequest request, CancellationToken ct);
     /// <summary>One strongly consistent page of a generation's active partition.</summary>
     Task<ActivePage> QueryActiveAsync(string generation, string? token, int size, CancellationToken ct);
+
+    /// <summary>One strongly consistent page of any base-table partition, as (sort key, body) pairs in sort order.</summary>
+    Task<PartitionPage> QueryPartitionAsync(string partition, string? token, int size, CancellationToken ct);
 }
 
 /// <summary>Immutable private bodies named by digest. Create-only.</summary>

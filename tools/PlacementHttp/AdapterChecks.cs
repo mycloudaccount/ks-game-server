@@ -557,7 +557,7 @@ internal static class AdapterChecks
             var q = (QueryRequest)req;
             return new QueryResponse
             {
-                Items = [new() { ["body"] = new() { S = "row" } }],
+                Items = [new() { ["sk"] = new() { S = "w1" }, ["body"] = new() { S = "row" } }],
                 LastEvaluatedKey = q.ExclusiveStartKey == null ? new() { ["pk"] = new() { S = "placement-v1/active" }, ["sk"] = new() { S = "w1" } } : null!
             };
         };
@@ -684,6 +684,15 @@ internal class FakeCatalog(LocalDynamo? db = null, Func<DateTimeOffset>? clock =
         }
     }
 
+    public Task<PartitionPage> QueryPartitionAsync(string partition, string? token, int size, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var prefix = partition + "/";
+        var keys = Db.Rows().Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal) && (token == null || string.CompareOrdinal(k, token) > 0))
+            .OrderBy(k => k, StringComparer.Ordinal).ToList();
+        var page = keys.Take(size).ToList();
+        return Task.FromResult(new PartitionPage(page.Select(k => (k[prefix.Length..], Db.Read().Body(k)!)).ToList(), keys.Count > page.Count ? page[^1] : null));
+    }
     public async Task<ActivePage> QueryActiveAsync(string generation, string? token, int size, CancellationToken ct)
     {
         var call = ++QueryCalls; ct.ThrowIfCancellationRequested();

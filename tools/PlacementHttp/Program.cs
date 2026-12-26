@@ -23,6 +23,11 @@ if (args is ["--adapter"])
     await AdapterChecks.Run();
     return;
 }
+if (args is ["--catalog-writers"])
+{
+    await CatalogWriterChecks.Run(Input());
+    return;
+}
 if (args is ["--adapter-http"])
 {
     // The same two-host HTTP suites as the default run, with storage going through the async adapter.

@@ -345,6 +345,42 @@ internal sealed class AsyncCatalog(ICatalogTransport transport, CatalogOptions o
         }
     }
 
+    /// <summary>
+    /// Every row of a logical partition (for example "listing/{owner id}") in the pinned generation, as (sort key, body)
+    /// in sort order. Strongly consistent; the route is re-read after the last page and the read restarts if it moved.
+    /// </summary>
+    internal async Task<IReadOnlyList<(string Sort, string Body)>> ListPartitionAsync(string partition, CancellationToken ct)
+    {
+        var started = options.Time.GetTimestamp();
+        using var scope = Scope(ct, started);
+        try
+        {
+            for (var round = 0; round < options.Contention; round++)
+            {
+                var raw = await Retry(t => transport.GetAsync(CatalogWrite.Epoch, t), scope.Token) ?? throw new InvalidDataException("Routing row missing.");
+                var route = Route.Parse(raw);
+                var rows = new List<(string, string)>();
+                string? token = null;
+                var pages = 0;
+                do
+                {
+                    if (++pages > options.MaxActivePages) throw new InvalidDataException("The partition exceeded its page bound.");
+                    var current = token;
+                    var page = await Retry(t => transport.QueryPartitionAsync(Phys(route.Generation, partition), current, options.ActivePageSize, t), scope.Token);
+                    rows.AddRange(page.Rows);
+                    token = page.Next;
+                }
+                while (token != null);
+                if (await Retry(t => transport.GetAsync(CatalogWrite.Epoch, t), scope.Token) == raw) return rows;
+            }
+            throw new CatalogTransient("The route kept changing while the partition was read.");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new CatalogTransient("The request deadline was exceeded.");
+        }
+    }
+
     // Reads are idempotent, so a transient failure or an unknown outcome is simply retried within the budget.
     private async Task<T> Retry<T>(Func<CancellationToken, Task<T>> call, CancellationToken ct)
     {

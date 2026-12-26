@@ -47,6 +47,7 @@ internal static class Batch5Checks
             await Refusals(a, storage);
             await MissingAndPrivacy(a, storage);
             await Race(a, b, storage);
+            await ReviewEdges(a, b, storage);
         }
         finally
         {
@@ -164,6 +165,35 @@ internal static class Batch5Checks
         await Expect(alice.GetAsync("/api/games/fork"), 404);
         competing.Dispose();
         Pass("two moves of one source race across hosts: exactly one commits; the other answers 409 and leaves no second copy");
+    }
+
+    private static async Task ReviewEdges(ApiHost a, ApiHost b, FakePublication storage)
+    {
+        using var alice = a.Client("alice");
+        using var aliceB = b.Client("alice");
+        await Expect(alice.PostAsJsonAsync("/api/games", Save("base", "Base", 1)), 200);
+        var loaded = await Revision(alice, "base");
+        var rows = storage.db.Rows().Count;
+        // Exactly one payload.
+        await Expect(alice.SendAsync(Move("base", new { toGameId = "both", name = "Both", document = Doc("both", "Both", 1), game = new { gameId = "both", name = "Both" } }, Key(), loaded)), 400);
+        // A legacy payload must embed the destination id and name.
+        await Expect(alice.SendAsync(Move("base", new { toGameId = "plain", name = "Plain", game = new { scenes = Array.Empty<object>() } }, Key(), loaded)), 400);
+        await Expect(alice.SendAsync(Move("base", new { toGameId = "plain", name = "Plain", game = new { gameId = "plain", scenes = Array.Empty<object>() } }, Key(), loaded)), 400);
+        await Expect(alice.SendAsync(Move("base", new { toGameId = "plain", name = "Plain", game = new { gameId = "base", name = "Plain" } }, Key(), loaded)), 400);
+        Require(storage.db.Rows().Count == rows, "the refused payloads stored nothing");
+        await Expect(alice.SendAsync(Move("base", new { toGameId = "plain", name = "Plain", game = new { gameId = "plain", name = "Plain", scenes = Array.Empty<object>() }, keepSource = true }, Key(), loaded)), 200);
+        // A copy whose source is edited between the copy's read and its commit must not commit.
+        var source = await Revision(alice, "base");
+        a.Transport.BeforeWrite = async () =>
+        {
+            a.Transport.BeforeWrite = null;
+            await Expect(aliceB.PostAsJsonAsync("/api/games", Save("base", "Base", 7)), 200);
+        };
+        using var raced = await alice.SendAsync(Move("base", Body("base-copy", "Base copy", 1, keepSource: true), Key(), source));
+        Require((int)raced.StatusCode == 409, $"a copy whose source changed before commit answers 409, got {(int)raced.StatusCode}");
+        await Expect(alice.GetAsync("/api/games/base-copy"), 404);
+        Require((await Json(alice.GetAsync("/api/games/base")))["document"]!["marker"]!.GetValue<int>() == 7, "the concurrent edit stands");
+        Pass("#62 review edges: a body with both document and game answers 400; a moved legacy payload must embed the destination id and name (400 otherwise, while an ordinary save keeps its looser rule); a valid legacy copy succeeds; a copy whose source is edited between read and commit answers 409 and writes no copy, because the source rows are condition-checked in the copy's transaction");
     }
 
     private static async Task PublishedLink()

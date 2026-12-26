@@ -262,6 +262,12 @@ public sealed partial class CatalogSources
             state.Put(plan, SourceKey(owner, source), new SourceRef(revision, null));
             state.Put(plan, ListingKey(owner, source), old with { Revision = revision, Modified = now, Deleted = true });
         }
+        else
+        {
+            // A copy leaves the source alone, but still commits only if the source is exactly the revision that was read.
+            state.Check(plan, SourceKey(owner, source));
+            state.Check(plan, ListingKey(owner, source));
+        }
         AddReceipt(state, plan, owner, fingerprint, JsonSerializer.Serialize(entry));
         catalog.Admit(state, plan);
         await PutBody(digest, write.Data, ct);

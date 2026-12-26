@@ -421,9 +421,9 @@ public class AssetsController : ControllerBase
 
         var hasDocument = request.Document is { ValueKind: not JsonValueKind.Undefined and not JsonValueKind.Null };
         var hasGame = request.Game is { ValueKind: not JsonValueKind.Undefined and not JsonValueKind.Null };
-        if (!hasDocument && !hasGame)
+        if (hasDocument == hasGame)
         {
-            return BadRequest("A canonical document or legacy game payload is required.");
+            return BadRequest("Send exactly one of a canonical document or a legacy game payload.");
         }
 
         if (!_azureBlobProxyService.SupportsAtomicMove)
@@ -435,6 +435,16 @@ public class AssetsController : ControllerBase
         var save = new SaveGameRequest { GameId = gameId, Name = request.Name, Document = request.Document, Game = request.Game };
         if (PrepareSave(save, gameId, hasDocument) is not { } prepared)
             return preparedError!;
+        if (!hasDocument)
+        {
+            // An ordinary legacy save may omit its embedded id and name; a move must state the destination's exactly.
+            var embeddedId = TryGetEmbeddedString(prepared.Payload, "gameId") ?? TryGetEmbeddedString(prepared.Payload, "id");
+            if (!string.Equals(embeddedId, gameId, StringComparison.Ordinal)
+                || !string.Equals(TryGetEmbeddedString(prepared.Payload, "name"), prepared.Name, StringComparison.Ordinal))
+            {
+                return BadRequest("A moved legacy game must embed the destination id and name.");
+            }
+        }
 
         var result = await _azureBlobProxyService.MoveUserGameJsonAsync(
             userContext.ScopeKey,

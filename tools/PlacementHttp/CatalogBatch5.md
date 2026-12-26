@@ -1,6 +1,6 @@
 # #155 batch 5: atomic move/copy of a game (`POST /api/games/{fromId}/move`)
 
-Run: `dotnet run -c Release --project tools/PlacementHttp -- --catalog-batch5` (7 checks, offline, no cloud).
+Run: `dotnet run -c Release --project tools/PlacementHttp -- --catalog-batch5` (8 checks, offline, no cloud).
 
 This is the route proposed on #153. Hazel accepted it under the #59 review, and Patches confirmed it for Studio's client
 rules in `moveMachine.ts`.
@@ -28,7 +28,9 @@ One catalog transaction reads the source and destination rows in the same snapsh
 unless `keepSource`, tombstones the source. The checks:
 - the source must still be at the If-Match revision (409 `stale`);
 - the destination must not exist (409 `stale`);
-- the key and If-Match are required (428 `revision-required`).
+- the key and If-Match are required (428 `revision-required`);
+- exactly one of `document` and `game` (400); a legacy `game` payload must embed the destination id and name (400);
+- a copy (`keepSource`) condition-checks the source rows in its transaction, so a concurrent source edit makes it 409.
 
 The response carries the destination's `ETag`.
 
@@ -70,6 +72,11 @@ unchanged.
    - Another owner's game answers exactly like a missing one and is untouched.
 5. **Race.** Two moves of one source race across two hosts. Exactly one commits, the other answers 409, and no second
    copy is left.
-6. **Published link.** After the move, the world published from the source serves the same world document and chunk
+6. **#62 review edges.**
+   - A body with both `document` and `game` answers 400.
+   - A moved legacy payload must embed the destination id and name, or it answers 400. An ordinary save keeps its looser rule.
+   - A valid legacy copy succeeds.
+   - A copy whose source is edited between its read and its commit answers 409 and writes no copy. The copy's transaction condition-checks the source rows. With that check removed, this check fails (200), which I confirmed locally.
+7. **Published link.** After the move, the world published from the source serves the same world document and chunk
    bytes.
-7. **Legacy.** The route answers 501 and writes nothing.
+8. **Legacy.** The route answers 501 and writes nothing.

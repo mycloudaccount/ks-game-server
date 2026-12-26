@@ -620,9 +620,7 @@ public partial class AzureBlobProxyService
         CancellationToken cancellationToken)
     {
         var path = Publishing.CatalogSources.NormalizePath(blobPath);
-        using var buffer = new MemoryStream();
-        await content.CopyToAsync(buffer, cancellationToken);
-        var data = buffer.ToArray();
+        var data = await Publishing.CatalogSources.ReadBoundedAsync(content, cancellationToken);
         string? gameId = null;
         if (Publishing.CatalogSources.IsSavePath(path))
         {

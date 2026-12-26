@@ -48,10 +48,12 @@ public sealed partial class CatalogSources
     private static string? BundleSource(string owner, string kind, string id) =>
         kind is "stamp" or "character" ? RevisionSources.Key(owner, kind, id) : null;
 
-    private Task<PublicationIndex> BundleSnapshot(string owner, string kind, string id, CancellationToken ct) =>
-        BundleSource(owner, kind, id) is { } source
-            ? catalog.SnapshotAsync(ct, BundleKey(owner, kind, id), source)
-            : catalog.SnapshotAsync(ct, BundleKey(owner, kind, id));
+    private Task<PublicationIndex> BundleSnapshot(string owner, string kind, string id, CancellationToken ct, bool withReceipt = false)
+    {
+        var keys = new List<string> { BundleKey(owner, kind, id) };
+        if (BundleSource(owner, kind, id) is { } source) keys.Add(source);
+        return withReceipt ? Snapshot(owner, ct, keys.ToArray()) : catalog.SnapshotAsync(ct, keys.ToArray());
+    }
 
     /// <summary>The live bundle and its document bytes, from one snapshot of the listing and source rows.</summary>
     internal async Task<(BundleListing Entry, byte[] Document)?> ReadBundleAsync(string owner, string kind, string id, CancellationToken ct)
@@ -59,6 +61,17 @@ public sealed partial class CatalogSources
         var state = await BundleSnapshot(owner, kind, id, ct);
         if (state.Get<BundleListing>(BundleKey(owner, kind, id)) is not { Deleted: false, Document: { } document } entry) return null;
         return (entry, await Body(document, ct));
+    }
+
+    /// <summary>
+    /// The bundle a previous request with the same Idempotency-Key and fingerprint committed, with its document bytes, so a
+    /// retry after a lost response returns the original result instead of failing the If-Match check.
+    /// </summary>
+    internal async Task<(BundleListing Entry, byte[] Document)?> ReplayBundleAsync(string owner, string fingerprint, CancellationToken ct)
+    {
+        if (await ReplayAsync(owner, fingerprint, ct) is not { } stored) return null;
+        var entry = JsonSerializer.Deserialize<BundleListing>(stored) ?? throw new InvalidDataException("Unreadable receipt.");
+        return (entry, entry.Document is { } document ? await Body(document, ct) : []);
     }
 
     /// <summary>One live sidecar file of a bundle.</summary>
@@ -87,16 +100,19 @@ public sealed partial class CatalogSources
     /// Commits a bundle change as one transaction over the listing row and (when the placement input changes) the
     /// registry's source row. <paramref name="expectedRevision"/> is the revision the caller built the change from, or
     /// null when the bundle must not exist. Every new file is staged before the transaction, so the document and its
-    /// sidecars always change together or not at all.
+    /// sidecars always change together or not at all. <paramref name="fingerprint"/> identifies the request for an
+    /// Idempotency-Key receipt committed in the same transaction.
     /// </summary>
-    internal async Task<BundleListing> CommitBundleAsync(string owner, string kind, string id, string? expectedRevision, BundleWrite write, CancellationToken ct)
+    internal async Task<BundleListing> CommitBundleAsync(string owner, string kind, string id, string? expectedRevision, BundleWrite write, string fingerprint, CancellationToken ct)
     {
         var listingKey = BundleKey(owner, kind, id);
         var sourceKey = BundleSource(owner, kind, id);
-        var state = await BundleSnapshot(owner, kind, id, ct);
+        var state = await BundleSnapshot(owner, kind, id, ct, withReceipt: true);
+        if (StoredReplay(state, owner, fingerprint) is { } replayed)
+            return JsonSerializer.Deserialize<BundleListing>(replayed) ?? throw new InvalidDataException("Unreadable receipt.");
         var prior = state.Get<BundleListing>(listingKey);
         var live = prior is { Deleted: false } ? prior : null;
-        if (live?.Revision != expectedRevision) throw new PublicationConflict();
+        if (live?.Revision != expectedRevision) throw new CatalogRefused(CatalogOutcomes.Stale, "The bundle changed since it was read.");
         if (live == null && write.Document == null) throw new KeyNotFoundException("The bundle does not exist.");
 
         var staged = new List<(string Digest, byte[] Bytes)>();
@@ -117,18 +133,17 @@ public sealed partial class CatalogSources
         var entry = new BundleListing(kind, id, revision, document, files, live?.Created ?? now, now,
             DocumentRevision: write.Document != null ? revision : live!.ClientRevision);
 
-        var plan = state.Write();
+        var plan = Plan(state);
         state.Put(plan, listingKey, entry);
-        BlobRef? input = null;
         if (write.PlacementInput is { } placement)
         {
             if (sourceKey == null) throw new InvalidOperationException($"Bundles of kind '{kind}' have no placement input.");
             var file = Stage(placement, "application/json");
-            input = new BlobRef(file.Digest, placement.Length);
-            state.Put(plan, sourceKey, new SourceRef(revision, input));
+            state.Put(plan, sourceKey, new SourceRef(revision, new BlobRef(file.Digest, placement.Length)));
         }
+        AddReceipt(state, plan, owner, fingerprint, JsonSerializer.Serialize(entry));
         catalog.Admit(state, plan);
-        foreach (var (digest, bytes) in staged.DistinctBy(s => s.Digest)) await bodies.PutAsync(digest, bytes, ct);
+        foreach (var (digest, bytes) in staged.DistinctBy(s => s.Digest)) await PutBody(digest, bytes, ct);
         await Commit(state, plan, $"bundle/{owner}/{kind}/{id}/{revision}", ct);
         return entry;
     }
@@ -136,14 +151,17 @@ public sealed partial class CatalogSources
     /// <summary>Tombstones a bundle and its registry source in one transaction. False when nothing live exists.</summary>
     internal async Task<bool> DeleteBundleAsync(string owner, string kind, string id, CancellationToken ct)
     {
+        var fingerprint = Fingerprint("delete-bundle", kind, id);
         var listingKey = BundleKey(owner, kind, id);
         var sourceKey = BundleSource(owner, kind, id);
-        var state = await BundleSnapshot(owner, kind, id, ct);
+        var state = await BundleSnapshot(owner, kind, id, ct, withReceipt: true);
+        if (StoredReplay(state, owner, fingerprint) is { } replayed) return replayed == "true";
         if (state.Get<BundleListing>(listingKey) is not { Deleted: false } prior) return false;
         var revision = NewRevision();
-        var plan = state.Write();
+        var plan = Plan(state);
         state.Put(plan, listingKey, prior with { Revision = revision, Document = null, Files = new Dictionary<string, BundleFile>(), Modified = time.GetUtcNow(), Deleted = true });
         if (sourceKey != null) state.Put(plan, sourceKey, new SourceRef(revision, null));
+        AddReceipt(state, plan, owner, fingerprint, "true");
         catalog.Admit(state, plan);
         await Commit(state, plan, $"bundle-delete/{owner}/{kind}/{id}/{revision}", ct);
         return true;
@@ -151,7 +169,7 @@ public sealed partial class CatalogSources
 
     private async Task<byte[]> Body(BundleFile file, CancellationToken ct)
     {
-        var bytes = await bodies.GetAsync(file.Digest, MaxBody, ct) ?? throw new InvalidDataException("A committed bundle file is missing.");
+        var bytes = await GetBody(file.Digest, ct) ?? throw new InvalidDataException("A committed bundle file is missing.");
         if (bytes.Length != file.Length) throw new InvalidDataException("A committed bundle file has the wrong length.");
         return bytes;
     }

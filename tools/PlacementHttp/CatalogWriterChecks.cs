@@ -423,14 +423,19 @@ internal static class CatalogWriterChecks
         private readonly bool catalog, withRegistry;
         private ConditionalRegistry? registry;
         internal readonly FakeCatalog Transport;
-        internal readonly RecordingS3 S3 = new();
+        internal readonly RecordingS3 S3;
+        private readonly CatalogOptions? catalogOptions;
+        private readonly string? worldsBucket;
 
         // The registry reserves a share of the process-wide worker budget, so only hosts that publish create one.
-        internal ApiHost(FakePublication storage, bool catalog, bool registry = true)
+        internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null)
         {
             this.storage = storage;
             this.catalog = catalog;
             withRegistry = catalog && registry;
+            catalogOptions = options;
+            S3 = s3 ?? new RecordingS3();
+            this.worldsBucket = worldsBucket;
             Transport = new FakeCatalog(storage.db, () => storage.Now);
             _ = Server;
         }
@@ -464,13 +469,17 @@ internal static class CatalogWriterChecks
                 services.AddSingleton(_ =>
                 {
                     if (withRegistry) registry = new ConditionalRegistry(storage);
-                    return new WorldRegistry(S3.Client, Options.Create(new WorldRegistryOptions()), NullLogger<WorldRegistry>.Instance) { Verified = registry };
+                    return new WorldRegistry(S3.Client, Options.Create(new WorldRegistryOptions { BucketName = worldsBucket ?? string.Empty }), NullLogger<WorldRegistry>.Instance) { Verified = registry };
                 });
                 if (catalog)
-                    services.AddSingleton(new CatalogSources(new AsyncCatalog(Transport, new CatalogOptions
+                    services.AddSingleton(sp => new CatalogSources(new AsyncCatalog(Transport, catalogOptions ?? new CatalogOptions
                     {
                         Table = LocalDynamo.TableName, BaseDelay = TimeSpan.FromMilliseconds(1), Contention = 4,
-                    }), new StorageBodies(storage)));
+                    }), new StorageBodies(storage))
+                    {
+                        // The composition supplies the caller's Idempotency-Key from the request headers.
+                        RequestKey = () => sp.GetRequiredService<IHttpContextAccessor>().HttpContext?.Request.Headers["Idempotency-Key"].ToString(),
+                    });
                 // The registry's own request gate and error mapping, as the separately reviewed composition would add it.
                 services.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter>(_ => new DispatchFilter(() => registry));
                 services.AddAuthentication().AddScheme<AuthenticationSchemeOptions, HeaderAuth>(HeaderAuth.Scheme, _ => { });

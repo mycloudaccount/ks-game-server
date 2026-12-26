@@ -53,10 +53,11 @@ internal sealed partial class ConditionalRegistry : IDisposable
             var limit = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
             if (limit is { IsReadOnly: false }) limit.MaxRequestBodySize = MaxSource;
         }
-        if (!permits.Wait(0)) { response.StatusCode = 503; return; }
+        if (!permits.Wait(0)) { response.Headers[CatalogOutcomes.Header] = CatalogOutcomes.Busy; response.StatusCode = 503; return; }
         if (!LocalPlacementHost.TryReserve(RequestMiB))
         {
             permits.Release();
+            response.Headers[CatalogOutcomes.Header] = CatalogOutcomes.Busy;
             response.StatusCode = 503;
             return;
         }
@@ -82,6 +83,8 @@ internal sealed partial class ConditionalRegistry : IDisposable
             UnauthorizedAccessException or JsonException or InvalidDataException or IOException)
         {
             response.Headers.CacheControl = "no-store";
+            if (error switch { PublicationConflict => CatalogOutcomes.Stale, CatalogAmbiguous => CatalogOutcomes.Unknown, CatalogTransient => CatalogOutcomes.Retry, _ => null } is { } outcome)
+                response.Headers[CatalogOutcomes.Header] = outcome;
             response.StatusCode = error switch
             {
                 PublicationConflict => 409,

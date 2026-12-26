@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using KingdomStackServer.Api.Publishing;
 using KingdomStackServer.Api.Storage;
@@ -17,6 +18,8 @@ public partial class AzureBlobProxyService
     private static string Unquote(string? etag) => (etag ?? string.Empty).Trim().Trim('"');
 
     private static string Quote(string revision) => $"\"{revision}\"";
+
+    private static string? Digest(byte[]? bytes) => bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes));
 
     private static AzureBlobContent BundleContent(BundleListing entry, BundleFile file, byte[] bytes) => new()
     {
@@ -76,6 +79,9 @@ public partial class AzureBlobProxyService
         bool createOnly, CancellationToken ct)
     {
         var id = NormalizeStackStampId(stackStampId);
+        var fingerprint = CatalogSources.Fingerprint("save-stamp", id, name, description, tags, JsonSerializer.Serialize(definition, JsonOptions),
+            Digest(previewBytes), previewContentType, ifMatchEtag, clearPreview, createOnly);
+        if (await catalog.ReplayBundleAsync(scopeKey, fingerprint, ct) is { } replay) return StampSaved(id, replay.Entry, StampDocument(replay.Document));
         var current = await catalog.ReadBundleAsync(scopeKey, StampKind, id, ct);
         StoredStackStampDocument? existing = null;
         if (createOnly)
@@ -107,11 +113,13 @@ public partial class AzureBlobProxyService
         var document = BuildStoredStackStampDocument(id, name, description, NormalizeTags(tags), definition, existing?.Version, hasPreview);
         var input = JsonSerializer.SerializeToUtf8Bytes(StackStampLibrary.ToSource(id, document.Name, definition));
         var entry = await catalog.CommitBundleAsync(scopeKey, StampKind, id, current?.Entry.Revision,
-            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), put, remove, input), ct);
-        return new UserStackStampSaveResult(document.Id, document.Name, document.Description, BuildStackStampDefinitionRelativePath(id),
-            document.HasPreview, document.SchemaVersion, document.Version, document.Tags, entry.Created, entry.Modified,
-            Quote(entry.ClientRevision), document.Definition);
+            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), put, remove, input), fingerprint, ct);
+        return StampSaved(id, entry, document);
     }
+
+    private static UserStackStampSaveResult StampSaved(string id, BundleListing entry, StoredStackStampDocument document) => new(
+        document.Id, document.Name, document.Description, BuildStackStampDefinitionRelativePath(id), document.HasPreview, document.SchemaVersion,
+        document.Version, document.Tags, entry.Created, entry.Modified, Quote(entry.ClientRevision), document.Definition);
 
     private static async Task<AzureBlobContent?> CatalogBundleFileAsync(CatalogSources catalog, string scopeKey, string kind, string id, string file, CancellationToken ct) =>
         await catalog.ReadBundleFileAsync(scopeKey, kind, id, file, ct) is { } found ? BundleContent(found.Entry, found.File, found.Bytes) : null;
@@ -156,6 +164,8 @@ public partial class AzureBlobProxyService
     {
         var id = NormalizeParticleEffectId(particleEffectId);
         var kind = EffectKind(effectType);
+        var fingerprint = CatalogSources.Fingerprint("save-effect", effectType, id, name, effect.GetRawText(), ifMatchEtag, createOnly);
+        if (await catalog.ReplayBundleAsync(scopeKey, fingerprint, ct) is { } replay) return EffectSaved(id, replay.Entry, EffectDocument(replay.Document));
         var current = await catalog.ReadBundleAsync(scopeKey, kind, id, ct);
         StoredParticleEffectDocument? existing = null;
         if (createOnly)
@@ -172,10 +182,13 @@ public partial class AzureBlobProxyService
 
         var document = new StoredParticleEffectDocument(id, name, effectType, 1, (existing?.Version ?? 0) + 1, effect);
         var entry = await catalog.CommitBundleAsync(scopeKey, kind, id, current?.Entry.Revision,
-            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), new Dictionary<string, (byte[], string)>(), [], null), ct);
-        return new UserParticleEffectSaveResult(document.Id, document.Name, document.Type, BuildParticleEffectRelativePath(id), document.SchemaVersion,
-            document.Version, entry.Created, entry.Modified, Quote(entry.ClientRevision), document.Effect);
+            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), new Dictionary<string, (byte[], string)>(), [], null), fingerprint, ct);
+        return EffectSaved(id, entry, document);
     }
+
+    private static UserParticleEffectSaveResult EffectSaved(string id, BundleListing entry, StoredParticleEffectDocument document) => new(
+        document.Id, document.Name, document.Type, BuildParticleEffectRelativePath(id), document.SchemaVersion, document.Version,
+        entry.Created, entry.Modified, Quote(entry.ClientRevision), document.Effect);
 
     // ---- saved characters ----
 
@@ -222,6 +235,9 @@ public partial class AzureBlobProxyService
         byte[]? thumbnailBytes, string? thumbnailContentType, string? ifMatchEtag, bool clearThumbnail, bool createOnly, CancellationToken ct)
     {
         var id = NormalizeCharacterId(characterId);
+        var fingerprint = CatalogSources.Fingerprint("save-character", id, name, JsonSerializer.Serialize(definition, JsonOptions),
+            Digest(thumbnailBytes), thumbnailContentType, ifMatchEtag, clearThumbnail, createOnly);
+        if (await catalog.ReplayBundleAsync(scopeKey, fingerprint, ct) is { } replay) return CharacterSaved(id, replay.Entry, CharacterDocument(replay.Document));
         var current = await catalog.ReadBundleAsync(scopeKey, CharacterKind, id, ct);
         StoredEditorCharacterDocument? existing = null;
         if (createOnly)
@@ -253,22 +269,28 @@ public partial class AzureBlobProxyService
         var document = new StoredEditorCharacterDocument(id, name, 1, (existing?.Version ?? 0) + 1, definition.SelectedPackId, hasThumbnail, definition);
         var input = JsonSerializer.SerializeToUtf8Bytes(CharacterLibrary.ToWorldCharacter(id, document.Name, definition));
         var entry = await catalog.CommitBundleAsync(scopeKey, CharacterKind, id, current?.Entry.Revision,
-            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), put, remove, input), ct);
-        return new UserEditorCharacterSaveResult(document.Id, document.Name, BuildEditorCharacterDefinitionRelativePath(id), document.HasThumbnail,
-            document.SchemaVersion, document.Version, document.SelectedPackId, entry.Created, entry.Modified, Quote(entry.ClientRevision), document.Definition);
+            new BundleWrite(JsonSerializer.SerializeToUtf8Bytes(document, JsonOptions), put, remove, input), fingerprint, ct);
+        return CharacterSaved(id, entry, document);
     }
+
+    private static UserEditorCharacterSaveResult CharacterSaved(string id, BundleListing entry, StoredEditorCharacterDocument document) => new(
+        document.Id, document.Name, BuildEditorCharacterDefinitionRelativePath(id), document.HasThumbnail, document.SchemaVersion, document.Version,
+        document.SelectedPackId, entry.Created, entry.Modified, Quote(entry.ClientRevision), document.Definition);
 
     /// <summary>Sheet and manifest change together. The placement input is untouched, so publication tickets stay valid.</summary>
     private static async Task<bool> CatalogSaveSpritesAsync(CatalogSources catalog, string scopeKey, string characterId, byte[] sheetBytes, string manifestJson, CancellationToken ct)
     {
         var id = NormalizeCharacterId(characterId);
+        var manifestBytes = System.Text.Encoding.UTF8.GetBytes(manifestJson);
+        var fingerprint = CatalogSources.Fingerprint("save-sprites", id, Digest(sheetBytes), Digest(manifestBytes));
+        if (await catalog.ReplayBundleAsync(scopeKey, fingerprint, ct) is not null) return true;
         if (await catalog.ReadBundleAsync(scopeKey, CharacterKind, id, ct) is not { } current) return false;
         await catalog.CommitBundleAsync(scopeKey, CharacterKind, id, current.Entry.Revision, new BundleWrite(null,
             new Dictionary<string, (byte[], string)>
             {
                 ["sprites.png"] = (sheetBytes, "image/png"),
-                ["sprites.json"] = (System.Text.Encoding.UTF8.GetBytes(manifestJson), "application/json"),
-            }, [], null), ct);
+                ["sprites.json"] = (manifestBytes, "application/json"),
+            }, [], null), fingerprint, ct);
         return true;
     }
 }

@@ -23,6 +23,16 @@ if (args is ["--adapter"])
     await AdapterChecks.Run();
     return;
 }
+if (args is ["--catalog-batch7"])
+{
+    await Batch7Checks.Run();
+    return;
+}
+if (args is ["--print-hashes"])
+{
+    foreach (var (name, hash) in Batch7Hashes.Current()) Console.WriteLine($"HASH {name} {hash}");
+    return;
+}
 if (args is ["--catalog-batch6"])
 {
     await Batch6Checks.Run();

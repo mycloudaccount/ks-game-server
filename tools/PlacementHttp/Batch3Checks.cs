@@ -399,7 +399,8 @@ internal static class Batch3Checks
         FakePublication.UseAdapter = true;
         var storage = new FakePublication();
         var legacy = new ApiHost(storage, catalog: false);
-        var catalog = new ApiHost(new FakePublication(), catalog: true);
+        // Batch 7: Story Screen media is pinned from the server's own media, so the publishing host is given some.
+        var catalog = new ApiHost(new FakePublication(), catalog: true, media: Batch7Checks.Media());
         try
         {
             foreach (var (host, mode) in new[] { (legacy, "legacy"), (catalog, "catalog") })
@@ -443,7 +444,7 @@ internal static class Batch3Checks
             await legacy.DisposeAsync();
             await catalog.DisposeAsync();
         }
-        Pass("#166 additive fields (marker cutaways, milestone id and completes, game.cutaways, game.opening, opaque game.effects) round-trip exactly through /api/games in legacy and catalog modes, leave the parsed scene settings and the published world definition unchanged, and the document previews and publishes through the catalog host; the published world carries none of them yet (no publish contract for Story Screens or effects)");
+        Pass("#166 additive fields (marker cutaways, milestone id and completes, game.cutaways, game.opening, opaque game.effects) round-trip exactly through /api/games in legacy and catalog modes, leave the parsed scene settings and the published world definition unchanged, and the document previews and publishes through the catalog host; the published world carries none of the typed fields yet (they wait for the confirmed shapes), and since batch 7 it pins the screens' media by assetsHash");
     }
 
     // --- #59 review: strict mode enforces the expected revision and a durable key on DELETE

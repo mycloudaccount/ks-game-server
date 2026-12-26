@@ -1,0 +1,200 @@
+using System.Text.Json;
+
+namespace KingdomStackServer.Api.Publishing;
+
+// #155: where a published world's pictures and sounds come from, and how the server builds the published-assets
+// payload from a save without trusting anything the client measured. The save names media by library and id (Story
+// Screens' image, music and cue); the server resolves every reference against an authoritative media source, takes
+// the bytes from there (never from the upload), reads each body's real type and header size, computes sizes and hashes
+// itself, derives duration and decoded size from the source's own sample counts, and then builds the canonical
+// payload and checks the publish limits. Creator media has no server-side library yet, so it fails closed.
+
+/// <summary>A curated picture: its source hash and the authoritative rendition bytes, by variant key.</summary>
+internal sealed record CuratedImage(string Library, string Id, string ContentHash, IReadOnlyDictionary<string, byte[]> Renditions);
+
+/// <summary>
+/// A curated sound: its bytes and the decoder-measured sample counts recorded with the content (frames at the file's
+/// sample rate). Decoded size and duration are derived from these on the server, never taken from a client.
+/// </summary>
+internal sealed record CuratedSound(string Id, string ContentHash, byte[] Bytes, long Frames, int SampleRate, int Channels);
+
+/// <summary>The server's own media. Null results mean the reference is not authorized for publishing.</summary>
+internal interface IAuthoritativeMedia
+{
+    CuratedImage? Image(string library, string id);
+    CuratedSound? Sound(string id);
+}
+
+/// <summary>A media reference as the save states it, with the role it plays.</summary>
+internal sealed record MediaReference(string Kind, string Library, string Id, string? Fit, double? FocusX, double? FocusY, string? Role, string Where);
+
+/// <summary>The built payload with the bodies to stage by SHA-256, or every problem.</summary>
+internal sealed record BuiltAssets(string? Text, string? AssetsHash, IReadOnlyList<string> Problems, IReadOnlyDictionary<string, (byte[] Bytes, string Type)> Bodies)
+{
+    internal bool HasAssets => Text != null;
+}
+
+internal static class PublishedAssetsSources
+{
+    /// <summary>Story Screens render at one size (PUBLISH_LIMITS.storyScreenOut).</summary>
+    internal const int OutW = PublishedAssets.Limits.StoryScreenW, OutH = PublishedAssets.Limits.StoryScreenH;
+
+    /// <summary>The largest Web Audio context rate Explorer uses; decoded size is counted after resampling to it.</summary>
+    internal const int ContextRate = 48_000;
+
+    internal const int MaxReferences = 256;
+
+    private static readonly System.Text.RegularExpressions.Regex ImageId = new("^[A-Za-z0-9_-]{1,64}\\z");
+    private static readonly System.Text.RegularExpressions.Regex SoundId = new("^[A-Za-z0-9._-]{1,80}\\z");
+
+    private static JsonElement? Prop(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) ? value : null;
+
+    private static string? Text(JsonElement? element, string name) =>
+        element is { } e && Prop(e, name) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
+
+    /// <summary>
+    /// The media the save's published Story Screens use: the opening's and every attached screen's image, music and cue.
+    /// Screens nobody attaches are not published, so their media is not pinned. Problems name each bad reference.
+    /// </summary>
+    internal static (List<MediaReference> References, List<string> Problems) StoryScreenMedia(JsonElement save)
+    {
+        var references = new List<MediaReference>();
+        var problems = new List<string>();
+        var game = Prop(save, "game");
+        var screens = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (game is { } g && Prop(g, "cutaways") is { ValueKind: JsonValueKind.Array } list)
+            foreach (var screen in list.EnumerateArray())
+                if (Text(screen, "id") is { } id) screens.TryAdd(id, screen);
+        var used = new SortedSet<string>(StringComparer.Ordinal);
+        void Attach(JsonElement? attachment, string where)
+        {
+            if (attachment is not { ValueKind: JsonValueKind.Object } a) return;
+            if (Text(a, "cutaway") is not { } id || !screens.ContainsKey(id)) { problems.Add($"{where} shows a story screen that does not exist."); return; }
+            used.Add(id);
+        }
+        Attach(game is { } gg ? Prop(gg, "opening") : null, "The opening");
+        if (Prop(save, "scenes") is { ValueKind: JsonValueKind.Array } scenes)
+            foreach (var scene in scenes.EnumerateArray())
+            {
+                var sceneId = Text(Prop(scene, "document"), "id") ?? "?";
+                var generation = Prop(scene, "scene") is { } body ? Prop(body, "generation") : null;
+                if (generation is not { } gen) continue;
+                Attach(Prop(gen, "start") is { } start ? Prop(start, "cutaway") : null, $"The start of {sceneId}");
+                foreach (var list2 in new[] { "checkpoints", "arrivals", "exits" })
+                    if (Prop(gen, list2) is { ValueKind: JsonValueKind.Array } markers)
+                        foreach (var marker in markers.EnumerateArray())
+                            Attach(Prop(marker, "cutaway"), $"A marker in {sceneId}");
+            }
+        foreach (var id in used)
+        {
+            var screen = screens[id];
+            if (Prop(screen, "image") is { ValueKind: JsonValueKind.Object } image)
+            {
+                var library = Text(image, "library") is "cutaways" ? "curated" : Text(image, "library");
+                var focus = Prop(image, "focus");
+                double? Coord(string axis) => focus is { } f && Prop(f, axis) is { ValueKind: JsonValueKind.Number } n ? n.GetDouble() : null;
+                references.Add(new MediaReference("image", library ?? "", Text(image, "id") ?? "", Text(image, "fit"), Coord("x"), Coord("y"), null, $"Story screen {id}"));
+            }
+            if (Text(Prop(screen, "music"), "id") is { } music) references.Add(new MediaReference("sound", "sounds", music, null, null, null, "story-screen-music", $"Story screen {id}"));
+            if (Text(Prop(screen, "cue"), "id") is { } cue) references.Add(new MediaReference("sound", "sounds", cue, null, null, null, "story-screen-cue", $"Story screen {id}"));
+        }
+        return (references, problems);
+    }
+
+    /// <summary>JavaScript's Math.round for the non-negative values here.</summary>
+    private static int Round(double value) => (int)Math.Floor(value + 0.5);
+
+    /// <summary>
+    /// Resolves every reference against the authoritative media, measures and hashes the bodies itself, and builds the
+    /// canonical payload. Every problem is listed; nothing is built when there is one. No references gives no payload.
+    /// </summary>
+    internal static BuiltAssets Build(string worldId, IReadOnlyList<MediaReference> references, IReadOnlyList<string> referenceProblems, IAuthoritativeMedia? media)
+    {
+        var problems = new List<string>(referenceProblems);
+        var bodies = new Dictionary<string, (byte[], string)>(StringComparer.Ordinal);
+        if (references.Count == 0 && problems.Count == 0) return new BuiltAssets(null, null, [], bodies);
+        if (references.Count > MaxReferences) return new BuiltAssets(null, null, [$"A world can reference at most {MaxReferences} pictures and sounds; this has {references.Count}."], bodies);
+        if (media is null) return new BuiltAssets(null, null, [.. problems, "Published pictures and sounds are not available in this composition."], bodies);
+        var images = new List<AssetImage>();
+        var sounds = new List<AssetSound>();
+        foreach (var reference in references)
+        {
+            if (reference.Kind == "image")
+            {
+                if (reference.Library == "creator") { problems.Add($"{reference.Where}: creator pictures can't be published yet (no server-side creator library)."); continue; }
+                if (reference.Library != "curated" || !ImageId.IsMatch(reference.Id)) { problems.Add($"{reference.Where}: the picture reference is not valid."); continue; }
+                if (media.Image(reference.Library, reference.Id) is not { } source) { problems.Add($"{reference.Where}: the picture {reference.Id} is not in the curated library."); continue; }
+                var fit = reference.Fit ?? "cover";
+                if (fit is not ("cover" or "contain")) { problems.Add($"{reference.Where}: the picture framing '{fit}' is not supported."); continue; }
+                int? fx = null, fy = null;
+                if (fit == "cover")
+                {
+                    var (x, y) = (reference.FocusX ?? 0.5, reference.FocusY ?? 0.5);
+                    if (!double.IsFinite(x) || !double.IsFinite(y) || x is < 0 or > 1 || y is < 0 or > 1) { problems.Add($"{reference.Where}: the picture focus must be between 0 and 1."); continue; }
+                    (fx, fy) = (Round(x * 100), Round(y * 100));
+                }
+                var key = fit == "cover"
+                    ? $"v1:{source.ContentHash}:cover:{fx / 100}.{fx % 100:00},{fy / 100}.{fy % 100:00}:{OutW}x{OutH}"
+                    : $"v1:{source.ContentHash}:contain:centred:{OutW}x{OutH}";
+                if (!source.Renditions.TryGetValue(key, out var bytes)) { problems.Add($"{reference.Where}: the curated library has no {fit} rendition of {reference.Id} at this framing."); continue; }
+                var sniffed = MediaSniff.Image(bytes);
+                if (sniffed.Kind is not ("webp" or "png" or "jpeg") || sniffed.Animated || MediaSniff.Dimensions(bytes, sniffed.Kind) is not { } size || size.W != OutW || size.H != OutH)
+                { problems.Add($"{reference.Where}: the curated rendition of {reference.Id} is not a still {OutW}×{OutH} WebP, PNG or JPEG."); continue; }
+                var hash = PublishedAssets.Sha256Hex(bytes);
+                bodies[hash] = (bytes, "image/" + sniffed.Kind);
+                images.Add(new AssetImage("curated", reference.Id, source.ContentHash,
+                    [new AssetVariant(key, fit, fx is null ? null : new AssetFocus(fx.Value, fy!.Value), OutW, OutH, "image/" + sniffed.Kind, bytes.Length, hash)]));
+            }
+            else
+            {
+                if (!SoundId.IsMatch(reference.Id) || media.Sound(reference.Id) is not { } sound) { problems.Add($"{reference.Where}: the sound {reference.Id} is not in the sound library."); continue; }
+                if (MediaSniff.Sound(sound.Bytes) is not { } type) { problems.Add($"{reference.Where}: the sound {reference.Id} is not an MP3, Ogg, WAV or MP4 sound."); continue; }
+                if (sound.Frames <= 0 || sound.SampleRate is < 8000 or > 192000 || sound.Channels is < 1 or > 8)
+                { problems.Add($"{reference.Where}: the sound {reference.Id} has no usable measurement."); continue; }
+                if (type == "audio/wav" && WavFrames(sound.Bytes) is { } wav && wav != (sound.Frames, sound.SampleRate, sound.Channels))
+                { problems.Add($"{reference.Where}: the sound {reference.Id}'s recorded measurement does not match its WAV header."); continue; }
+                var durationMs = sound.Frames * 1000 / sound.SampleRate;
+                var resampled = (sound.Frames * ContextRate + sound.SampleRate - 1) / sound.SampleRate;
+                var decoded = Math.Max(sound.Frames, resampled) * sound.Channels * 4;
+                var hash = PublishedAssets.Sha256Hex(sound.Bytes);
+                bodies[hash] = (sound.Bytes, type);
+                sounds.Add(new AssetSound(reference.Id, sound.ContentHash, type, sound.Bytes.Length, hash, decoded, Math.Max(1, durationMs), [reference.Role]));
+            }
+        }
+        var payload = PublishedAssets.Build(worldId, images, sounds);
+        problems.AddRange(payload.Problems);
+        problems.AddRange(PublishedAssets.CheckPublishLimits(payload.Images, payload.Sounds));
+        if (problems.Count > 0) return new BuiltAssets(null, null, problems, new Dictionary<string, (byte[], string)>());
+        var listed = payload.Images.SelectMany(i => i.Variants.Select(v => v.BytesHash)).Concat(payload.Sounds.Select(s => s.BytesHash)).ToHashSet(StringComparer.Ordinal);
+        return new BuiltAssets(payload.Text, payload.AssetsHash, [], bodies.Where(b => listed.Contains(b.Key)).ToDictionary(b => b.Key, b => b.Value, StringComparer.Ordinal));
+    }
+
+    /// <summary>(frames, rate, channels) from a PCM WAV header, or null when it isn't one this check can read.</summary>
+    internal static (long Frames, int Rate, int Channels)? WavFrames(byte[] b)
+    {
+        if (b.Length < 12) return null;
+        int rate = 0, channels = 0, bits = 0;
+        long at = 12;
+        while (at + 8 <= b.Length)
+        {
+            var id = System.Text.Encoding.ASCII.GetString(b, (int)at, 4);
+            var size = BitConverter.ToUInt32(b, (int)at + 4);
+            if (id == "fmt " && at + 24 <= b.Length)
+            {
+                channels = BitConverter.ToUInt16(b, (int)at + 10);
+                rate = (int)BitConverter.ToUInt32(b, (int)at + 12);
+                bits = BitConverter.ToUInt16(b, (int)at + 22);
+            }
+            else if (id == "data")
+                return channels > 0 && bits >= 8 && rate > 0 && at + 8 + size <= b.Length ? (size / (channels * (bits / 8)), rate, channels) : null;
+            at += 8 + size + (size & 1);
+        }
+        return null;
+    }
+}
+
+/// <summary>The immutable published-assets row: the payload and every body it lists, by SHA-256.</summary>
+internal sealed record AssetsRow(string World, BlobRef Payload, IReadOnlyDictionary<string, AssetBody> Bodies);
+
+internal sealed record AssetBody(BlobRef Blob, string Type);

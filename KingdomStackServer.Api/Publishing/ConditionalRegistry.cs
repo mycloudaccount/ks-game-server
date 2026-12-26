@@ -97,7 +97,35 @@ internal sealed partial class ConditionalRegistry : IDisposable
     }
 
     internal sealed record Candidate(string Ticket, PlacementSession.Revision Revision,
-        string[] Keys, string[] SceneIds, string[] StudioIds, IReadOnlyList<string> Warnings);
+        string[] Keys, string[] SceneIds, string[] StudioIds, IReadOnlyList<string> Warnings, BuiltAssets? Assets = null);
+
+    /// <summary>The server's own pictures and sounds for published worlds. Null: any media reference refuses the publish.</summary>
+    internal IAuthoritativeMedia? Media { get; init; }
+
+    private const int MaxPayload = PublishedAssets.MaxPayloadBytes, MaxAssetBody = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// A published version's assets payload (bytesHash null) or one body it lists, verified against the version's pinned
+    /// assetsHash on every read: the payload must be canonical for the world and hash to the pin, and a body must be
+    /// listed in that payload and match its digest. Null when the version pins no such asset.
+    /// </summary>
+    internal (byte[] Bytes, string Type)? Asset(string version, string? bytesHash)
+    {
+        if (Resolve(version) is not { } revision) return null;
+        var (world, pinned) = revision.Describe((w, _) => (w.Id, w.AssetsHash));
+        if (pinned is null || Index().Get<AssetsRow>("assets/" + pinned) is not { } row || row.World != world) return null;
+        var payload = Verified(row.Payload, MaxPayload);
+        if (PublishedAssets.Verify(payload, world, pinned).Count != 0) throw new InvalidDataException("Published assets differ from their pin.");
+        if (bytesHash is null) return (payload, "application/json");
+        if (!PublishedAssets.IsHash(bytesHash) || !row.Bodies.TryGetValue(bytesHash, out var body)) return null;
+        var listed = System.Text.Json.Nodes.JsonNode.Parse(payload)!;
+        var types = PublishedAssets.ReadImages(listed["images"]).SelectMany(i => i.Variants.Select(v => (v.BytesHash, v.Type)))
+            .Concat(PublishedAssets.ReadSounds(listed["sounds"]).Select(s => (s.BytesHash, s.Type)));
+        if (!types.Any(t => t.BytesHash == bytesHash && t.Type == body.Type)) return null;
+        var bytes = Verified(body.Blob, MaxAssetBody);
+        if (PublishedAssets.Sha256Hex(bytes) != bytesHash) throw new InvalidDataException("A published asset differs from its hash.");
+        return (bytes, body.Type);
+    }
     private readonly object creators = new();
     private readonly object readers = new();
     internal int Builds { get; private set; }
@@ -178,7 +206,9 @@ internal sealed partial class ConditionalRegistry : IDisposable
             remaining -= JsonSerializer.SerializeToUtf8Bytes(overlay.Value).Length;
             if (remaining < 0) throw new CatalogLimit("Draft exceeds 4 MiB.");
         }
-        var game = GameWorldBuilder.Read(overlay ?? Load<JsonElement>("save", gameId));
+        var saved = overlay ?? Load<JsonElement>("save", gameId);
+        var game = GameWorldBuilder.Read(saved);
+        var (mediaReferences, mediaProblems) = PublishedAssetsSources.StoryScreenMedia(saved);
         if (game == null || game.Id != gameId) throw new InvalidDataException();
         var stampIds = GameWorldBuilder.StackStampIds(game);
         var characterIds = GameWorldBuilder.CharacterIds(game);
@@ -214,13 +244,16 @@ internal sealed partial class ConditionalRegistry : IDisposable
             Builds++;
             var warnings = new List<string>();
             var world = GameWorldBuilder.BuildCore(id, game, warnings, stamps, characters, true);
+            // The server builds the published-assets payload from the save's references and its own media, and pins it.
+            var assets = PublishedAssetsSources.Build(id, mediaReferences, mediaProblems, Media);
+            if (assets.HasAssets) world = world with { AssetsHash = assets.AssetsHash };
             PlacementSession.Admit(world);
             var digest = world.CanonicalDigest();
             var key = $"{PlacementPlan.Version}/{ChunkJson.FormatVersion}/{digest}";
             var revision = new PlacementSession.Revision(world, digest[..16], key, ct);
             ct.ThrowIfCancellationRequested();
             return new(ticket, revision, inputs.Keys.ToArray(), world.Scenes.Select(s => s.Id).ToArray(),
-                game.Scenes.Select(s => s.Id).ToArray(), warnings.AsReadOnly());
+                game.Scenes.Select(s => s.Id).ToArray(), warnings.AsReadOnly(), assets);
         }
     }
 
@@ -236,6 +269,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
         if (candidate.Ticket != ticket) throw new PublicationConflict();
         var revision = candidate.Revision;
         if (revision.Issues.Count != 0) throw new PublishException("Resolve blocked placements before publishing.");
+        if (candidate.Assets is { Problems.Count: > 0 } refused) throw new PublishException(string.Join(" ", refused.Problems));
         var head = revision.Describe((world, version) => new PublishedWorld(world.Id, world.Name,
             creator, owner, gameId, version, world.Scenes.Count, world.StartingScene, DateTimeOffset.UtcNow));
         if (Worlds.FindByVersionHash(head.Version) != null) throw new PublicationConflict();
@@ -249,6 +283,19 @@ internal sealed partial class ConditionalRegistry : IDisposable
         var write = state.Write();
         foreach (var key in candidate.Keys) state.Check(write, key);
         state.Put(write, "version/" + head.Version, entry);
+        if (candidate.Assets is { HasAssets: true } assets)
+        {
+            // The payload and every body are staged immutably and pinned in the same transaction as the version.
+            var payload = objects.Stage(System.Text.Encoding.UTF8.GetBytes(assets.Text!));
+            var bodies = assets.Bodies.ToDictionary(b => b.Key, b => new AssetBody(objects.Stage(b.Value.Bytes), b.Value.Type), StringComparer.Ordinal);
+            var row = new AssetsRow(head.WorldId, payload, bodies);
+            var key = "assets/" + assets.AssetsHash;
+            if (state.Get<AssetsRow>(key) is { } pinned)
+            {
+                if (pinned.World != row.World || pinned.Payload != row.Payload) throw new PublicationConflict();
+            }
+            else state.Put(write, key, row);
+        }
         state.Put(write, "head/" + head.WorldId, new HeadRow(Guid.NewGuid().ToString("N"), owner, gameId, head));
         state.Put(write, "game/" + PublicationIndex.Id(owner, "game", gameId), new WorldLink(owner, gameId, head.WorldId));
         state.Put(write, operation, new Receipt(request, head));

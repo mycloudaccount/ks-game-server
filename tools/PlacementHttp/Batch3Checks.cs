@@ -28,6 +28,7 @@ internal static class Batch3Checks
         Golden(golden);
         Refusals(golden);
         Envelopes(golden);
+        Malformed(golden);
         Differential(JsonNode.Parse(File.ReadAllBytes(Path.Combine(folder, "differential-v1.json")))!);
         Verifier(golden);
         Staging();
@@ -47,8 +48,7 @@ internal static class Batch3Checks
         throw new InvalidDataException("FAIL batch3: tools/PlacementHttp/published-assets not found");
     }
 
-    private static AssetsPayload Build(JsonNode set) =>
-        PublishedAssets.Build(PublishedAssets.Str(set, "worldId"), PublishedAssets.ReadImages(set["images"]), PublishedAssets.ReadSounds(set["sounds"]));
+    private static AssetsPayload Build(JsonNode set) => PublishedAssets.BuildFromJson(set["worldId"], set["images"], set["sounds"]);
 
     private static void Golden(JsonNode golden)
     {
@@ -71,6 +71,19 @@ internal static class Batch3Checks
         }
         Require(count == 13, "the fixture has 13 refusal cases");
         Pass($"golden refusals: all {count} cases are refused with exactly the fixture's messages, in order");
+    }
+
+    private static void Malformed(JsonNode golden)
+    {
+        var count = 0;
+        foreach (var c in PublishedAssets.Items(golden["malformed"]))
+        {
+            var built = Build(c!);
+            Require(built.Text is null && built.AssetsHash is null && built.Problems.Count > 0, $"malformed case '{c!["name"]}' is refused with no text");
+            count++;
+        }
+        Require(count == 15, $"the fixture has 15 malformed cases, got {count}");
+        Pass($"golden malformed shapes: all {count} untrusted-JSON cases (lists, nulls and strings where objects or lists belong, keyless variants) are refused with no text and at least one problem, without throwing");
     }
 
     private static void Envelopes(JsonNode golden)
@@ -333,7 +346,7 @@ internal static class Batch3Checks
 
     // --- #166's additive document fields
 
-    private static JsonObject StoryGame(bool additions)
+    internal static JsonObject StoryGame(bool additions)
     {
         var cutaway = (string play) => new JsonObject { ["cutaway"] = "cutaway-intro", ["play"] = play };
         var generation = new JsonObject

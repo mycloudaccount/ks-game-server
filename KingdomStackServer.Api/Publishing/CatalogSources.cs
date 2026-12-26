@@ -211,6 +211,65 @@ public sealed partial class CatalogSources
         return true;
     }
 
+    /// <summary>
+    /// Moves (or, with <paramref name="keepSource"/>, copies) a save in one transaction. The request must carry an
+    /// Idempotency-Key and the source revision it was built from (If-Match); the destination must not exist. The
+    /// fingerprint covers both paths, the exact payload, its metadata, the source revision and keepSource, so a resend
+    /// with the same key returns the original result (and ETag) and a different request under that key is refused. A
+    /// missing source is a definite no-op receipt answering source-missing every time. Publication rows are untouched,
+    /// so a world published from the source keeps serving under its existing link.
+    /// </summary>
+    internal async Task<GameListing> MoveAsync(string owner, string from, GameWrite write, bool keepSource, CancellationToken ct)
+    {
+        var source = NormalizePath(from);
+        var path = NormalizePath(write.Path);
+        if (!IsSavePath(source) || !IsSavePath(path)) throw new SourceRejected("A move goes from one save to another.");
+        if (source == path) throw new SourceRejected("A move needs two different game ids.");
+        if (write.Data.Length > MaxBody) throw new CatalogLimit($"The object is {write.Data.Length} bytes. The limit is {MaxBody}.");
+        if (CurrentKey() is null)
+            throw new CatalogRefused(CatalogOutcomes.RevisionRequired, "Send an Idempotency-Key and the source revision (If-Match) with a move.");
+        var (sourceRevision, _) = ExpectedRevision();
+        if (sourceRevision is null)
+            throw new CatalogRefused(CatalogOutcomes.RevisionRequired, "Send the source revision this move was built from (If-Match).");
+        var digest = Convert.ToHexString(SHA256.HashData(write.Data));
+        var fingerprint = Fingerprint("move-game", source, path, keepSource, digest, write.ContentType, write.GameId, write.Name, write.Format,
+            write.Schema, write.SchemaVersion, sourceRevision);
+        var state = await Snapshot(owner, ct, SourceKey(owner, source), ListingKey(owner, source), SourceKey(owner, path), ListingKey(owner, path));
+        if (StoredReplay(state, owner, fingerprint) is { } replayed)
+        {
+            if (replayed == "false") throw new CatalogRefused(CatalogOutcomes.SourceMissing, "The game to move was not found.");
+            var original = JsonSerializer.Deserialize<GameListing>(replayed) ?? throw new InvalidDataException("Unreadable receipt.");
+            ReportRevision?.Invoke(original.Revision);
+            return original;
+        }
+        if (state.Get<GameListing>(ListingKey(owner, source)) is not { Deleted: false } old)
+        {
+            await RecordNoOp(state, owner, fingerprint, ct);
+            throw new CatalogRefused(CatalogOutcomes.SourceMissing, "The game to move was not found.");
+        }
+        if (old.Revision != sourceRevision) throw new CatalogRefused(CatalogOutcomes.Stale, "The game changed since this revision was loaded.");
+        if (state.Get<GameListing>(ListingKey(owner, path)) is { Deleted: false })
+            throw new CatalogRefused(CatalogOutcomes.Stale, "A game with the destination id already exists.");
+        var now = time.GetUtcNow();
+        var revision = NewRevision();
+        var entry = new GameListing(path, "save", write.GameId, write.Name, write.Format, write.Schema, write.SchemaVersion,
+            write.ContentType, write.Data.Length, revision, now, now);
+        var plan = Plan(state);
+        state.Put(plan, SourceKey(owner, path), new SourceRef(revision, new BlobRef(digest, write.Data.Length)));
+        state.Put(plan, ListingKey(owner, path), entry);
+        if (!keepSource)
+        {
+            state.Put(plan, SourceKey(owner, source), new SourceRef(revision, null));
+            state.Put(plan, ListingKey(owner, source), old with { Revision = revision, Modified = now, Deleted = true });
+        }
+        AddReceipt(state, plan, owner, fingerprint, JsonSerializer.Serialize(entry));
+        catalog.Admit(state, plan);
+        await PutBody(digest, write.Data, ct);
+        await Commit(state, plan, $"move/{owner}/{source}/{path}/{revision}", ct);
+        ReportRevision?.Invoke(revision);
+        return entry;
+    }
+
     /// <summary>Creates an imported legacy object with its legacy timestamps. Create-only: an existing path is refused as stale.</summary>
     internal Task<GameListing> ImportGameAsync(string owner, GameWrite write, ImportTimes times, CancellationToken ct) =>
         CommitAsync(owner, write, null, ct, times);

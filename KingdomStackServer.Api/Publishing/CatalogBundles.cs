@@ -55,8 +55,28 @@ public sealed partial class CatalogSources
     /// <summary>Stamps and characters have names unique per owner, compared case-insensitively, as the legacy controllers enforce.</summary>
     private static bool HasUniqueNames(string kind) => kind is "stamp" or "character";
 
+    /// <summary>
+    /// The name row key. Trimmed and upper-cased invariantly, which is the equality the legacy controllers use
+    /// (OrdinalIgnoreCase against the trimmed request name), so legacy and catalog agree on which names collide.
+    /// </summary>
     internal static string NameKey(string owner, string kind, string name) =>
-        "name/" + PublicationIndex.Id(owner, "name:" + kind, name.Trim().ToLowerInvariant());
+        "name/" + PublicationIndex.Id(owner, "name:" + kind, NameFold(name));
+
+    internal static string NameFold(string name) => name.Trim().ToUpperInvariant();
+
+    /// <summary>The id holding a name, or null. One point read.</summary>
+    internal async Task<string?> NameHolderAsync(string owner, string kind, string name, CancellationToken ct)
+    {
+        var key = NameKey(owner, kind, name);
+        return (await catalog.SnapshotAsync(ct, key)).Get<NameRow>(key)?.Id;
+    }
+
+    /// <summary>The registry source row of a bundle kind that has one (stamps, characters), for import verification.</summary>
+    internal async Task<SourceRef?> BundleSourceAsync(string owner, string kind, string id, CancellationToken ct)
+    {
+        if (BundleSource(owner, kind, id) is not { } key) return null;
+        return (await catalog.SnapshotAsync(ct, key)).Get<SourceRef>(key);
+    }
 
     /// <summary>The registry's source row for kinds it reads as placement inputs; null for other bundles (particle effects).</summary>
     private static string? BundleSource(string owner, string kind, string id) =>
@@ -106,17 +126,56 @@ public sealed partial class CatalogSources
     /// Live bundles of one kind for an owner, in id order. Rows written with a summary are returned without reading their
     /// documents; only older rows without one fall back to a document read. Bounded by the partition page limit.
     /// </summary>
-    internal async Task<IReadOnlyList<(BundleListing Entry, byte[]? Document)>> ListBundlesAsync(string owner, string kind, CancellationToken ct)
+    /// <summary>Most rows without a summary one list request may read a document for; past it the request fails explicitly.</summary>
+    internal const int MaxSummaryFallbacks = 8;
+
+    /// <summary>Most partition pages one list request reads. A filter that matches little returns a short page and a continuation.</summary>
+    internal const int MaxListPages = 20;
+
+    /// <summary>
+    /// One page of live bundles of a kind, in id order, starting just after <paramref name="after"/> (a seek). Items are
+    /// projected from their summaries; a row without one (written before summaries existed and not yet reconciled) costs
+    /// a document read, at most <see cref="MaxSummaryFallbacks"/> per request. At most <see cref="MaxListPages"/> pages
+    /// are read: when the filter has not filled the page by then, the short page is returned with a continuation at the
+    /// last id read. Next is the id to continue after, or null at the end.
+    /// </summary>
+    internal async Task<(IReadOnlyList<T> Items, string? Next)> ListBundlesPageAsync<T>(
+        string owner, string kind, string? after, int pageSize, Func<BundleListing, byte[]?, T> project, Func<T, bool> match, CancellationToken ct)
     {
-        var rows = await catalog.ListPartitionAsync(BundlePartition(owner, kind), ct);
-        var result = new List<(BundleListing, byte[]?)>();
-        foreach (var (_, body) in rows)
+        var partition = BundlePartition(owner, kind);
+        var items = new List<(string Id, T Item)>();
+        var fallbacks = 0;
+        var cursor = after;
+        var pages = 0;
+        while (true)
         {
-            var entry = JsonSerializer.Deserialize<BundleListing>(body) ?? throw new InvalidDataException("Unreadable bundle row.");
-            if (entry is not { Deleted: false, Document: { } document }) continue;
-            result.Add((entry, entry.Summary == null ? await Body(document, ct) : null));
+            var wanted = pageSize + 1 - items.Count;
+            var (rows, more, read) = await catalog.PagePartitionAsync(partition, cursor, MaxListPages - pages, sofar => sofar.Count >= wanted, ct);
+            pages += read;
+            if (rows.Count == 0 && more) throw new InvalidDataException("The catalog returned empty pages with a continuation.");
+            string? last = null;
+            foreach (var (sort, body) in rows)
+            {
+                last = sort;
+                var entry = JsonSerializer.Deserialize<BundleListing>(body) ?? throw new InvalidDataException("Unreadable bundle row.");
+                if (entry is not { Deleted: false, Document: { } document }) continue;
+                byte[]? bytes = null;
+                if (entry.Summary == null)
+                {
+                    if (++fallbacks > MaxSummaryFallbacks)
+                        throw new CatalogLimit($"More than {MaxSummaryFallbacks} listed rows have no summary. Reconcile summaries before listing.");
+                    bytes = await Body(document, ct);
+                }
+                var item = project(entry, bytes);
+                if (!match(item)) continue;
+                items.Add((entry.Id, item));
+                if (items.Count > pageSize)
+                    return (items.Take(pageSize).Select(i => i.Item).ToList(), items[pageSize - 1].Id);
+            }
+            if (!more) return (items.Select(i => i.Item).ToList(), null);
+            if (pages >= MaxListPages) return (items.Select(i => i.Item).ToList(), last);
+            cursor = last;
         }
-        return result;
     }
 
     /// <summary>Whether another live bundle of this kind already holds the name. One point read; no listing.</summary>
@@ -134,8 +193,9 @@ public sealed partial class CatalogSources
     /// the document and its sidecars always change together or not at all. <paramref name="fingerprint"/> identifies the
     /// request for an Idempotency-Key receipt committed in the same transaction.
     /// </summary>
-    internal async Task<BundleListing> CommitBundleAsync(string owner, string kind, string id, string? expectedRevision, BundleWrite write, string fingerprint, CancellationToken ct)
+    internal async Task<BundleListing> CommitBundleAsync(string owner, string kind, string id, string? expectedRevision, BundleWrite write, string fingerprint, CancellationToken ct, ImportTimes? import = null)
     {
+        if (import != null && expectedRevision != null) throw new InvalidOperationException("An import only creates.");
         var listingKey = BundleKey(owner, kind, id);
         var sourceKey = BundleSource(owner, kind, id);
         var state = await BundleSnapshot(owner, kind, id, ct, withReceipt: true);
@@ -162,7 +222,7 @@ public sealed partial class CatalogSources
         var now = time.GetUtcNow();
         var revision = NewRevision();
         var newName = write.Name ?? live?.Name;
-        var entry = new BundleListing(kind, id, revision, document, files, live?.Created ?? now, now,
+        var entry = new BundleListing(kind, id, revision, document, files, import?.Created ?? live?.Created ?? now, import?.Modified ?? now,
             DocumentRevision: write.Document != null ? revision : live!.ClientRevision, Name: newName, Summary: write.Summary ?? live?.Summary);
 
         var plan = Plan(state);

@@ -684,8 +684,15 @@ internal class FakeCatalog(LocalDynamo? db = null, Func<DateTimeOffset>? clock =
         }
     }
 
+    public string SeekToken(string partition, string afterSort) => partition + "/" + afterSort;
+    /// <summary>Partition pages served, so checks can prove a listing is bounded and a continuation seeks.</summary>
+    public int PartitionPages { get; private set; }
+    /// <summary>The token of every partition page request, in order (null for a read from the start).</summary>
+    public List<string?> PartitionTokens { get; } = new();
     public Task<PartitionPage> QueryPartitionAsync(string partition, string? token, int size, CancellationToken ct)
     {
+        PartitionPages++;
+        lock (PartitionTokens) PartitionTokens.Add(token);
         ct.ThrowIfCancellationRequested();
         var prefix = partition + "/";
         var keys = Db.Rows().Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal) && (token == null || string.CompareOrdinal(k, token) > 0))

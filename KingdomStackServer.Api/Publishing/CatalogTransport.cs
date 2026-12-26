@@ -68,6 +68,8 @@ internal interface ICatalogTransport
 
     /// <summary>One strongly consistent page of any base-table partition, as (sort key, body) pairs in sort order.</summary>
     Task<PartitionPage> QueryPartitionAsync(string partition, string? token, int size, CancellationToken ct);
+    /// <summary>A page token that starts a partition query just after <paramref name="afterSort"/>, so a continuation seeks instead of rescanning.</summary>
+    string SeekToken(string partition, string afterSort);
 }
 
 /// <summary>Immutable private bodies named by digest. Create-only.</summary>

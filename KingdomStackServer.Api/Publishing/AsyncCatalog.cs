@@ -364,7 +364,8 @@ internal sealed class AsyncCatalog(ICatalogTransport transport, CatalogOptions o
                 var pages = 0;
                 do
                 {
-                    if (++pages > options.MaxActivePages) throw new InvalidDataException("The partition exceeded its page bound.");
+                    if (++pages > options.MaxActivePages)
+                        throw new CatalogLimit($"The listing has more than {options.MaxActivePages * options.ActivePageSize} rows; it is not read past that bound.");
                     var current = token;
                     var page = await Retry(t => transport.QueryPartitionAsync(Phys(route.Generation, partition), current, options.ActivePageSize, t), scope.Token);
                     rows.AddRange(page.Rows);
@@ -372,6 +373,46 @@ internal sealed class AsyncCatalog(ICatalogTransport transport, CatalogOptions o
                 }
                 while (token != null);
                 if (await Retry(t => transport.GetAsync(CatalogWrite.Epoch, t), scope.Token) == raw) return rows;
+            }
+            throw new CatalogTransient("The route kept changing while the partition was read.");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new CatalogTransient("The request deadline was exceeded.");
+        }
+    }
+
+    /// <summary>
+    /// Pages of a logical partition starting just after <paramref name="afterSort"/> (a seek, not a rescan), in sort order,
+    /// until <paramref name="enough"/> says the rows read so far suffice or <paramref name="maxPages"/> pages were read.
+    /// Strongly consistent per page; the route is re-read after the last page and the read restarts if it moved. Returns
+    /// the rows and whether the partition has rows after the last one returned.
+    /// </summary>
+    internal async Task<(IReadOnlyList<(string Sort, string Body)> Rows, bool More, int Pages)> PagePartitionAsync(
+        string partition, string? afterSort, int maxPages, Func<IReadOnlyList<(string Sort, string Body)>, bool> enough, CancellationToken ct)
+    {
+        var started = options.Time.GetTimestamp();
+        using var scope = Scope(ct, started);
+        try
+        {
+            for (var round = 0; round < options.Contention; round++)
+            {
+                var raw = await Retry(t => transport.GetAsync(CatalogWrite.Epoch, t), scope.Token) ?? throw new InvalidDataException("Routing row missing.");
+                var route = Route.Parse(raw);
+                var phys = Phys(route.Generation, partition);
+                var rows = new List<(string, string)>();
+                var token = afterSort is null ? null : transport.SeekToken(phys, afterSort);
+                var pages = 0;
+                do
+                {
+                    pages++;
+                    var current = token;
+                    var page = await Retry(t => transport.QueryPartitionAsync(phys, current, options.ActivePageSize, t), scope.Token);
+                    rows.AddRange(page.Rows);
+                    token = page.Next;
+                }
+                while (token != null && pages < maxPages && !enough(rows));
+                if (await Retry(t => transport.GetAsync(CatalogWrite.Epoch, t), scope.Token) == raw) return (rows, token != null, pages);
             }
             throw new CatalogTransient("The route kept changing while the partition was read.");
         }

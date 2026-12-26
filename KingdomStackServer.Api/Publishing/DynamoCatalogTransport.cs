@@ -72,6 +72,12 @@ internal sealed class DynamoCatalogTransport(IAmazonDynamoDB client, CatalogOpti
 
     public async Task<ActivePage> QueryActiveAsync(string generation, string? token, int size, CancellationToken ct)
     {
+        var page = await QueryPartitionAsync(DynamoRequests.ActivePartition(generation), token, size, ct);
+        return new ActivePage(page.Rows.Select(r => r.Body).ToList(), page.Next);
+    }
+
+    public async Task<PartitionPage> QueryPartitionAsync(string partition, string? token, int size, CancellationToken ct)
+    {
         try
         {
             var request = new QueryRequest
@@ -79,14 +85,14 @@ internal sealed class DynamoCatalogTransport(IAmazonDynamoDB client, CatalogOpti
                 TableName = options.Table,
                 KeyConditionExpression = "#pk = :partition",
                 ExpressionAttributeNames = new() { ["#pk"] = "pk" },
-                ExpressionAttributeValues = new() { [":partition"] = new() { S = DynamoRequests.ActivePartition(generation) } },
+                ExpressionAttributeValues = new() { [":partition"] = new() { S = partition } },
                 ConsistentRead = true,
                 Limit = size,
                 ExclusiveStartKey = Decode(token),
             };
             var response = await client.QueryAsync(request, ct);
-            var bodies = response.Items.Select(item => item["body"].S).ToList();
-            return new ActivePage(bodies, response.LastEvaluatedKey is { Count: > 0 } last ? Encode(last) : null);
+            var rows = response.Items.Select(item => (item["sk"].S, item["body"].S)).ToList();
+            return new PartitionPage(rows, response.LastEvaluatedKey is { Count: > 0 } last ? Encode(last) : null);
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { throw Classify(e, write: false); }
     }

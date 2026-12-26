@@ -31,7 +31,7 @@ Checks:
 
 Findings printed by the run (not failures):
 
-- Fenced writers fail closed but answer **500** over HTTP (the `PublicationConflict` from `RequireLegacyWriter` is not mapped by the controllers). Catalog-aware replacements with conflict semantics do not exist yet.
+- Fenced writers fail closed and answer **409** over HTTP (`CatalogExceptionFilter`; they answered 500 before slice 1). Catalog-aware replacements for games are in slice 1 (`tools/PlacementHttp/CatalogWriters.md`); stamps and characters follow.
 - Still active with the registry injected, outside placement inputs: preferences save/delete, client message read/dismiss/read-all (stored in the preferences bucket), player memory, and the **chunk cache writer** for built-in world versions (`WorldEndpoints` writes `chunks/{version}/...` to the chunk bucket). The proposal requires the chunk cache writer to be included before activation.
 - Particle effect rows are not exercised: the bodies used are rejected with 400, so the matrix shows no write either way. Effects still need pinning or blocking before activation.
 - Unauthorized access is not covered here (configured identity). Legacy publish and unpublish answer 404 in the control run (no published world), so only their injected no-write result is evidence.

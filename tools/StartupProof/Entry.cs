@@ -18,7 +18,7 @@ internal static class Entry
     private static readonly string[] Forbidden =
     [
         "placement-drafts", "/placement", "AsyncCatalog", "ConditionalRegistry", "IPlacementObjects", "ICatalogTransport",
-        "IPrivateBodies", "DynamoCatalogTransport", "S3PrivateBodies", "IAmazonDynamoDB", "AmazonDynamoDB", "LocalPlacementHost",
+        "IPrivateBodies", "DynamoCatalogTransport", "S3PrivateBodies", "IAmazonDynamoDB", "AmazonDynamoDB", "LocalPlacementHost", "CatalogSources",
     ];
 
     private static readonly (string Name, Dictionary<string, string?> Settings)[] Variants =

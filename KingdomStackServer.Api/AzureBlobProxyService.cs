@@ -28,6 +28,8 @@ public class AzureBlobProxyService
     private readonly IBlobStore _particleEffectsStore;
 
     private readonly Publishing.WorldRegistry? registry;
+    // #155: set only by an explicit test-host composition. Null in ordinary start-up, so every game path below is legacy.
+    private readonly Publishing.CatalogSources? catalogSources;
 
     // Fail closed in the isolated registry. A legacy write would bypass its source fences.
     private void RequireLegacyWriter()
@@ -40,9 +42,11 @@ public class AzureBlobProxyService
         ILogger<AzureBlobProxyService> logger,
         BlobStoreFactory blobStoreFactory,
         IUserContextProvider userContextProvider,
-        Publishing.WorldRegistry? registry = null)
+        Publishing.WorldRegistry? registry = null,
+        Publishing.CatalogSources? catalogSources = null)
     {
         this.registry = registry;
+        this.catalogSources = catalogSources;
         _options = options.Value;
         _logger = logger;
         _userContextProvider = userContextProvider;
@@ -112,11 +116,25 @@ public class AzureBlobProxyService
         string scopeKey,
         string blobPath,
         CancellationToken cancellationToken)
-        => await GetAssetAsync(
+    {
+        if (catalogSources is { } catalog)
+        {
+            if (await catalog.ReadAsync(scopeKey, blobPath, cancellationToken) is not { } found) return null;
+            return new AzureBlobContent
+            {
+                Content = new MemoryStream(found.Data, writable: false),
+                ContentType = found.Entry.ContentType,
+                ContentLength = found.Data.Length,
+                ETag = $"\"{found.Entry.Revision}\"",
+                LastModified = found.Entry.Modified
+            };
+        }
+        return await GetAssetAsync(
             _userGamesStore,
             BuildUserGamesRootPrefix(scopeKey),
             blobPath,
             cancellationToken);
+    }
 
     public async Task<AzureBlobContent?> GetAssetAsync(
         string prefix,
@@ -210,6 +228,8 @@ public class AzureBlobProxyService
         string contentType,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog)
+            return await UploadUserGameToCatalogAsync(catalog, scopeKey, blobPath, content, contentType, cancellationToken);
         RequireLegacyWriter();
         var normalizedBlobPath = NormalizeBlobPath(blobPath);
         var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), normalizedBlobPath);
@@ -232,6 +252,30 @@ public class AzureBlobProxyService
         string? prefix,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog)
+        {
+            // Same fields and defaults the legacy listing derives from object metadata.
+            return (await catalog.ListAsync(scopeKey, prefix, cancellationToken))
+                .Select(entry =>
+                {
+                    var defaultGameId = Path.GetFileNameWithoutExtension(Path.GetFileName(entry.Path));
+                    return new UserGameMetadataResponse(
+                        string.IsNullOrWhiteSpace(entry.GameId) ? defaultGameId : entry.GameId,
+                        string.IsNullOrWhiteSpace(entry.Name) ? defaultGameId : entry.Name,
+                        entry.Path,
+                        string.Empty,
+                        string.Empty,
+                        entry.Created,
+                        entry.Modified,
+                        entry.Length,
+                        entry.Format,
+                        entry.Schema,
+                        entry.SchemaVersion);
+                })
+                .OrderByDescending(item => item.LastModified)
+                .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
         var userRootPrefix = BuildUserGamesRootPrefix(scopeKey);
         var requestedPrefix = BuildBlobName(userRootPrefix, prefix);
         var items = new List<UserGameMetadataResponse>();
@@ -283,6 +327,15 @@ public class AzureBlobProxyService
         int? storedVersion,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog)
+        {
+            var id = NormalizeGameId(gameId);
+            var saved = await catalog.WriteAsync(scopeKey, new Publishing.GameWrite(
+                $"{id}.json", System.Text.Encoding.UTF8.GetBytes(jsonContent), "application/json",
+                id, name, storedFormat, storedSchema, storedVersion), cancellationToken);
+            return new UserGameSaveResult(id, name, saved.Path, _userGamesStore.GetUri(BuildBlobName(BuildUserGamesRootPrefix(scopeKey), saved.Path)),
+                saved.Created, saved.Modified, saved.Length);
+        }
         RequireLegacyWriter();
         var normalizedGameId = NormalizeGameId(gameId);
         var relativeBlobPath = $"{normalizedGameId}.json";
@@ -472,21 +525,49 @@ public class AzureBlobProxyService
     {
         var normalizedGameId = NormalizeGameId(gameId);
         var relativeBlobPath = $"{normalizedGameId}.json";
-        var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), relativeBlobPath);
-        var blob = await _userGamesStore.DownloadAsync(blobName, cancellationToken);
-        if (blob is null)
+        string text;
+        long contentLength;
+        DateTimeOffset? createdOn;
+        DateTimeOffset lastModified;
+        string? name, storedFormatRaw, storedSchemaRaw, storedVersionRaw;
+        if (catalogSources is { } catalog)
         {
-            return null;
+            if (await catalog.ReadAsync(scopeKey, relativeBlobPath, cancellationToken) is not { } found)
+            {
+                return null;
+            }
+
+            text = System.Text.Encoding.UTF8.GetString(found.Data);
+            contentLength = found.Data.Length;
+            createdOn = found.Entry.Created;
+            lastModified = found.Entry.Modified;
+            name = found.Entry.Name;
+            storedFormatRaw = found.Entry.Format;
+            storedSchemaRaw = found.Entry.Schema;
+            storedVersionRaw = found.Entry.SchemaVersion?.ToString();
+        }
+        else
+        {
+            var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), relativeBlobPath);
+            var blob = await _userGamesStore.DownloadAsync(blobName, cancellationToken);
+            if (blob is null)
+            {
+                return null;
+            }
+
+            text = blob.Content.ToString();
+            contentLength = blob.Properties.ContentLength;
+            createdOn = blob.Properties.CreatedOn;
+            lastModified = blob.Properties.LastModified;
+            blob.Properties.Metadata.TryGetValue("name", out name);
+            blob.Properties.Metadata.TryGetValue("format", out storedFormatRaw);
+            blob.Properties.Metadata.TryGetValue("schema", out storedSchemaRaw);
+            blob.Properties.Metadata.TryGetValue("schemaversion", out storedVersionRaw);
         }
 
-        var properties = blob.Properties;
-        using var document = JsonDocument.Parse(blob.Content.ToString());
+        using var document = JsonDocument.Parse(text);
         var payload = document.RootElement.Clone();
 
-        properties.Metadata.TryGetValue("name", out var name);
-        properties.Metadata.TryGetValue("format", out var storedFormatRaw);
-        properties.Metadata.TryGetValue("schema", out var storedSchemaRaw);
-        properties.Metadata.TryGetValue("schemaversion", out var storedVersionRaw);
         var resolvedFormat = ResolveStoredGameFormat(storedFormatRaw, payload);
         var resolvedSchema = string.IsNullOrWhiteSpace(storedSchemaRaw)
             ? (resolvedFormat == StoredFormatCanonical ? StoredSchemaKsGame : null)
@@ -499,11 +580,11 @@ public class AzureBlobProxyService
             normalizedGameId,
             string.IsNullOrWhiteSpace(name) ? normalizedGameId : name,
             relativeBlobPath,
-            properties.ContentLength,
-            properties.CreatedOn,
+            contentLength,
+            createdOn,
             string.Empty,
             string.Empty,
-            properties.LastModified,
+            lastModified,
             resolvedFormat,
             resolvedSchema,
             resolvedVersion,
@@ -516,11 +597,80 @@ public class AzureBlobProxyService
         string gameId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog)
+        {
+            return await catalog.DeleteAsync(scopeKey, $"{NormalizeGameId(gameId)}.json", cancellationToken);
+        }
+
         RequireLegacyWriter();
         var normalizedGameId = NormalizeGameId(gameId);
         var relativeBlobPath = $"{normalizedGameId}.json";
         var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), relativeBlobPath);
         return await _userGamesStore.DeleteIfExistsAsync(blobName, cancellationToken);
+    }
+
+    // #155: a raw upload in catalog mode. A top-level "{id}.json" is the save slot, so it must be a readable save whose
+    // embedded id (if any) matches; anything else there is refused rather than stored as an unclassified placement input.
+    private async Task<BlobUploadResult> UploadUserGameToCatalogAsync(
+        Publishing.CatalogSources catalog,
+        string scopeKey,
+        string blobPath,
+        Stream content,
+        string contentType,
+        CancellationToken cancellationToken)
+    {
+        var path = Publishing.CatalogSources.NormalizePath(blobPath);
+        using var buffer = new MemoryStream();
+        await content.CopyToAsync(buffer, cancellationToken);
+        var data = buffer.ToArray();
+        string? gameId = null;
+        if (Publishing.CatalogSources.IsSavePath(path))
+        {
+            gameId = path[..^5];
+            if (NormalizeGameId(gameId) != gameId)
+            {
+                throw new Publishing.SourceRejected("A save upload must use a normalized game id as its file name.");
+            }
+
+            JsonElement payload;
+            try
+            {
+                using var parsed = JsonDocument.Parse(data);
+                payload = parsed.RootElement.Clone();
+            }
+            catch (JsonException)
+            {
+                throw new Publishing.SourceRejected("A top-level .json upload must be a readable save.");
+            }
+
+            if (payload.ValueKind != JsonValueKind.Object)
+            {
+                throw new Publishing.SourceRejected("A top-level .json upload must be a readable save.");
+            }
+
+            var canonical = ResolveStoredGameFormat(null, payload) == StoredFormatCanonical;
+            var embedded = canonical
+                ? Controllers.CanonicalSave.TryGetNestedString(payload, "document", "id")
+                : payload.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null;
+            if (canonical && Controllers.CanonicalSave.Validate(payload, gameId, null) is { } issue)
+            {
+                throw new Publishing.SourceRejected("The uploaded save is not valid: " + issue.Message);
+            }
+
+            if (embedded != null && embedded != gameId)
+            {
+                throw new Publishing.SourceRejected("The uploaded save's embedded id does not match its file name.");
+            }
+        }
+
+        var written = await catalog.WriteAsync(scopeKey, new Publishing.GameWrite(
+            path, data, string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType, gameId), cancellationToken);
+        return new BlobUploadResult(
+            written.Path,
+            _userGamesStore.GetUri(BuildBlobName(BuildUserGamesRootPrefix(scopeKey), written.Path)),
+            $"\"{written.Revision}\"",
+            written.Length,
+            written.Modified);
     }
 
     public async Task<UserStackStampListResult> ListUserStackStampsAsync(

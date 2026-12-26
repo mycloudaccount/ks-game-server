@@ -16,11 +16,15 @@ internal static partial class DynamoRequests
     private const int MaxActions = 100, MaxItemBytes = 400 * 1024, MaxTransactionBytes = 4 * 1024 * 1024, MaxPk = 2048, MaxSk = 1024;
 
     [GeneratedRegex("^([^/]+)/active/(.+)$")] private static partial Regex ActiveKey();
+    // Per-owner listings: "{generation}/listing/{owner id}/{path}" is partition "{generation}/listing/{owner id}", sort key path.
+    [GeneratedRegex("^([^/]+/listing/[^/]+)/(.+)$")] private static partial Regex ListingKey();
 
     internal static (string Pk, string Sk) Split(string key)
     {
         var match = ActiveKey().Match(key);
-        return match.Success ? ($"{match.Groups[1].Value}/active", match.Groups[2].Value) : (key, NoSort);
+        if (match.Success) return ($"{match.Groups[1].Value}/active", match.Groups[2].Value);
+        match = ListingKey().Match(key);
+        return match.Success ? (match.Groups[1].Value, match.Groups[2].Value) : (key, NoSort);
     }
 
     internal static Dictionary<string, AttributeValue> KeyOf(string key)

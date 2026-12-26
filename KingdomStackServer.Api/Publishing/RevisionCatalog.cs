@@ -116,7 +116,8 @@ internal static class RevisionSources
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(owner);
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
-        if (kind is not ("save" or "stamp" or "character")) throw new ArgumentException(nameof(kind));
+        // "upload" is a raw user-games object that is not a save; it is catalog-tracked but never a placement input.
+        if (kind is not ("save" or "stamp" or "character" or "upload")) throw new ArgumentException(nameof(kind));
         return "source/" + PublicationIndex.Id(owner, kind, id);
     }
 

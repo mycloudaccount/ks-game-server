@@ -18,6 +18,11 @@ if (args is ["--offline-child", var rehearsal])
     await RegistryChecks.Child(Guid.ParseExact(rehearsal, "N"), Input());
     return;
 }
+if (args is ["--adapter"])
+{
+    await AdapterChecks.Run();
+    return;
+}
 if (args is ["--cutover"])
 {
     await RegistryChecks.Rehearse(Input());

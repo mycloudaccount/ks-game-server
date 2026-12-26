@@ -60,6 +60,28 @@ internal sealed class CatalogWrite
 internal sealed class PublicationIndex(Func<string, string?> fetch)
 {
     private readonly Dictionary<string, string?> rows = new(StringComparer.Ordinal);
+    private Func<string, CancellationToken, Task<string?>>? fetchAsync;
+
+    // Asynchronous catalogs pin rows with PreloadAsync. A synchronous read of a row that was never
+    // loaded fails instead of blocking a request thread on I/O.
+    internal PublicationIndex(Func<string, CancellationToken, Task<string?>> fetchAsync)
+        : this(key => throw new InvalidOperationException($"Row '{key}' was not preloaded."))
+    {
+        this.fetchAsync = fetchAsync;
+    }
+
+    /// <summary>TimeProvider timestamp of the request's first read. The request deadline counts from here.</summary>
+    internal long Started { get; set; }
+
+    internal void Pin(string key, string? body) => rows[key] = body;
+
+    internal async Task PreloadAsync(IEnumerable<string> keys, CancellationToken ct)
+    {
+        if (fetchAsync == null) return;
+        foreach (var key in keys)
+            if (!rows.ContainsKey(key)) rows[key] = await fetchAsync(key, ct);
+    }
+
     internal string? Body(string key)
     {
         if (!rows.TryGetValue(key, out var body)) rows[key] = body = fetch(key);
@@ -74,7 +96,7 @@ internal sealed class PublicationIndex(Func<string, string?> fetch)
 
     internal PublicationIndex With<T>(string key, T value)
     {
-        var next = new PublicationIndex(fetch);
+        var next = new PublicationIndex(fetch) { fetchAsync = fetchAsync, Started = Started };
         foreach (var row in rows) next.rows.Add(row.Key, row.Value);
         next.rows[key] = JsonSerializer.Serialize(value);
         return next;

@@ -49,10 +49,10 @@ public static class Stager
             budget.Check();
             var read = await reader(entry, ct) ?? throw new ExtractRefusal("stage.drift", $"'{entry.Key}' is gone.");
             var key = $"objects/{entry.Digest}";
-            if (await target.TryCreateAsync(key, read.Bytes, ct)) copied++;
+            if (await budget.RunAsync(t => target.TryCreateAsync(key, read.Bytes, t), ct)) copied++;
             else
             {
-                var existing = await target.ReadAsync(key, ct);
+                var existing = await budget.RunAsync(t => target.ReadAsync(key, t), ct);
                 if (existing is null || Hashing.Sha256(existing) != entry.Digest)
                     throw new ExtractRefusal("stage.duplicateMismatch", $"Staged object for '{entry.Key}' has different bytes.");
                 present++;
@@ -61,10 +61,14 @@ public static class Stager
         foreach (var entry in manifest.Entries)
         {
             budget.Check();
-            var staged = await target.ReadAsync($"objects/{entry.Digest}", ct);
+            var staged = await budget.RunAsync(t => target.ReadAsync($"objects/{entry.Digest}", t), ct);
             if (staged is null || Hashing.Sha256(staged) != entry.Digest)
                 throw new ExtractRefusal("stage.verifyFailed", $"Staged copy of '{entry.Key}' does not match.");
         }
+        // A whole-namespace claim needs a fresh listing after the last read, not just a flag: any new, changed,
+        // missing or unclassifiable row ends the stage.
+        await Inventory.RelistAsync(dev, data, chunks, manifest.Entries, budget, ct);
+        budget.Check();
         return new StageResult(copied, present, CoversWholeNamespace(dev));
     }
 }

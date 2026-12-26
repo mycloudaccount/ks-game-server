@@ -28,6 +28,7 @@ public static class Checks
         await BudgetsAndUnknownRows();
         await StageDoesNotTrustCaller();
         await IdentityJoins();
+        await HungCallsAndRelist();
         Console.WriteLine($"ALL PASS ({_passed})");
         return 0;
     }
@@ -454,6 +455,66 @@ public static class Checks
         slow.OnRead = _ => clock.Elapsed = TimeSpan.FromMinutes(11);
         await Refuses("caps.time", () => Stager.StageAsync(m, m.Digest, dev, slow, slowChunks, new MemoryTarget(), clock, Reference, default));
         Pass("stage trusts nothing from the caller: stripped or recomputed findings, dropped entries, metadata drift and a stage-time timeout are refused");
+    }
+
+    // A source whose calls can hang until cancelled. Used with the real clock because only a real timer can cancel a hang.
+    private sealed class HungSource(MemorySource inner) : IExtractSource
+    {
+        public bool HangList, HangRead;
+        public Identity Identity => inner.Identity;
+        public async Task<Page> ListAsync(string prefix, string? token, int pageSize, CancellationToken ct)
+        {
+            if (HangList) await Task.Delay(Timeout.Infinite, ct);
+            return await inner.ListAsync(prefix, token, pageSize, ct);
+        }
+        public async Task<ObjectData?> ReadAsync(string key, CancellationToken ct)
+        {
+            if (HangRead) await Task.Delay(Timeout.Infinite, ct);
+            return await inner.ReadAsync(key, ct);
+        }
+    }
+
+    private static async Task HungCallsAndRelist()
+    {
+        var (data, chunks, _) = Fixture();
+        var oneSecond = Dev(new Caps(TimeSeconds: 1));
+
+        var hungRead = new HungSource(data) { HangRead = true };
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        await Refuses("caps.time", () => Inventory.RunAsync(oneSecond, hungRead, chunks, new MemoryProgressStore(), new SystemClock(), Reference));
+        Require(timer.Elapsed < TimeSpan.FromSeconds(10), "a hung read ends near the cap");
+        var hungList = new HungSource(data) { HangList = true };
+        await Refuses("caps.time", () => Inventory.RunAsync(oneSecond, hungList, chunks, new MemoryProgressStore(), new SystemClock(), Reference));
+
+        // The very last read finishes after the cap: it is refused, not accepted.
+        var reads = 0;
+        data.OnRead = _ => reads++;
+        await Run(data, chunks);
+        var total = reads;
+        var clock = new FakeClock();
+        reads = 0;
+        data.OnRead = _ => { if (++reads == total) clock.Elapsed = TimeSpan.FromMinutes(11); };
+        chunks.OnRead = null;
+        await Refuses("caps.time", () => Run(data, chunks, clock: clock));
+        data.OnRead = null;
+
+        // Staging: a fresh listing after the last read must match, or there is no whole-namespace claim.
+        var dev = Dev();
+        var manifest = await Run(data, chunks, dev);
+        async Task<StageResult> Stage() =>
+            await Stager.StageAsync(manifest, manifest.Digest, dev, data, chunks, new MemoryTarget(), new FakeClock(), Reference, default);
+        Require((await Stage()).NamespaceReady, "an unchanged namespace is claimed only after the re-list");
+        data.Put("user-games/games/users/alice/saves/new.json", """{"id":"new"}""");
+        await Refuses("drift.secondPass", Stage);
+        data.Remove("user-games/games/users/alice/saves/new.json");
+        data.Put("user-games/games/users/alice/saves//odd", "x");
+        await Refuses("drift.secondPass", Stage);
+        data.Remove("user-games/games/users/alice/saves//odd");
+        var staleClock = new FakeClock();
+        data.OnList = _ => staleClock.Elapsed = TimeSpan.FromMinutes(11);
+        await Refuses("caps.time", () => Stager.StageAsync(manifest, manifest.Digest, dev, data, chunks, new MemoryTarget(), staleClock, Reference, default));
+        data.OnList = null;
+        Pass("time cap: hung listings and reads are cancelled, the last read cannot finish past the cap, and a stage claims a namespace only after a fresh matching re-list");
     }
 
     private static async Task IdentityJoins()

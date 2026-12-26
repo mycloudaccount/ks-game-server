@@ -1,6 +1,6 @@
 # #155 batch 3: published assets and #166's additive fields
 
-Run: `dotnet run -c Release --project tools/PlacementHttp -- --catalog-batch3` (9 checks, offline, no cloud).
+Run: `dotnet run -c Release --project tools/PlacementHttp -- --catalog-batch3` (10 checks, offline, no cloud).
 
 Everything here is pure and unwired. No route, DI registration, storage write or publish change uses it, so the
 startup inventory and the legacy writer matrix are unchanged.
@@ -65,6 +65,12 @@ name. The client never sends a hash, a byte count or a type.
    - The parsed scene settings and the built world definition are identical with and without them.
    - A document with them previews and publishes through the catalog host. The published world carries none of them,
      because there is no publish contract for Story Screens or effects yet.
+
+10. Strict DELETE (#59 review): `CatalogSources.DeleteAsync` in strict mode (`RequireRevision`) needs both an Idempotency-Key and If-Match, and answers 428 `revision-required` without them.
+    - After a delete and re-create, resending the same key replays its receipt and deletes nothing.
+    - The old delete under a new key answers 409 `stale`.
+    - A delete of nothing is a definite 404 no-op.
+    - Default (non-strict) behaviour is unchanged.
 
 ## Not done here
 

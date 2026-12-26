@@ -34,6 +34,7 @@ internal static class Batch3Checks
         StagingRefusals();
         Pinning();
         await AdditiveFields();
+        await StrictDeletes();
         Console.WriteLine($"BATCH3 ALL PASS ({passed})");
     }
 
@@ -430,6 +431,73 @@ internal static class Batch3Checks
             await catalog.DisposeAsync();
         }
         Pass("#166 additive fields (marker cutaways, milestone id and completes, game.cutaways, game.opening, opaque game.effects) round-trip exactly through /api/games in legacy and catalog modes, leave the parsed scene settings and the published world definition unchanged, and the document previews and publishes through the catalog host; the published world carries none of them yet (no publish contract for Story Screens or effects)");
+    }
+
+    // --- #59 review: strict mode enforces the expected revision and a durable key on DELETE
+
+    private static async Task StrictDeletes()
+    {
+        FakePublication.UseAdapter = true;
+        var strict = new ApiHost(new FakePublication(), catalog: true, registry: false, requireRevision: true);
+        static object Save(int marker) => new { gameId = "doomed", name = "Doomed", document = new { document = new { schema = "ks.game", version = 1, id = "doomed", name = "Doomed" }, marker } };
+        static string Key() => Guid.NewGuid().ToString("N");
+        const string path = "/api/games/doomed";
+        try
+        {
+            using var alice = strict.Client("alice");
+            await Expect(alice.PostAsJsonAsync("/api/games", Save(1)), 200);
+            var loaded = await Revision(alice, "doomed");
+            await Outcome(alice.DeleteAsync(path), 428, CatalogOutcomes.RevisionRequired);
+            await Outcome(Keyed(alice, Key(), c => c.DeleteAsync(path)), 428, CatalogOutcomes.RevisionRequired);
+            await Outcome(IfMatch(alice, loaded, c => c.DeleteAsync(path)), 428, CatalogOutcomes.RevisionRequired);
+            await Expect(alice.GetAsync(path), 200);
+            var key = Key();
+            await Expect(Keyed(alice, key, c => IfMatch(c, loaded, d => d.DeleteAsync(path))), 204);
+            await Expect(alice.PostAsJsonAsync("/api/games", Save(2)), 200);
+            // The same delete resent after the re-create replays its receipt and removes nothing.
+            await Expect(Keyed(alice, key, c => IfMatch(c, loaded, d => d.DeleteAsync(path))), 204);
+            // The old delete under a new key is stale against the re-created record.
+            await Outcome(Keyed(alice, Key(), c => IfMatch(c, loaded, d => d.DeleteAsync(path))), 409, CatalogOutcomes.Stale);
+            Require((await Json(alice.GetAsync(path)))["document"]!["marker"]!.GetValue<int>() == 2, "the re-created record survives both");
+            var current = await Revision(alice, "doomed");
+            await Expect(Keyed(alice, Key(), c => IfMatch(c, current, d => d.DeleteAsync(path))), 204);
+            await Expect(alice.GetAsync(path), 404);
+            await Expect(Keyed(alice, Key(), c => IfMatch(c, current, d => d.DeleteAsync(path))), 404);
+        }
+        finally
+        {
+            await strict.DisposeAsync();
+        }
+        Pass("strict DELETE (#59 review): no key, no If-Match, or neither answers 428 revision-required and deletes nothing; after a delete and re-create, resending the same key replays its receipt and an old delete under a new key answers 409 stale, so the re-created record survives; the current revision with a key deletes; a delete of nothing is a definite 404");
+    }
+
+    private static async Task<string> Revision(HttpClient client, string gameId)
+    {
+        using var response = await client.GetAsync($"/api/games/{gameId}");
+        Require(response.IsSuccessStatusCode, "the game is readable");
+        return response.Headers.ETag?.Tag?.Trim('"') ?? "";
+    }
+
+    private static Task<HttpResponseMessage> IfMatch(HttpClient client, string revision, Func<HttpClient, Task<HttpResponseMessage>> call)
+    {
+        client.DefaultRequestHeaders.IfMatch.Clear();
+        client.DefaultRequestHeaders.IfMatch.Add(new System.Net.Http.Headers.EntityTagHeaderValue($"\"{revision}\""));
+        return call(client).ContinueWith(t => { client.DefaultRequestHeaders.IfMatch.Clear(); return t; }).Unwrap();
+    }
+
+    private static Task<HttpResponseMessage> Keyed(HttpClient client, string key, Func<HttpClient, Task<HttpResponseMessage>> call)
+    {
+        client.DefaultRequestHeaders.Remove("Idempotency-Key");
+        client.DefaultRequestHeaders.Add("Idempotency-Key", key);
+        return call(client).ContinueWith(t => { client.DefaultRequestHeaders.Remove("Idempotency-Key"); return t; }).Unwrap();
+    }
+
+    private static async Task Outcome(Task<HttpResponseMessage> call, int status, string outcome)
+    {
+        using var response = await call;
+        var text = await response.Content.ReadAsStringAsync();
+        Require((int)response.StatusCode == status, $"{response.RequestMessage?.Method} {response.RequestMessage?.RequestUri?.PathAndQuery} answers {status}, got {(int)response.StatusCode} {text[..Math.Min(200, text.Length)]}");
+        Require(response.Headers.TryGetValues(CatalogOutcomes.Header, out var header) && header.Single() == outcome, $"the outcome header says {outcome}");
     }
 
     private static async Task<HttpResponseMessage> Expect(Task<HttpResponseMessage> call, int status)

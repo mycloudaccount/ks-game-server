@@ -185,6 +185,10 @@ public sealed partial class CatalogSources
     {
         path = NormalizePath(path);
         var (ifMatch, _) = ExpectedRevision();
+        // Strict: a delete names the revision it was built from and carries a durable key, so neither a resend
+        // nor an old delete under a new key can remove a record that was re-created after it was loaded.
+        if (RequireRevision && CurrentKey() is null)
+            throw new CatalogRefused(CatalogOutcomes.RevisionRequired, "Send an Idempotency-Key and the revision this delete was built from (If-Match).");
         var fingerprint = Fingerprint("delete-game", path, ifMatch);
         var source = SourceKey(owner, path);
         var listing = ListingKey(owner, path);
@@ -196,7 +200,7 @@ public sealed partial class CatalogSources
             await RecordNoOp(state, owner, fingerprint, ct);
             return false;
         }
-        CheckExpected(prior.Revision, ifMatch, false, false);
+        CheckExpected(prior.Revision, ifMatch, false, RequireRevision);
         var plan = Plan(state);
         var revision = NewRevision();
         state.Put(plan, source, new SourceRef(revision, null));

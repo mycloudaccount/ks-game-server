@@ -59,7 +59,7 @@ internal static partial class RegistryChecks
             int initial = workers.Sum(w => w.DraftRestores);
             var samples = new List<double>();
             var expected = new string?[2];
-            int snapshots = storage.db.TransactionReads;
+            int snapshots = storage.SnapshotReads;
             for (int i = 0; i < 84; i++)
             {
                 int handle = i % 2;
@@ -72,7 +72,7 @@ internal static partial class RegistryChecks
                 if (bytes != expected[handle]) throw new InvalidDataException("Draft changed");
             }
             if (expected[0] == expected[1] || publisher.IsCompleted || storage.ObjectFaults != 0 ||
-                storage.db.TransactionReads - snapshots != 84 || workers.Sum(w => w.Builds) != builds ||
+                storage.SnapshotReads - snapshots != 84 || workers.Sum(w => w.Builds) != builds ||
                 workers.Sum(w => w.DraftRestores) - initial != 4) throw new InvalidDataException("Draft reuse");
             var warm = samples.Skip(4).Order().ToArray();
             Console.WriteLine($"PASS publisher held at commit, 2 handles x 2 workers, 0 builds, 4 restores, " +

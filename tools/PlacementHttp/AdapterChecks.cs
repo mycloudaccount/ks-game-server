@@ -617,9 +617,10 @@ internal sealed class ManualTime : TimeProvider
 }
 
 // Transport over LocalDynamo. Executes the real SDK request objects and can inject faults.
-internal class FakeCatalog : ICatalogTransport
+internal class FakeCatalog(LocalDynamo? db = null, Func<DateTimeOffset>? clock = null) : ICatalogTransport
 {
-    internal readonly LocalDynamo Db = new();
+    internal readonly LocalDynamo Db = db ?? new();
+    private readonly Func<DateTimeOffset>? clock = clock;
     internal int Throttle, LoseAck, DropBeforeApply, WriteCalls, QueryCalls, GetCalls, SnapshotCalls;
     internal bool Hang, HangReads, HangSnapshots, HangQueries;
     internal Func<Task>? BeforeWrite;
@@ -679,7 +680,7 @@ internal class FakeCatalog : ICatalogTransport
                 var expected = values?[":expected"].S;
                 if (values == null ? current != null : current != expected) failed.Add(key);
             }
-            return failed.Count > 0 ? new WriteOutcome(false, failed) : new WriteOutcome(Db.Execute(request), []);
+            return failed.Count > 0 ? new WriteOutcome(false, failed) : new WriteOutcome(Db.Execute(request, clock?.Invoke()), []);
         }
     }
 

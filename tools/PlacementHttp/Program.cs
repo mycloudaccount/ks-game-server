@@ -23,6 +23,20 @@ if (args is ["--adapter"])
     await AdapterChecks.Run();
     return;
 }
+if (args is ["--adapter-http"])
+{
+    // The same two-host HTTP suites as the default run, with storage going through the async adapter.
+    FakePublication.UseAdapter = true;
+    await RegistryChecks.Run(Input());
+    var unscoped = AdapterBridge.Unscoped();
+    Check(AdapterBridge.TotalCommits > 0 && AdapterBridge.TotalConflicts > 0 && AdapterBridge.TotalSnapshots > 0,
+        "the suites ran through the adapter (commits, conflicts and snapshots observed)");
+    Check(unscoped.Count == 0, "every catalog row is generation scoped: " + string.Join(", ", unscoped.Take(5)));
+    Console.WriteLine($"PASS adapter path used: {AdapterBridge.TotalCommits} commits, {AdapterBridge.TotalConflicts} refused commits, " +
+        $"{AdapterBridge.TotalSnapshots} snapshots through AsyncCatalog; 0 catalog rows outside the generation prefix");
+    Console.WriteLine("ADAPTER HTTP ALL PASS");
+    return;
+}
 if (args is ["--cutover"])
 {
     await RegistryChecks.Rehearse(Input());

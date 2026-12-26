@@ -80,7 +80,8 @@ internal sealed class AsyncCatalog(ICatalogTransport transport, CatalogOptions o
     /// <summary>One transactional read of the route and up to 99 rows, so the rows are a consistent snapshot.</summary>
     internal async Task<PublicationIndex> SnapshotAsync(CancellationToken ct, params string[] keys)
     {
-        if (keys.Length > 99) throw new CatalogLimit($"A snapshot reads {keys.Length + 1} rows. The limit is 100.");
+        var rowCount = keys.Count(k => k != CatalogWrite.Epoch);
+        if (rowCount > 99) throw new CatalogLimit($"A snapshot reads {rowCount + 1} rows. The limit is 100.");
         var started = options.Time.GetTimestamp();
         using var scope = Scope(ct, started);
         try
@@ -92,7 +93,8 @@ internal sealed class AsyncCatalog(ICatalogTransport transport, CatalogOptions o
                 var first = Route.Parse(await Retry(t => transport.GetAsync(CatalogWrite.Epoch, t), scope.Token)
                     ?? throw new InvalidDataException("Routing row missing."));
                 var all = new List<string> { CatalogWrite.Epoch };
-                all.AddRange(keys.Select(k => Phys(first.Generation, k)).Distinct(StringComparer.Ordinal));
+                // Callers may list the routing row themselves; it is read once.
+                all.AddRange(keys.Where(k => k != CatalogWrite.Epoch).Select(k => Phys(first.Generation, k)).Distinct(StringComparer.Ordinal));
                 var rows = await Retry(t => transport.SnapshotAsync(all, t), scope.Token);
                 var raw = rows.GetValueOrDefault(CatalogWrite.Epoch) ?? throw new InvalidDataException("Routing row missing.");
                 if (raw != first.Raw) continue;

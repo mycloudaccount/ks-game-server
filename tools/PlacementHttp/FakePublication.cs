@@ -19,28 +19,39 @@ internal sealed partial class FakePublication : IPlacementObjects
         set => offset = value - DateTimeOffset.UtcNow;
     }
     internal readonly LocalDynamo db = new();
+    /// <summary>When set before construction, catalog reads, snapshots, lists and commits go through AsyncCatalog.</summary>
+    internal static bool UseAdapter;
+    internal readonly AdapterBridge? Adapter;
+    /// <summary>Transactional reads on whichever path is active.</summary>
+    internal int SnapshotReads => Adapter?.SnapshotCalls ?? db.TransactionReads;
+    public FakePublication()
+    {
+        if (UseAdapter) Adapter = new AdapterBridge(db, () => Now);
+    }
     internal Action? BeforeCommit;
     internal Barrier? Race;
     internal bool Corrupt, LoseAck;
 
     internal int ObjectFaults, Stages;
-    public PublicationIndex Snapshot(string[] keys) => db.Snapshot(keys);
-    public IReadOnlyList<PublishedWorld> ListPublished() => db.ListPublished();
+    public PublicationIndex Snapshot(string[] keys) => Adapter is { } a ? a.Snapshot(keys) : db.Snapshot(keys);
+    public IReadOnlyList<PublishedWorld> ListPublished() => Adapter is { } a ? a.List() : db.ListPublished();
     public PublicationIndex Read()
     {
         if (db.Due(Now)) Change(() => { db.Expire(Now); return true; });
-        return db.Read();
+        return Adapter is { } a ? a.Read() : db.Read();
     }
 
     public bool Commit(CatalogWrite write)
     {
-        var request = LocalDynamo.Build(write);
+        // In adapter mode the adapter builds and measures its own extended request.
+        var request = Adapter is null ? LocalDynamo.Build(write) : null;
+        if (Adapter is { } admit) admit.Admit(write);
         Interlocked.Exchange(ref BeforeCommit, null)?.Invoke();
         if (Race?.SignalAndWait(TimeSpan.FromSeconds(10)) == false) throw new TimeoutException();
         var committed = Change(() =>
         {
             db.Expire(Now);
-            return db.Execute(request, Now);
+            return Adapter is { } a ? a.Commit(write) : db.Execute(request!, Now);
         });
         if (committed && LoseAck) throw new IOException("Lost acknowledgement");
         return committed;

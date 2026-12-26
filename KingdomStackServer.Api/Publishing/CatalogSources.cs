@@ -211,13 +211,17 @@ public sealed partial class CatalogSources
         return true;
     }
 
-    private async Task<GameListing> CommitAsync(string owner, GameWrite write, string? removed, CancellationToken ct)
+    /// <summary>Creates an imported legacy object with its legacy timestamps. Create-only: an existing path is refused as stale.</summary>
+    internal Task<GameListing> ImportGameAsync(string owner, GameWrite write, ImportTimes times, CancellationToken ct) =>
+        CommitAsync(owner, write, null, ct, times);
+
+    private async Task<GameListing> CommitAsync(string owner, GameWrite write, string? removed, CancellationToken ct, ImportTimes? import = null)
     {
         var path = NormalizePath(write.Path);
         if (removed == path) throw new SourceRejected("A move needs two different paths.");
         if (write.Data.Length > MaxBody) throw new CatalogLimit($"The object is {write.Data.Length} bytes. The limit is {MaxBody}.");
         var digest = Convert.ToHexString(SHA256.HashData(write.Data));
-        var (ifMatch, createOnly) = ExpectedRevision();
+        var (ifMatch, createOnly) = import is null ? ExpectedRevision() : (null, true);
         var fingerprint = Fingerprint("write-game", path, removed, digest, write.ContentType, write.GameId, write.Name, write.Format, write.Schema, write.SchemaVersion, ifMatch, createOnly);
         var source = SourceKey(owner, path);
         var listing = ListingKey(owner, path);
@@ -237,7 +241,7 @@ public sealed partial class CatalogSources
         var revision = NewRevision();
         var entry = new GameListing(path, IsSavePath(path) ? "save" : "upload", write.GameId, write.Name, write.Format, write.Schema,
             write.SchemaVersion, write.ContentType, write.Data.Length, revision,
-            prior is { Deleted: false } ? prior.Created : now, now);
+            import?.Created ?? (prior is { Deleted: false } ? prior.Created : now), import?.Modified ?? now);
 
         var plan = Plan(state);
         state.Put(plan, source, new SourceRef(revision, new BlobRef(digest, write.Data.Length)));

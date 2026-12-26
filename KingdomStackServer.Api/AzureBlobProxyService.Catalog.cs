@@ -32,6 +32,9 @@ public partial class AzureBlobProxyService
     private static T FromListing<T>(BundleListing entry, byte[]? document, Func<byte[], T> parse) =>
         document is { } bytes ? parse(bytes) : JsonSerializer.Deserialize<T>(entry.Summary!, JsonOptions) ?? throw new InvalidDataException("Unreadable summary.");
 
+    /// <summary>A legacy continuation token is the last id returned; blank means the start.</summary>
+    private static string? ContinuationOf(string? token) => string.IsNullOrWhiteSpace(token) ? null : token;
+
     private static AzureBlobContent BundleContent(BundleListing entry, BundleFile file, byte[] bytes) => new()
     {
         Content = new MemoryStream(bytes, writable: false),
@@ -56,14 +59,11 @@ public partial class AzureBlobProxyService
     {
         var pageSize = Math.Clamp(limit ?? 50, 1, 200);
         var normalizedPrefix = prefix?.Trim().Trim('/');
-        var matching = (await catalog.ListBundlesAsync(scopeKey, StampKind, ct))
-            .Select(b => StampItem(b.Entry, FromListing(b.Entry, b.Document, StampDocument)))
-            .Where(item => string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal))
-            .Where(item => MatchesStackStampFilters(item, search?.Trim(), tag?.Trim()))
-            .Where(item => continuationToken == null || string.CompareOrdinal(item.Id, continuationToken) > 0)
-            .ToList();
-        var page = matching.Take(pageSize).ToArray();
-        return new UserStackStampListResult(page, matching.Count > page.Length ? page[^1].Id : null);
+        var (page, next) = await catalog.ListBundlesPageAsync(scopeKey, StampKind, ContinuationOf(continuationToken), pageSize,
+            (entry, document) => StampItem(entry, FromListing(entry, document, StampDocument)),
+            item => (string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal))
+                && MatchesStackStampFilters(item, search?.Trim(), tag?.Trim()), ct);
+        return new UserStackStampListResult(page.ToArray(), next);
     }
 
     private static async Task<bool> CatalogStampNameExistsAsync(CatalogSources catalog, string scopeKey, string name, string? excludeId, CancellationToken ct)
@@ -147,15 +147,15 @@ public partial class AzureBlobProxyService
     {
         var pageSize = Math.Clamp(limit ?? 50, 1, 200);
         var normalizedPrefix = prefix?.Trim().Trim('/');
-        var matching = (await catalog.ListBundlesAsync(scopeKey, EffectKind(effectType), ct))
-            .Select(b => (b.Entry, Document: FromListing(b.Entry, b.Document, EffectDocument)))
-            .Select(b => new UserParticleEffectListItem(b.Document.Id, b.Document.Name, b.Document.Type, BuildParticleEffectRelativePath(b.Document.Id),
-                b.Document.SchemaVersion, b.Document.Version, b.Entry.Created, b.Entry.Modified, Quote(b.Entry.ClientRevision)))
-            .Where(item => string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal))
-            .Where(item => continuationToken == null || string.CompareOrdinal(item.Id, continuationToken) > 0)
-            .ToList();
-        var page = matching.Take(pageSize).ToArray();
-        return new UserParticleEffectListResult(page, matching.Count > page.Length ? page[^1].Id : null);
+        var (page, next) = await catalog.ListBundlesPageAsync(scopeKey, EffectKind(effectType), ContinuationOf(continuationToken), pageSize,
+            (entry, bytes) =>
+            {
+                var document = FromListing(entry, bytes, EffectDocument);
+                return new UserParticleEffectListItem(document.Id, document.Name, document.Type, BuildParticleEffectRelativePath(document.Id),
+                    document.SchemaVersion, document.Version, entry.Created, entry.Modified, Quote(entry.ClientRevision));
+            },
+            item => string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal), ct);
+        return new UserParticleEffectListResult(page.ToArray(), next);
     }
 
     private static async Task<UserParticleEffectContent?> CatalogGetEffectAsync(CatalogSources catalog, string scopeKey, string effectType, string particleEffectId, CancellationToken ct)
@@ -209,16 +209,16 @@ public partial class AzureBlobProxyService
     {
         var pageSize = Math.Clamp(limit ?? 50, 1, 200);
         var normalizedPrefix = prefix?.Trim().Trim('/');
-        var matching = (await catalog.ListBundlesAsync(scopeKey, CharacterKind, ct))
-            .Select(b => (b.Entry, Document: FromListing(b.Entry, b.Document, CharacterDocument)))
-            .Select(b => new UserEditorCharacterListItem(b.Document.Id, b.Document.Name, BuildEditorCharacterDefinitionRelativePath(b.Document.Id),
-                b.Document.HasThumbnail, b.Document.SchemaVersion, b.Document.Version, b.Document.SelectedPackId, b.Entry.Created,
-                b.Entry.Modified, Quote(b.Entry.ClientRevision)))
-            .Where(item => string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal))
-            .Where(item => continuationToken == null || string.CompareOrdinal(item.Id, continuationToken) > 0)
-            .ToList();
-        var page = matching.Take(pageSize).ToArray();
-        return new UserEditorCharacterListResult(page, matching.Count > page.Length ? page[^1].Id : null);
+        var (page, next) = await catalog.ListBundlesPageAsync(scopeKey, CharacterKind, ContinuationOf(continuationToken), pageSize,
+            (entry, bytes) =>
+            {
+                var document = FromListing(entry, bytes, CharacterDocument);
+                return new UserEditorCharacterListItem(document.Id, document.Name, BuildEditorCharacterDefinitionRelativePath(document.Id),
+                    document.HasThumbnail, document.SchemaVersion, document.Version, document.SelectedPackId, entry.Created,
+                    entry.Modified, Quote(entry.ClientRevision));
+            },
+            item => string.IsNullOrWhiteSpace(normalizedPrefix) || item.BlobPath.StartsWith(normalizedPrefix, StringComparison.Ordinal), ct);
+        return new UserEditorCharacterListResult(page.ToArray(), next);
     }
 
     private static async Task<bool> CatalogCharacterNameExistsAsync(CatalogSources catalog, string scopeKey, string name, string? excludeId, CancellationToken ct)
@@ -299,5 +299,35 @@ public partial class AzureBlobProxyService
                 ["sprites.json"] = (manifestBytes, "application/json"),
             }, [], null), fingerprint, ct);
         return true;
+    }
+
+    // ---- legacy import (#155 reconciliation) ----
+
+    /// <summary>
+    /// How the catalog writers would describe a stored legacy document: its id, unique name (stamps and characters), list
+    /// summary and registry placement input. Built with the same functions the catalog writers use, so an imported row is
+    /// indistinguishable from one the catalog wrote. Throws when the document cannot be read.
+    /// </summary>
+    internal static DescribedBundle DescribeLegacyBundle(string kind, byte[] document)
+    {
+        if (kind == StampKind)
+        {
+            var stamp = StampDocument(document);
+            return new DescribedBundle(stamp.Id, stamp.Name, SummaryOf(stamp, "definition"),
+                JsonSerializer.SerializeToUtf8Bytes(StackStampLibrary.ToSource(stamp.Id, stamp.Name, stamp.Definition)));
+        }
+        if (kind == CharacterKind)
+        {
+            var character = CharacterDocument(document);
+            return new DescribedBundle(character.Id, character.Name, SummaryOf(character, "definition"),
+                JsonSerializer.SerializeToUtf8Bytes(CharacterLibrary.ToWorldCharacter(character.Id, character.Name, character.Definition)));
+        }
+        if (kind.StartsWith("effect-", StringComparison.Ordinal))
+        {
+            var effect = EffectDocument(document);
+            if (EffectKind(effect.Type) != kind) throw new InvalidDataException($"The effect is of type '{effect.Type}', not '{kind}'.");
+            return new DescribedBundle(effect.Id, null, SummaryOf(effect, "effect"), null);
+        }
+        throw new InvalidDataException($"Unknown bundle kind '{kind}'.");
     }
 }

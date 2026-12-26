@@ -97,6 +97,8 @@ internal sealed class DynamoCatalogTransport(IAmazonDynamoDB client, CatalogOpti
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { throw Classify(e, write: false); }
     }
 
+    public string SeekToken(string partition, string afterSort) =>
+        Encode(new Dictionary<string, AttributeValue> { ["pk"] = new() { S = partition }, ["sk"] = new() { S = afterSort } });
     private static string KeyOf(TransactWriteItem item) => DynamoRequests.Logical(item.Put?.Item ?? item.ConditionCheck!.Key);
 
     private static string Encode(Dictionary<string, AttributeValue> key) =>

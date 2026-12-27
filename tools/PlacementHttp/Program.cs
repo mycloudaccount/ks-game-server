@@ -23,6 +23,16 @@ if (args is ["--adapter"])
     await AdapterChecks.Run();
     return;
 }
+if (args is ["--print-story"])
+{
+    Console.WriteLine(Batch3Checks.StoryGame(additions: true).ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+    return;
+}
+if (args is ["--serve", ..] && args.Length <= 2)
+{
+    await LocalServe.Run(args.Length == 2 ? int.Parse(args[1]) : 0);
+    return;
+}
 if (args is ["--catalog-batch8"])
 {
     await Batch8Checks.Run();

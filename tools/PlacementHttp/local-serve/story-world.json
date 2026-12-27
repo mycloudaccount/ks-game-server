@@ -1,0 +1,140 @@
+{
+  "document": {
+    "schema": "ks.game",
+    "version": 1,
+    "id": "story",
+    "name": "Story"
+  },
+  "game": {
+    "startSceneId": "valley",
+    "cutaways": [
+      {
+        "id": "cutaway-intro",
+        "name": "Intro",
+        "title": "Once upon a time",
+        "blurb": "A short story.",
+        "image": {
+          "library": "curated",
+          "id": "voxel-env-03",
+          "fit": "cover",
+          "focus": {
+            "x": 0.5,
+            "y": 0.4
+          }
+        },
+        "music": {
+          "id": "sounds_editor_startup_soft"
+        },
+        "cue": {
+          "id": "sounds_ui_click_pop"
+        },
+        "transition": "fade"
+      }
+    ],
+    "opening": {
+      "cutaway": "cutaway-intro",
+      "play": "once"
+    },
+    "effects": {
+      "schema": 1,
+      "cues": [
+        {
+          "id": "cue-1",
+          "sound": "sounds_ui_click_pop"
+        }
+      ],
+      "opaque": {
+        "nested": [
+          1,
+          2.5,
+          "three",
+          null
+        ]
+      }
+    }
+  },
+  "scenes": [
+    {
+      "document": {
+        "id": "valley",
+        "name": "Valley"
+      },
+      "scene": {
+        "generation": {
+          "seed": 81,
+          "placementVersion": "planned-v1",
+          "intendedArea": {
+            "startX": 0,
+            "endX": 128,
+            "fadeWidth": 16
+          },
+          "rules": [
+            {
+              "stamp": "portal",
+              "fit": "FlatMain",
+              "required": true,
+              "guaranteedRepeatsPerSide": 0,
+              "repeatPastEdge": 16,
+              "continueNaturally": true,
+              "sameStampSpacing": 96,
+              "anyStampSpacing": 12,
+              "chance": 1
+            }
+          ],
+          "start": {
+            "x": 2,
+            "cutaway": {
+              "cutaway": "cutaway-intro",
+              "play": "every"
+            }
+          },
+          "checkpoints": [
+            {
+              "x": 40,
+              "id": "flag-1",
+              "cutaway": {
+                "cutaway": "cutaway-intro",
+                "play": "once"
+              }
+            },
+            {
+              "x": 90,
+              "id": "flag-end",
+              "completes": true,
+              "cutaway": {
+                "cutaway": "cutaway-intro",
+                "play": "once"
+              }
+            }
+          ],
+          "arrivals": [
+            {
+              "id": "arrival-a",
+              "name": "Gate",
+              "x": 10,
+              "cutaway": {
+                "cutaway": "cutaway-intro",
+                "play": "once"
+              }
+            }
+          ],
+          "exits": [
+            {
+              "id": "exit-a",
+              "x": 120,
+              "to": {
+                "scene": "valley",
+                "arrival": "arrival-a"
+              },
+              "cutaway": {
+                "cutaway": "cutaway-intro",
+                "play": "every"
+              }
+            }
+          ]
+        }
+      },
+      "bricks": []
+    }
+  ]
+}

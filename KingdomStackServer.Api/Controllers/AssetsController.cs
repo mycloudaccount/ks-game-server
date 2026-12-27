@@ -312,15 +312,22 @@ public class AssetsController : ControllerBase
             return preparedError!;
         var (payload, name, storedFormat, storedSchema, storedVersion) = prepared;
 
-        var result = await _azureBlobProxyService.SaveUserGameJsonAsync(
-            userContext.ScopeKey,
-            gameId,
-            name,
-            payload.GetRawText(),
-            storedFormat,
-            storedSchema,
-            storedVersion,
-            cancellationToken);
+        var (fenceError, releaseFence) = await FenceCreatorImagesAsync(userContext.ScopeKey, payload, cancellationToken);
+        if (fenceError is not null) return fenceError;
+        UserGameSaveResult result;
+        try
+        {
+            result = await _azureBlobProxyService.SaveUserGameJsonAsync(
+                userContext.ScopeKey,
+                gameId,
+                name,
+                payload.GetRawText(),
+                storedFormat,
+                storedSchema,
+                storedVersion,
+                cancellationToken);
+        }
+        finally { await releaseFence(); }
 
         return Ok(new UserGameMetadataResponse(
             result.GameId,
@@ -406,6 +413,22 @@ public class AssetsController : ControllerBase
     /// with the same key returns the original result and ETag. The source's published world and link are not touched.
     /// Catalog mode only: the legacy store has no atomic move and answers 501 without touching storage.
     /// </summary>
+    /// <summary>
+    /// #155 batch 12: where a creator image library is composed, a save or move that names creator pictures holds
+    /// them for the length of the write, so a concurrent delete can't remove one the write is about to reference, and
+    /// a picture that isn't in the owner's library is refused. Without a library (production today) nothing changes.
+    /// </summary>
+    private async Task<(IActionResult? Error, Func<Task> Release)> FenceCreatorImagesAsync(string owner, JsonElement payload, CancellationToken cancellationToken)
+    {
+        var fence = HttpContext?.RequestServices.GetService(typeof(Publishing.ICreatorReferenceFence)) as Publishing.ICreatorReferenceFence;
+        if (fence is null) return (null, () => Task.CompletedTask);
+        var ids = Publishing.PublishedAssetsSources.CreatorImageIds(payload);
+        if (ids.Count == 0) return (null, () => Task.CompletedTask);
+        var (token, problem) = await fence.ReserveAsync(owner, ids, cancellationToken);
+        if (token is null) return (BadRequest(problem), () => Task.CompletedTask);
+        return (null, () => fence.ReleaseAsync(owner, token, CancellationToken.None));
+    }
+
     [HttpPost("/api/games/{fromId}/move")]
     public async Task<IActionResult> MoveGame(
         string fromId,
@@ -446,17 +469,24 @@ public class AssetsController : ControllerBase
             }
         }
 
-        var result = await _azureBlobProxyService.MoveUserGameJsonAsync(
-            userContext.ScopeKey,
-            sourceId,
-            gameId,
-            prepared.Name,
-            prepared.Payload.GetRawText(),
-            prepared.Format,
-            prepared.Schema,
-            prepared.Version,
-            request.KeepSource == true,
-            cancellationToken);
+        var (fenceError, releaseFence) = await FenceCreatorImagesAsync(userContext.ScopeKey, prepared.Payload, cancellationToken);
+        if (fenceError is not null) return fenceError;
+        UserGameSaveResult result;
+        try
+        {
+            result = await _azureBlobProxyService.MoveUserGameJsonAsync(
+                userContext.ScopeKey,
+                sourceId,
+                gameId,
+                prepared.Name,
+                prepared.Payload.GetRawText(),
+                prepared.Format,
+                prepared.Schema,
+                prepared.Version,
+                request.KeepSource == true,
+                cancellationToken);
+        }
+        finally { await releaseFence(); }
 
         return Ok(new UserGameMetadataResponse(
             result.GameId,

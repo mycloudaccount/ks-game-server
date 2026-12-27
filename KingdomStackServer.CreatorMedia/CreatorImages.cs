@@ -100,6 +100,7 @@ internal static class CreatorImages
 
     private static UploadProblem Damaged => new("damaged", 422, "The picture couldn't be read completely, so the file looks damaged.");
     private static UploadProblem Busy => new("busy", 503, "Pictures are being processed right now. Try again in a moment.");
+    private static UploadProblem Unavailable => new("unavailable", 503, "The picture couldn't be processed right now. Try again later.");
 
     /// <summary>
     /// The normalized master and thumbnail for an upload, or why it is refused. Deterministic: the same bytes always
@@ -126,12 +127,15 @@ internal static class CreatorImages
                     if (codec.GetPixels(info, (IntPtr)p) != SKCodecResult.Success) return (null, Damaged);
             }
             var (ow, oh, oriented) = Orient(pixels, w, h, codec.EncodedOrigin);
+            pixels = oriented;
             var (mw, mh, scaled) = CuratedRenditions.MasterSize(ow, oh);
             var master = scaled ? Scale(oriented, ow, oh, mw, mh) : oriented;
+            oriented = pixels = null!;
             var masterBytes = EncodeLossless(master, mw, mh);
-            var thumbnail = Render(master, mw, mh, "contain", null, null, CreatorLimits.ThumbW, CreatorLimits.ThumbH, CreatorLimits.ThumbQuality);
+            var thumbnail = Render(master, mw, mh, "contain", null, null, CreatorLimits.ThumbW, CreatorLimits.ThumbH, CreatorLimits.ThumbQuality, atLeastOne: true);
             return (new NormalizedImage(masterBytes, mw, mh, PublishedAssets.Sha256Hex(masterBytes), scaled, thumbnail), null);
         }
+        catch (SkiaFailed) { return (null, Unavailable); }
         finally { Slots.Release(); }
     }
 
@@ -169,6 +173,8 @@ internal static class CreatorImages
             var bytes = Render(decoded.Rgba, decoded.W, decoded.H, canonicalFit, x, y, PublishedAssetsSources.OutW, PublishedAssetsSources.OutH, CreatorLimits.VariantQuality);
             return (new RenderedVariant(key, canonicalFit, x, y, bytes, PublishedAssets.Sha256Hex(bytes)), null);
         }
+        catch (EmptyFraming) { return (null, new("bad-framing", 422, "This picture is too thin to show with this framing. Try cover instead.")); }
+        catch (SkiaFailed) { return (null, Unavailable); }
         finally { Slots.Release(); }
     }
 
@@ -198,57 +204,80 @@ internal static class CreatorImages
         return (ow, oh, dst);
     }
 
-    private static SKImage Image(byte[] rgba, int w, int h)
-    {
-        var info = new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Unpremul, SKColorSpace.CreateSrgb());
-        using var data = SKData.CreateCopy(rgba);
-        return SKImage.FromPixels(info, data, w * 4);
-    }
+    /// <summary>A Skia call that returned nothing (no surface, no encoder output, no pixels): refused, never a partial record.</summary>
+    internal sealed class SkiaFailed(string what) : Exception($"Skia could not {what}.");
 
-    private static byte[] Scale(byte[] rgba, int w, int h, int tw, int th)
-    {
-        using var source = Image(rgba, w, h);
-        var info = new SKImageInfo(tw, th, SKColorType.Rgba8888, SKAlphaType.Premul, SKColorSpace.CreateSrgb());
-        using var surface = SKSurface.Create(info);
-        surface.Canvas.Clear(SKColors.Transparent);
-        using (var paint = new SKPaint { BlendMode = SKBlendMode.Src })
-            surface.Canvas.DrawImage(source, new SKRect(0, 0, w, h), new SKRect(0, 0, tw, th), Sampling, paint);
-        var result = new byte[(long)tw * th * 4];
-        var unpremul = new SKImageInfo(tw, th, SKColorType.Rgba8888, SKAlphaType.Unpremul, SKColorSpace.CreateSrgb());
-        unsafe
-        {
-            fixed (byte* p = result) surface.ReadPixels(unpremul, (IntPtr)p, tw * 4, 0, 0);
-        }
-        return result;
-    }
+    // Pixels are converted to sRGB once, when decoded. After that they are untagged (which browsers read as sRGB), so
+    // drawing doesn't convert again and encoding writes no colour profile: the output holds image data only.
+    private static SKImageInfo Unpremul(int w, int h) => new(w, h, SKColorType.Rgba8888, SKAlphaType.Unpremul);
 
-    private static byte[] EncodeLossless(byte[] rgba, int w, int h)
+    /// <summary>Runs `use` with an image over the pixels in place (no copy); the pixels stay pinned only while it runs.</summary>
+    private static T WithImage<T>(byte[] rgba, int w, int h, Func<SKImage, T> use)
     {
-        var info = new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Unpremul, SKColorSpace.CreateSrgb());
         unsafe
         {
             fixed (byte* p = rgba)
             {
-                using var pixmap = new SKPixmap(info, (IntPtr)p, w * 4);
-                using var data = pixmap.Encode(new SKWebpEncoderOptions(SKWebpEncoderCompression.Lossless, 100));
+                using var pixmap = new SKPixmap(Unpremul(w, h), (IntPtr)p, w * 4);
+                using var image = SKImage.FromPixels(pixmap) ?? throw new SkiaFailed("wrap the pixels");
+                return use(image);
+            }
+        }
+    }
+
+    private static byte[] Scale(byte[] rgba, int w, int h, int tw, int th) => WithImage(rgba, w, h, source =>
+    {
+        var info = new SKImageInfo(tw, th, SKColorType.Rgba8888, SKAlphaType.Premul);
+        using var surface = SKSurface.Create(info) ?? throw new SkiaFailed($"make a {tw}x{th} surface");
+        surface.Canvas.Clear(SKColors.Transparent);
+        using (var paint = new SKPaint { BlendMode = SKBlendMode.Src })
+            surface.Canvas.DrawImage(source, new SKRect(0, 0, w, h), new SKRect(0, 0, tw, th), Sampling, paint);
+        var result = new byte[(long)tw * th * 4];
+        unsafe
+        {
+            fixed (byte* p = result)
+                if (!surface.ReadPixels(Unpremul(tw, th), (IntPtr)p, tw * 4, 0, 0)) throw new SkiaFailed("read the scaled pixels");
+        }
+        return result;
+    });
+
+    private static byte[] EncodeLossless(byte[] rgba, int w, int h)
+    {
+        unsafe
+        {
+            fixed (byte* p = rgba)
+            {
+                using var pixmap = new SKPixmap(Unpremul(w, h), (IntPtr)p, w * 4);
+                using var data = pixmap.Encode(new SKWebpEncoderOptions(SKWebpEncoderCompression.Lossless, 100)) ?? throw new SkiaFailed("encode the master");
                 return data.ToArray();
             }
         }
     }
 
-    /// <summary>planRenditions for an output size, drawn over opaque black, encoded as lossy WebP.</summary>
-    private static byte[] Render(byte[] rgba, int w, int h, string fit, double? x, double? y, int outW, int outH, int quality)
+    /// <summary>
+    /// planRenditions for an output size, drawn over opaque black, encoded as lossy WebP. `atLeastOne` keeps a
+    /// destination of at least one pixel (the thumbnail of an extremely thin picture); a variant never gets it, because
+    /// its geometry must be exactly planRenditions'.
+    /// </summary>
+    private static byte[] Render(byte[] rgba, int w, int h, string fit, double? x, double? y, int outW, int outH, int quality, bool atLeastOne = false)
     {
         var plan = CuratedRenditions.Plan(w, h, fit, x, y, outW, outH);
-        using var source = Image(rgba, w, h);
-        var info = new SKImageInfo(outW, outH, SKColorType.Rgba8888, SKAlphaType.Premul, SKColorSpace.CreateSrgb());
-        using var surface = SKSurface.Create(info);
-        surface.Canvas.Clear(SKColors.Black);
         var (s, d) = (plan.Source, plan.Dest);
-        surface.Canvas.DrawImage(source, new SKRect(s.X, s.Y, s.X + s.W, s.Y + s.H), new SKRect(d.X, d.Y, d.X + d.W, d.Y + d.H), Sampling);
-        using var snapshot = surface.Snapshot();
-        using var pixmap = snapshot.PeekPixels();
-        using var data = pixmap.Encode(new SKWebpEncoderOptions(SKWebpEncoderCompression.Lossy, quality));
-        return data.ToArray();
+        if (atLeastOne) d = d with { W = Math.Max(1, d.W), H = Math.Max(1, d.H) };
+        if (s.W < 1 || s.H < 1 || d.W < 1 || d.H < 1) throw new EmptyFraming();
+        return WithImage(rgba, w, h, source =>
+        {
+            var info = new SKImageInfo(outW, outH, SKColorType.Rgba8888, SKAlphaType.Premul);
+            using var surface = SKSurface.Create(info) ?? throw new SkiaFailed($"make a {outW}x{outH} surface");
+            surface.Canvas.Clear(SKColors.Black);
+            surface.Canvas.DrawImage(source, new SKRect(s.X, s.Y, s.X + s.W, s.Y + s.H), new SKRect(d.X, d.Y, d.X + d.W, d.Y + d.H), Sampling);
+            using var snapshot = surface.Snapshot() ?? throw new SkiaFailed("snapshot the render");
+            using var pixmap = snapshot.PeekPixels() ?? throw new SkiaFailed("read the render");
+            using var data = pixmap.Encode(new SKWebpEncoderOptions(SKWebpEncoderCompression.Lossy, quality)) ?? throw new SkiaFailed("encode the render");
+            return data.ToArray();
+        });
     }
+
+    /// <summary>A framing whose source or destination rectangle would be empty (an extremely thin picture).</summary>
+    internal sealed class EmptyFraming : Exception;
 }

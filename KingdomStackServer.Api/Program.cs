@@ -148,6 +148,9 @@ var controllers = app.MapControllers();
 var realtimeSession = app.MapNakamaSessionEndpoint();
 // World info and chunks of public worlds are open, so CloudFront can cache chunks for everyone.
 var worldPublishing = app.MapWorldEndpoints();
+// Routes a composition adds on purpose (#155 creator image library, local test hosts only). Production registers none.
+foreach (var optional in app.Services.GetServices<KingdomStackServer.Api.Publishing.IOptionalEndpoints>())
+    optional.Map(app).RequireAuthorization();
 if (useCognito)
 {
     // Every data and asset route requires a signed-in user; only /api/auth/* and "/" are open.

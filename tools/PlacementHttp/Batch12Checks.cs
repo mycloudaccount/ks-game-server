@@ -11,7 +11,7 @@ using SkiaSharp;
 // rectangles. Every refused case must be refused with the contract's code before anything is stored.
 // Needs Python 3 with Pillow on PATH.
 // Run: dotnet run -c Release --project tools/PlacementHttp -- --catalog-batch12
-internal static class Batch12Checks
+internal static partial class Batch12Checks
 {
     private static int passed;
     private static void Pass(string text) => Console.WriteLine($"PASS batch12 {++passed}: {text}");
@@ -37,6 +37,8 @@ internal static class Batch12Checks
         var masters = Accepted(cases);
         Scaling();
         await Variants(masters);
+        await Memory();
+        await Library();
         Console.WriteLine($"BATCH12 ALL PASS ({passed})");
     }
 
@@ -63,6 +65,19 @@ internal static class Batch12Checks
         Pass($"refusals before anything is stored: {codes.Values.Sum()} synthetic uploads, refused with the contract's codes ({string.Join(", ", codes.Select(c => $"{c.Key} {c.Value}"))}): GIF, BMP, TIFF, ICO, SVG, AVIF, HEIC and unknown bytes as unsupported (415); animated WebP and APNG; truncated PNG, JPEG and WebP, a corrupt PNG, a header-only PNG and a truncated 40 MP inflation bomb as damaged; an 8001-pixel side and 41.6 MP from the header alone as too-big; empty; over 8 MB as too-large (413); messages in checkUpload's wording");
     }
 
+    /// <summary>The chunk ids inside a WebP's RIFF container.</summary>
+    private static List<string> RiffChunks(byte[] b)
+    {
+        var ids = new List<string>();
+        for (var at = 12; at + 8 <= b.Length;)
+        {
+            ids.Add(System.Text.Encoding.ASCII.GetString(b, at, 4));
+            var size = BitConverter.ToInt32(b, at + 4);
+            at += 8 + size + (size & 1);
+        }
+        return ids;
+    }
+
     private static double Psnr(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
     {
         double total = 0;
@@ -74,6 +89,7 @@ internal static class Batch12Checks
     {
         var masters = new Dictionary<string, NormalizedImage>(StringComparer.Ordinal);
         var lossyPsnr = new List<double>();
+        var thin = 0;
         foreach (var c in cases.Where(c => c.GetProperty("expect").GetString() == "ready"))
         {
             var file = c.GetProperty("file").GetString()!;
@@ -81,7 +97,23 @@ internal static class Batch12Checks
             var (image, problem) = CreatorImages.Normalize(bytes);
             Require(image is not null, $"{file} is accepted: {problem?.Message}");
             var (w, h) = (c.GetProperty("w").GetInt32(), c.GetProperty("h").GetInt32());
+            if (c.TryGetProperty("thin", out _))
+            {
+                // Extremely thin: scaled to the 4096 master like any other, cover still shows something, contain has nothing to show.
+                var (mw, mh, _) = CuratedRenditions.MasterSize(w, h);
+                Require(image!.Width == mw && image.Height == mh && image.Scaled && MediaSniff.Dimensions(image.Thumbnail, "webp") == (320, 180), $"{file} becomes a {mw}x{mh} master with a thumbnail, got {image.Width}x{image.Height}");
+                Require(CreatorImages.Variant(image.Master, image.ContentHash, "cover", 0.5, 0.5).Variant is not null, $"{file} can still be shown with cover");
+                Require(CreatorImages.Variant(image.Master, image.ContentHash, "contain", null, null).Problem?.Code == "bad-framing", $"{file} with contain has an empty picture, so it is refused as bad-framing");
+                thin++;
+                masters[file] = image;
+                continue;
+            }
             Require(image!.Width == w && image.Height == h && !image.Scaled, $"{file}'s master is {w}x{h} (its shown size), got {image.Width}x{image.Height}");
+            Require(RiffChunks(image.Master).All(k => k is "VP8L" or "VP8X" or "ALPH" or "VP8 "), $"{file}'s master holds only image data ({string.Join(",", RiffChunks(image.Master))})");
+            if (c.TryGetProperty("secrets", out var secrets))
+                foreach (var secret in secrets.EnumerateArray())
+                    Require(System.Text.Encoding.Latin1.GetString(image.Master).IndexOf(secret.GetString()!, StringComparison.Ordinal) < 0
+                        && System.Text.Encoding.Latin1.GetString(image.Thumbnail).IndexOf(secret.GetString()!, StringComparison.Ordinal) < 0, $"{file}: {secret} is gone from the master and thumbnail");
             Require(image.ContentHash == PublishedAssets.Sha256Hex(image.Master) && MediaSniff.Image(image.Master).Kind == "webp", $"{file}'s master is a WebP hashed by its bytes");
             var again = CreatorImages.Normalize(bytes).Image!;
             Require(again.Master.AsSpan().SequenceEqual(image.Master) && again.Thumbnail.AsSpan().SequenceEqual(image.Thumbnail), $"{file} normalizes to identical bytes twice");
@@ -103,7 +135,7 @@ internal static class Batch12Checks
                 Require(decoded.Rgba[0] > 200 && decoded.Rgba[1] < 60 && decoded.Rgba[2] < 60, $"{file}: the red marker is top-left after orientation");
             masters[file] = image;
         }
-        Pass($"accepted uploads: {masters.Count} synthetic pictures (RGB, RGBA, grey and palette PNG; baseline and progressive JPEG; lossy and lossless-alpha WebP; very wide and very tall; JPEG with EXIF orientations 3, 6 and 8) normalize to a lossless WebP master hashed by its bytes, identically twice, with a 320x180 thumbnail; lossless sources equal Pillow's decode exactly (alpha kept), lossy ones {(lossyPsnr.All(double.IsPositiveInfinity) ? "exactly too (Skia and Pillow share libjpeg-turbo and libwebp)" : $"at {lossyPsnr.Min():0.0}–{lossyPsnr.Max():0.0} dB")}, and every orientation is applied as Pillow's exif_transpose applies it");
+        Pass($"accepted uploads: {masters.Count} synthetic pictures (RGB, RGBA, grey and palette PNG; baseline and progressive JPEG; lossy and lossless-alpha WebP; very wide and very tall; JPEG with every EXIF orientation 2–8; a JPEG carrying EXIF and XMP text; {thin} extremely thin 8000x1 and 1x8000 pictures, scaled to the master like any other, shown with cover and refused as bad-framing with contain) normalize to a lossless WebP master hashed by its bytes, identically twice, with a 320x180 thumbnail; lossless sources equal Pillow's decode exactly (alpha kept), lossy ones {(lossyPsnr.All(double.IsPositiveInfinity) ? "exactly too (Skia and Pillow share libjpeg-turbo and libwebp)" : $"at {lossyPsnr.Min():0.0}–{lossyPsnr.Max():0.0} dB")}, and every orientation is applied as Pillow's exif_transpose applies it");
         return masters;
     }
 

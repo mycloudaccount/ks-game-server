@@ -11,6 +11,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../KingdomStackServer.Api/KingdomStackServer.Api.csproj" />
   </ItemGroup>
   <ItemGroup>

@@ -110,6 +110,34 @@ internal sealed partial class ConditionalRegistry : IDisposable
 
     /// <summary>The server's own pictures and sounds for published worlds. Null: any media reference refuses the publish.</summary>
     internal IAuthoritativeMedia? Media { get; init; }
+    /// <summary>The private creator libraries (#155 batch 12), read for the publishing owner only. Null: creator pictures refuse the publish.</summary>
+    internal ICreatorPictures? Creator { get; set; }
+
+    /// <summary>
+    /// The readable published versions (current, or retained and unexpired) of the owner's games whose pinned assets
+    /// payload lists the creator picture: the snapshots that keep their own copy when the picture is deleted.
+    /// </summary>
+    internal IReadOnlyList<string> VersionsHoldingCreatorImage(string owner, IEnumerable<string> gameIds, string imageId)
+    {
+        var state = Index();
+        var found = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var gameId in gameIds)
+        {
+            if (state.Get<WorldLink>("game/" + PublicationIndex.Id(owner, "game", gameId)) is not { } link || link.Owner != owner) continue;
+            var versions = new List<string>();
+            if (state.Get<HeadRow>("head/" + link.World)?.Active is { } active) versions.Add(active.Version);
+            versions.AddRange((state.Get<List<Retained>>("retained/" + link.World) ?? []).Where(r => r.Until > objects.Now).Select(r => r.Version));
+            foreach (var version in versions.Distinct())
+            {
+                if (Asset(version, null) is not { } payload) continue;
+                using var doc = JsonDocument.Parse(payload.Bytes);
+                if (doc.RootElement.TryGetProperty("images", out var images) && images.ValueKind == JsonValueKind.Array &&
+                    images.EnumerateArray().Any(i => i.TryGetProperty("library", out var l) && l.GetString() == "creator" && i.TryGetProperty("id", out var id) && id.GetString() == imageId))
+                    found.Add(version);
+            }
+        }
+        return [.. found];
+    }
 
     private const int MaxPayload = PublishedAssets.MaxPayloadBytes, MaxAssetBody = 4 * 1024 * 1024;
 
@@ -233,7 +261,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
         // Built before the ticket and bound into it: if the authoritative media changes after a preview, the ticket
         // changes too, so a publish can never pin different contents than the preview showed.
         var id0 = state.Get<WorldLink>("game/" + PublicationIndex.Id(owner, "game", gameId))?.World ?? GameWorldBuilder.NewWorldId(owner, gameId, game?.Name ?? "");
-        var assets = PublishedAssetsSources.Build(id0, mediaReferences, mediaProblems, Media);
+        var assets = PublishedAssetsSources.Build(id0, mediaReferences, mediaProblems, Media, Creator, owner);
         if (game == null || game.Id != gameId) throw new InvalidDataException();
         var stampIds = GameWorldBuilder.StackStampIds(game);
         var characterIds = GameWorldBuilder.CharacterIds(game);

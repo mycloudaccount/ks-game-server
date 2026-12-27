@@ -41,7 +41,8 @@ internal static class LocalServe
         var fixture = curated ? null : Media();
         IAuthoritativeMedia media = curated ? Batch11Checks.Library() : fixture!;
         var catalog = curated ? CuratedCatalog.Parse(File.ReadAllText(Path.Combine(Batch11Checks.Dir, "curated-media-v1.json"))) : null;
-        var host = new ApiHost(storage, catalog: true, media: media, deferStart: true);
+        // #155 batch 12: the private creator image library (in-memory, owner-scoped) is part of both local hosts.
+        var host = new ApiHost(storage, catalog: true, media: media, deferStart: true, creatorLibrary: true);
         host.UseKestrel(options => options.Listen(IPAddress.Loopback, port));
         host.StartServer();
         try
@@ -57,7 +58,9 @@ internal static class LocalServe
                 sounds = catalog is not null
                     ? catalog.Sounds.Select(s => media.Sound(s.Id) is { } m ? new { id = s.Id, frames = m.Frames, sampleRate = m.SampleRate, channels = m.Channels } : null)
                     : fixture!.Sounds.Values.Select(s => new { id = s.Id, frames = s.Frames, sampleRate = s.SampleRate, channels = s.Channels }),
-                routes = new[] { "POST /api/games", "POST /api/worlds/preview-chunks", "POST /api/worlds/publish", "GET /api/worlds/{id}", "DELETE /api/worlds/{id}", "GET /assets/{version}/manifest.json", "GET /assets/{version}/{bytesHash}", "POST /api/games/{fromId}/move" },
+                routes = new[] { "POST /api/games", "POST /api/worlds/preview-chunks", "POST /api/worlds/publish", "GET /api/worlds/{id}", "DELETE /api/worlds/{id}", "GET /assets/{version}/manifest.json", "GET /assets/{version}/{bytesHash}", "POST /api/games/{fromId}/move",
+                    "GET /api/image-library", "POST /api/image-library/uploads", "GET|PATCH|DELETE /api/image-library/{id}", "POST /api/image-library/{id}/variants",
+                    "GET /api/image-library/{id}/master", "GET /api/image-library/{id}/thumbnail", "GET /api/image-library/{id}/variants/{key}" },
             }));
             while (await Console.In.ReadLineAsync() is { } line && line.Trim() != "stop") { }
         }

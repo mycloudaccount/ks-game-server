@@ -66,8 +66,11 @@ accepted("lossless-alpha.webp", alpha, "WEBP", lossless=True)
 accepted("wide.png", pattern(300, 20), "PNG")
 accepted("tall.png", pattern(20, 300), "PNG")
 # EXIF orientations: the stored pixels are rotated, the tag says how to show them.
-# Tag 6 means "turn 90 degrees clockwise to show", so the stored picture is the shown one turned counter-clockwise.
-for tag, transpose in [(3, Image.Transpose.ROTATE_180), (6, Image.Transpose.ROTATE_90), (8, Image.Transpose.ROTATE_270)]:
+# Every EXIF orientation 2-8. The stored picture is the shown one with the inverse of what the tag says to do, so
+# exif_transpose (Pillow's reading of the tag) gives back the original pattern.
+inverse = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180, 4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
+           6: Image.Transpose.ROTATE_90, 7: Image.Transpose.TRANSVERSE, 8: Image.Transpose.ROTATE_270}
+for tag, transpose in inverse.items():
     stored = base.transpose(transpose)
     exif = Image.Exif()
     exif[0x0112] = tag
@@ -78,6 +81,21 @@ for tag, transpose in [(3, Image.Transpose.ROTATE_180), (6, Image.Transpose.ROTA
     with open(os.path.join(out, raw), "wb") as f:
         f.write(shown.tobytes())
     save(f"orientation-{tag}.jpg", data, "ready", w=shown.size[0], h=shown.size[1], rgba=raw, lossy=True)
+
+# Metadata that must not survive the re-encode: EXIF text and XMP.
+meta = Image.Exif()
+meta[0x010E] = "secret-exif-description"
+meta[0x013B] = "secret-exif-artist"
+data = encoded(base, "JPEG", quality=95, exif=meta.tobytes(), xmp=b'<x:xmpmeta xmlns:x="adobe:ns:meta/">secret-xmp-packet</x:xmpmeta>')
+assert b"secret-exif" in data and b"secret-xmp" in data
+target = Image.open(io.BytesIO(data)).convert("RGBA")
+open(os.path.join(out, "metadata.jpg.rgba"), "wb").write(target.tobytes())
+save("metadata.jpg", data, "ready", w=target.size[0], h=target.size[1], rgba="metadata.jpg.rgba", lossy=True, secrets=["secret-exif", "secret-xmp"])
+# Extremely thin pictures: accepted (cover still shows something); scaled to the 4096 master; contain has nothing to show.
+for name, size in [("thin-wide.png", (8000, 1)), ("thin-tall.png", (1, 8000))]:
+    im = Image.new("RGB", size, (200, 120, 40))
+    data = encoded(im, "PNG")
+    save(name, data, "ready", w=size[0], h=size[1], rgba=None, lossy=False, thin=True)
 
 # Refusals by format.
 save("anim.gif", encoded(base, "GIF"), "unsupported")

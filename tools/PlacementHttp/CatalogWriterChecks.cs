@@ -430,9 +430,16 @@ internal static class CatalogWriterChecks
 
         // The registry reserves a share of the process-wide worker budget, so only hosts that publish create one.
         private readonly IAuthoritativeMedia? media;
-        internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null, bool requireRevision = false, IAuthoritativeMedia? media = null, bool deferStart = false)
+        // #155 batch 12: the private creator image library, composed only when asked for.
+        private readonly KingdomStackServer.CreatorMedia.CreatorLibraryOptions? creatorOptions;
+        private readonly bool creatorLibrary;
+        internal ConditionalRegistry? Registry => registry;
+        internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null, bool requireRevision = false, IAuthoritativeMedia? media = null, bool deferStart = false,
+            bool creatorLibrary = false, KingdomStackServer.CreatorMedia.CreatorLibraryOptions? creatorOptions = null)
         {
             this.media = media;
+            this.creatorLibrary = creatorLibrary;
+            this.creatorOptions = creatorOptions;
             this.storage = storage;
             this.catalog = catalog;
             withRegistry = catalog && registry;
@@ -471,9 +478,28 @@ internal static class CatalogWriterChecks
             {
                 foreach (var d in services.Where(d => d.ServiceType == typeof(IAmazonS3) || d.ServiceType == typeof(WorldRegistry)).ToList()) services.Remove(d);
                 services.AddSingleton(S3.Client);
-                services.AddSingleton(_ =>
+                if (creatorLibrary)
+                {
+                    services.AddSingleton(sp => new KingdomStackServer.CreatorMedia.CreatorLibrary(
+                        new KingdomStackServer.Api.Storage.S3BlobStore(S3.Client, "fake-image-library", null),
+                        async (owner, ct) =>
+                        {
+                            var games = sp.GetRequiredService<KingdomStackServer.Api.AzureBlobProxyService>();
+                            var list = new List<KingdomStackServer.CreatorMedia.SavedWorld>();
+                            foreach (var game in await games.ListUserGameAssetsAsync(owner, null, ct))
+                                if (await games.GetUserGameJsonAsync(owner, game.GameId, ct) is { } content && (content.Document ?? content.Game) is { } save)
+                                    list.Add(new(game.GameId, game.Name, save));
+                            return list;
+                        },
+                        (owner, gameIds, id) => registry?.VersionsHoldingCreatorImage(owner, gameIds, id) ?? [],
+                        creatorOptions));
+                    services.AddSingleton<ICreatorReferenceFence>(sp => sp.GetRequiredService<KingdomStackServer.CreatorMedia.CreatorLibrary>());
+                    services.AddSingleton<IOptionalEndpoints>(sp => new KingdomStackServer.CreatorMedia.CreatorLibraryEndpoints(sp.GetRequiredService<KingdomStackServer.CreatorMedia.CreatorLibrary>()));
+                }
+                services.AddSingleton(sp =>
                 {
                     if (withRegistry) registry = new ConditionalRegistry(storage) { Media = media };
+                    if (registry is not null && creatorLibrary) registry.Creator = sp.GetRequiredService<KingdomStackServer.CreatorMedia.CreatorLibrary>();
                     return new WorldRegistry(S3.Client, Options.Create(new WorldRegistryOptions { BucketName = worldsBucket ?? string.Empty }), NullLogger<WorldRegistry>.Instance) { Verified = registry };
                 });
                 if (catalog)

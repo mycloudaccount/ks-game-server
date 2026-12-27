@@ -83,11 +83,35 @@
    "lossy": false
   },
   {
+   "file": "orientation-2.jpg",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "orientation-2.jpg.rgba",
+   "lossy": true
+  },
+  {
    "file": "orientation-3.jpg",
    "expect": "ready",
    "w": 64,
    "h": 40,
    "rgba": "orientation-3.jpg.rgba",
+   "lossy": true
+  },
+  {
+   "file": "orientation-4.jpg",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "orientation-4.jpg.rgba",
+   "lossy": true
+  },
+  {
+   "file": "orientation-5.jpg",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "orientation-5.jpg.rgba",
    "lossy": true
   },
   {
@@ -99,12 +123,50 @@
    "lossy": true
   },
   {
+   "file": "orientation-7.jpg",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "orientation-7.jpg.rgba",
+   "lossy": true
+  },
+  {
    "file": "orientation-8.jpg",
    "expect": "ready",
    "w": 64,
    "h": 40,
    "rgba": "orientation-8.jpg.rgba",
    "lossy": true
+  },
+  {
+   "file": "metadata.jpg",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "metadata.jpg.rgba",
+   "lossy": true,
+   "secrets": [
+    "secret-exif",
+    "secret-xmp"
+   ]
+  },
+  {
+   "file": "thin-wide.png",
+   "expect": "ready",
+   "w": 8000,
+   "h": 1,
+   "rgba": null,
+   "lossy": false,
+   "thin": true
+  },
+  {
+   "file": "thin-tall.png",
+   "expect": "ready",
+   "w": 1,
+   "h": 8000,
+   "rgba": null,
+   "lossy": false,
+   "thin": true
   },
   {
    "file": "anim.gif",

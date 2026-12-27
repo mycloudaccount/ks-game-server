@@ -1,0 +1,186 @@
+{
+ "schema": 1,
+ "note": "Synthetic creator-upload fixtures made by make-fixtures.py with Pillow; accepted cases carry their expected oriented RGBA pixels.",
+ "cases": [
+  {
+   "file": "rgb.png",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "rgb.png.rgba",
+   "lossy": false
+  },
+  {
+   "file": "rgba.png",
+   "expect": "ready",
+   "w": 48,
+   "h": 30,
+   "rgba": "rgba.png.rgba",
+   "lossy": false
+  },
+  {
+   "file": "grey.png",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "grey.png.rgba",
+   "lossy": false
+  },
+  {
+   "file": "palette.png",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "palette.png.rgba",
+   "lossy": false
+  },
+  {
+   "file": "baseline.jpg",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "baseline.jpg.rgba",
+   "lossy": true
+  },
+  {
+   "file": "progressive.jpg",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "progressive.jpg.rgba",
+   "lossy": true
+  },
+  {
+   "file": "lossy.webp",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "lossy.webp.rgba",
+   "lossy": true
+  },
+  {
+   "file": "lossless-alpha.webp",
+   "expect": "ready",
+   "w": 48,
+   "h": 30,
+   "rgba": "lossless-alpha.webp.rgba",
+   "lossy": false
+  },
+  {
+   "file": "wide.png",
+   "expect": "ready",
+   "w": 300,
+   "h": 20,
+   "rgba": "wide.png.rgba",
+   "lossy": false
+  },
+  {
+   "file": "tall.png",
+   "expect": "ready",
+   "w": 20,
+   "h": 300,
+   "rgba": "tall.png.rgba",
+   "lossy": false
+  },
+  {
+   "file": "orientation-3.jpg",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "orientation-3.jpg.rgba",
+   "lossy": true
+  },
+  {
+   "file": "orientation-6.jpg",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "orientation-6.jpg.rgba",
+   "lossy": true
+  },
+  {
+   "file": "orientation-8.jpg",
+   "expect": "ready",
+   "w": 64,
+   "h": 40,
+   "rgba": "orientation-8.jpg.rgba",
+   "lossy": true
+  },
+  {
+   "file": "anim.gif",
+   "expect": "unsupported"
+  },
+  {
+   "file": "pic.bmp",
+   "expect": "unsupported"
+  },
+  {
+   "file": "pic.tiff",
+   "expect": "unsupported"
+  },
+  {
+   "file": "pic.ico",
+   "expect": "unsupported"
+  },
+  {
+   "file": "pic.svg",
+   "expect": "unsupported"
+  },
+  {
+   "file": "pic.avif",
+   "expect": "unsupported"
+  },
+  {
+   "file": "pic.heic",
+   "expect": "unsupported"
+  },
+  {
+   "file": "random.bin",
+   "expect": "unsupported"
+  },
+  {
+   "file": "empty.png",
+   "expect": "empty"
+  },
+  {
+   "file": "anim.webp",
+   "expect": "animated"
+  },
+  {
+   "file": "anim.png",
+   "expect": "animated"
+  },
+  {
+   "file": "truncated.png",
+   "expect": "damaged"
+  },
+  {
+   "file": "truncated.jpg",
+   "expect": "damaged"
+  },
+  {
+   "file": "truncated.webp",
+   "expect": "damaged"
+  },
+  {
+   "file": "corrupt.png",
+   "expect": "damaged"
+  },
+  {
+   "file": "header-only.png",
+   "expect": "damaged"
+  },
+  {
+   "file": "side-8001.png",
+   "expect": "too-big"
+  },
+  {
+   "file": "pixels-41m.png",
+   "expect": "too-big"
+  },
+  {
+   "file": "bomb-truncated.png",
+   "expect": "damaged"
+  }
+ ]
+}

@@ -35,11 +35,11 @@ internal static class CuratedRenditions
         return ((int)Math.Max(1, JsRound(w * scale)), (int)Math.Max(1, JsRound(h * scale)), true);
     }
 
-    /// <summary>planRenditions(sourceSize, { fit, focus }) for the 1600x900 output, exactly.</summary>
-    internal static RenditionPlan Plan(int sourceW, int sourceH, string? fit, double? focusX, double? focusY)
+    /// <summary>planRenditions(sourceSize, { fit, focus }) exactly, for the 1600x900 output unless another is given.</summary>
+    internal static RenditionPlan Plan(int sourceW, int sourceH, string? fit, double? focusX, double? focusY,
+        int outW = PublishedAssetsSources.OutW, int outH = PublishedAssetsSources.OutH)
     {
         var (mw, mh, scaled) = MasterSize(sourceW, sourceH);
-        const int outW = PublishedAssetsSources.OutW, outH = PublishedAssetsSources.OutH;
         var fx = Clamp01(focusX);
         var fy = Clamp01(focusY);
         var aspect = (double)mw / mh;

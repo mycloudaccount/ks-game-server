@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../KingdomStackServer.Api/KingdomStackServer.Api.csproj" />
+    <ProjectReference Include="../../KingdomStackServer.CreatorMedia/KingdomStackServer.CreatorMedia.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="AWSSDK.DynamoDBv2" Version="4.0.0" />

@@ -103,6 +103,9 @@ internal sealed partial class ConditionalRegistry : IDisposable
     /// <summary>How long a superseded version's assets stay readable for players still on it. Unpublishing revokes at once.</summary>
     internal static TimeSpan RetainFor { get; set; } = TimeSpan.FromHours(24);
 
+    /// <summary>At most this many superseded versions are retained per world; the oldest drop first (provisional, local).</summary>
+    internal const int MaxRetained = 8;
+
     internal sealed record Retained(string Version, DateTimeOffset Until);
 
     /// <summary>The server's own pictures and sounds for published worlds. Null: any media reference refuses the publish.</summary>
@@ -132,11 +135,13 @@ internal sealed partial class ConditionalRegistry : IDisposable
         var payload = Verified(row.Payload, MaxPayload);
         if (PublishedAssets.Verify(payload, world, pinned).Count != 0) throw new InvalidDataException("Published assets differ from their pin.");
         if (bytesHash is null) return (payload, "application/json");
-        if (!PublishedAssets.IsHash(bytesHash) || !row.Bodies.TryGetValue(bytesHash, out var body)) return null;
+        if (!PublishedAssets.IsHash(bytesHash)) return null;
         var listed = System.Text.Json.Nodes.JsonNode.Parse(payload)!;
         var types = PublishedAssets.ReadImages(listed["images"]).SelectMany(i => i.Variants.Select(v => (v.BytesHash, v.Type, v.Bytes)))
             .Concat(PublishedAssets.ReadSounds(listed["sounds"]).Select(s => (s.BytesHash, s.Type, s.Bytes)));
+        // Not listed in the version's payload: not part of it (404). Listed but missing from the pinned row: integrity.
         if (types.FirstOrDefault(t => t.BytesHash == bytesHash) is not { BytesHash: not null } entry) return null;
+        if (!row.Bodies.TryGetValue(bytesHash, out var body)) throw new InvalidDataException("A body the payload lists is missing from the pinned row.");
         if (entry.Type != body.Type || entry.Bytes != body.Blob.Length) throw new InvalidDataException("A pinned body's row differs from its payload entry.");
         var bytes = Verified(body.Blob, MaxAssetBody);
         if (bytes.Length != entry.Bytes || PublishedAssets.Sha256Hex(bytes) != bytesHash) throw new InvalidDataException("A published asset differs from its hash.");
@@ -268,21 +273,39 @@ internal sealed partial class ConditionalRegistry : IDisposable
             // The server built the published-assets payload from the save's references and its own media; pin it, and
             // publish the used Story Screens against exactly that payload.
             if (assets.HasAssets) world = world with { AssetsHash = assets.AssetsHash };
-            var story = StoryScreensBuilder.Build(saved, world, assets);
-            world = StoryScreensBuilder.Apply(world, story);
+            var story = StoryScreensBuilder.Build(StoryScreensBuilder.WorldOf(saved), assets.Text is { } payloadText ? System.Text.Json.Nodes.JsonNode.Parse(payloadText) : null);
+            var storyProblems = story.Problems.Count > 0 ? story.Problems : StoryScreensBuilder.RevisionProblems(story, world);
+            if (storyProblems.Count == 0) world = StoryScreensBuilder.Apply(world, story);
+            // #169 effects v1 against this revision's scenes, placed enemy keys and pinned effect-cue sounds.
+            var layout = world.Scenes.ToDictionary(s => s.Id, s => (IReadOnlyList<string>)(s.Enemies ?? []).Select(e => e.Id).OfType<string>().ToList(), StringComparer.Ordinal);
+            var effectSounds = assets.Text is { } assetText
+                ? PublishedAssets.ReadSounds(System.Text.Json.Nodes.JsonNode.Parse(assetText)!["sounds"]).Where(s => s.Roles.Contains("effect-cue")).Select(s => s.Id!).ToHashSet(StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+            var savedEffects = saved.ValueKind == JsonValueKind.Object && saved.TryGetProperty("game", out var savedGame) && savedGame.ValueKind == JsonValueKind.Object
+                && savedGame.TryGetProperty("effects", out var effectsElement) && effectsElement.ValueKind != JsonValueKind.Null ? effectsElement.GetRawText() : null;
+            var (effectsInput, unreadable) = savedEffects is null ? (null, null) : PublishedEffects.Parse(savedEffects);
+            var effects = unreadable is null ? PublishedEffects.Build(effectsInput, layout, effectSounds) : new EffectsResult(false, null, [], [unreadable]);
+            var effectProblems = effects.Problems.Select(p => "Effects: " + p).ToList();
+            warnings.AddRange(effects.Warnings.Select(w => "Effects: " + w));
+            if (effects.Text is { } effectsText && effectProblems.Count == 0) world = world with { Effects = new PublishedEffectsText(effectsText) };
             PlacementSession.Admit(world);
             var digest = world.CanonicalDigest();
             var key = $"{PlacementPlan.Version}/{ChunkJson.FormatVersion}/{digest}";
             var revision = new PlacementSession.Revision(world, digest[..16], key, ct);
             ct.ThrowIfCancellationRequested();
             return new(ticket, revision, inputs.Keys.ToArray(), world.Scenes.Select(s => s.Id).ToArray(),
-                game.Scenes.Select(s => s.Id).ToArray(), warnings.AsReadOnly(), assets, [.. assets.Problems, .. story.Problems]);
+                game.Scenes.Select(s => s.Id).ToArray(), warnings.AsReadOnly(), assets, [.. assets.Problems, .. storyProblems, .. effectProblems]);
         }
     }
 
     internal PublishedWorld Publish(string owner, string gameId, string? creator, string ticket,
-        CancellationToken ct, string operationId)
+        CancellationToken ct, string operationId) => Publish(owner, gameId, creator, ticket, ct, operationId, out _);
+
+    /// <summary>Publishes, returning the preview's warnings (left-out tiles, dropped effects assignments). A replay has none.</summary>
+    internal PublishedWorld Publish(string owner, string gameId, string? creator, string ticket,
+        CancellationToken ct, string operationId, out IReadOnlyList<string> warnings)
     {
+        warnings = [];
         var state = Index();
         var operation = "receipt/" + PublicationIndex.Id(owner, "publish", operationId);
         var request = PublicationIndex.Id(owner, gameId, ticket);
@@ -290,6 +313,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
             return prior.Request == request && prior.Result is { } result ? result : throw new PublicationConflict();
         var candidate = Prepare(state, owner, gameId, ct);
         if (candidate.Ticket != ticket) throw new PublicationConflict();
+        warnings = candidate.Warnings;
         var revision = candidate.Revision;
         if (revision.Issues.Count != 0) throw new PublishException("Resolve blocked placements before publishing.");
         if (candidate.PublishProblems is { Count: > 0 } refused) throw new PublishException(string.Join(" ", refused));
@@ -328,6 +352,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
         var previous = state.Get<HeadRow>("head/" + head.WorldId)?.Active;
         var retained = (state.Get<List<Retained>>("retained/" + head.WorldId) ?? []).Where(r => r.Until > objects.Now && r.Version != head.Version).ToList();
         if (previous != null && previous.Version != head.Version) retained.Add(new Retained(previous.Version, objects.Now + RetainFor));
+        if (retained.Count > MaxRetained) retained = retained.OrderBy(r => r.Until).Skip(retained.Count - MaxRetained).ToList();
         state.Put(write, "retained/" + head.WorldId, retained);
         state.Put(write, "head/" + head.WorldId, new HeadRow(Guid.NewGuid().ToString("N"), owner, gameId, head));
         state.Put(write, "game/" + PublicationIndex.Id(owner, "game", gameId), new WorldLink(owner, gameId, head.WorldId));

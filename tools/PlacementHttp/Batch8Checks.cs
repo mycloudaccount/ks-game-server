@@ -101,7 +101,7 @@ internal static class Batch8Checks
         using var refused = await owner.PostAsJsonAsync("/api/worlds/publish", new { gameId = "rules", operationId = "r-1", placementTicket = ticket });
         var message = await refused.Content.ReadAsStringAsync();
         Require((int)refused.StatusCode == 400, $"the publish is refused with 400, got {(int)refused.StatusCode}");
-        foreach (var part in new[] { "at most one final milestone", "is final but has no stable id", "leads nowhere", "shows a story screen that does not exist", "play must be once or every", "is used but has no title, text or image" })
+        foreach (var part in new[] { "more than one final milestone (2)", "has a screen or completes but no id", "the exit leads nowhere", "screen cutaway-gone doesn't exist", "play must be once or every", "screen cutaway-empty: has no title, text or image" })
             Require(message.Contains(part), $"the refusal names '{part}': {message}");
         Require(host.Transport.Db.Rows().Count == rows, "nothing was committed");
         Pass("Story Screens refusals in one 400 with nothing committed: two final milestones, a flag with a screen but no stable id, an exit whose screen leads nowhere (refused, not dropped), a missing screen, a bad play mode, and a used screen with no title, text or image");

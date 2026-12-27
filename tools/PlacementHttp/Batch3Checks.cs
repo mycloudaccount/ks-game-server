@@ -379,7 +379,13 @@ internal static class Batch3Checks
                 ["music"] = new JsonObject { ["id"] = "sounds_editor_startup_soft" }, ["cue"] = new JsonObject { ["id"] = "sounds_ui_click_pop" }, ["transition"] = "fade",
             });
             game["opening"] = cutaway("once");
-            game["effects"] = new JsonObject { ["schema"] = 1, ["cues"] = new JsonArray(new JsonObject { ["id"] = "cue-1", ["sound"] = "sounds_ui_click_pop" }), ["opaque"] = new JsonObject { ["nested"] = new JsonArray(1, 2.5, "three", null) } };
+            // A valid effects v1 document (Specter's shape): one cue with a sound, assigned at world level.
+            game["effects"] = new JsonObject
+            {
+                ["cues"] = new JsonArray(new JsonObject { ["schemaVersion"] = 1, ["id"] = "cue-1", ["name"] = "Pop", ["trigger"] = "attackHit", ["sound"] = new JsonObject { ["soundId"] = "sounds_ui_click_pop", ["volume"] = 0.8 } }),
+                ["world"] = new JsonObject { ["attackHit"] = new JsonArray("cue-1") },
+                ["scenes"] = new JsonObject(),
+            };
         }
         return new JsonObject
         {
@@ -440,14 +446,14 @@ internal static class Batch3Checks
             var world = await (await Expect(owner.GetAsync($"/api/worlds/{published["worldId"]!.GetValue<string>()}"), 200)).Content.ReadAsStringAsync();
             // Today's publish contract has no Story Screens or effects: they are carried by the save and dropped by publish.
             // Since batch 8 the used Story Screens and milestones are typed fields of the published world; effects wait for v1.
-            Require(world.Contains("\"storyScreens\"") && world.Contains("cutaway-intro") && world.Contains("flag-end") && !world.Contains("cue-1"), "the published world carries the typed Story Screens and milestones, and no effects yet");
+            Require(world.Contains("\"storyScreens\"") && world.Contains("cutaway-intro") && world.Contains("flag-end") && world.Contains("\"effects\"") && world.Contains("cue-1"), "the published world carries the typed Story Screens, milestones and effects v1");
         }
         finally
         {
             await legacy.DisposeAsync();
             await catalog.DisposeAsync();
         }
-        Pass("#166 additive fields (marker cutaways, milestone id and completes, game.cutaways, game.opening, opaque game.effects) round-trip exactly through /api/games in legacy and catalog modes, leave the parsed scene settings and the published world definition unchanged, and the document previews and publishes through the catalog host; the published world carries the typed Story Screens and milestones (batch 8) with their media pinned by assetsHash (batch 7), and no effects yet");
+        Pass("#166 additive fields (marker cutaways, milestone id and completes, game.cutaways, game.opening, opaque game.effects) round-trip exactly through /api/games in legacy and catalog modes, leave the parsed scene settings and the published world definition unchanged, and the document previews and publishes through the catalog host; the published world carries the typed Story Screens and milestones (batch 8) and effects v1 (batch 9), with their media pinned by assetsHash (batch 7)");
     }
 
     // --- #59 review: strict mode enforces the expected revision and a durable key on DELETE

@@ -430,7 +430,7 @@ internal static class CatalogWriterChecks
 
         // The registry reserves a share of the process-wide worker budget, so only hosts that publish create one.
         private readonly IAuthoritativeMedia? media;
-        internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null, bool requireRevision = false, IAuthoritativeMedia? media = null)
+        internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null, bool requireRevision = false, IAuthoritativeMedia? media = null, bool deferStart = false)
         {
             this.media = media;
             this.storage = storage;
@@ -441,7 +441,8 @@ internal static class CatalogWriterChecks
             this.worldsBucket = worldsBucket;
             this.requireRevision = requireRevision;
             Transport = new FakeCatalog(storage.db, () => storage.Now);
-            _ = Server;
+            // A loopback (Kestrel) host configures its server before starting; every other host starts in memory now.
+            if (!deferStart) _ = Server;
         }
 
         internal HttpClient Client(string? user)

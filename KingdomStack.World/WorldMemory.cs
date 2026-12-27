@@ -18,10 +18,21 @@ public sealed record WorldMemoryDocument(
     WorldPlace? Place = null,
     // The milestone flag (its column) the player last reached in each scene. Left out before they reach one.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyDictionary<string, int>? Checkpoints = null)
+    IReadOnlyDictionary<string, int>? Checkpoints = null,
+    // #166 Story Screens progress (seen, pending, completed trigger keys). Left out until the player has any.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    StoryScreensProgress? StoryScreens = null)
 {
     public static readonly WorldMemoryDocument Empty = new([], new Dictionary<string, int>());
 }
+/// <summary>
+/// #166: which Story Screens a player has seen, which are pending, and which completions are recorded. Keys are
+/// Explorer's trigger keys (`start/<scene>|<screen>`, `opening|<screen>`, ...); every value is true.
+/// </summary>
+public sealed record StoryScreensProgress(
+    IReadOnlyDictionary<string, bool> Seen,
+    IReadOnlyDictionary<string, bool> Pending,
+    IReadOnlyDictionary<string, bool> Completed);
 /// <summary>Where the player last stood in a world: Scene, X (column, any fraction) and the row Y their feet were on.</summary>
 public sealed record WorldPlace(string Scene, double X, double Y);
 /// <summary>The journal: what was remembered before its entries (Base), then every entry in order.</summary>
@@ -88,7 +99,49 @@ public static partial class WorldMemory
         var journal = value.TryGetProperty("journal", out var rawJournal) && rawJournal.ValueKind == JsonValueKind.Object
             ? ReadJournal(rawJournal)
             : null;
-        return new WorldMemoryDocument(facts, talked, journal, ReadPlace(value), ReadCheckpoints(value));
+        return new WorldMemoryDocument(facts, talked, journal, ReadPlace(value), ReadCheckpoints(value),
+            StoryScreensProblem(value) is null ? ReadStoryScreens(value) : null);
+    }
+
+    public const int MaxProgressKeys = 512;
+    public const int MaxProgressKeyLength = 400;
+    private static readonly HashSet<string> UnsafeKeys = ["__proto__", "constructor", "prototype"];
+
+    /// <summary>
+    /// Why a memory document's storyScreens field can't be stored, or null when it is absent or valid. Strict, like
+    /// Explorer's parseProgressStrict: an object with optional seen, pending and completed maps, each at most 512 keys
+    /// of 1-400 characters (not __proto__, constructor or prototype), every value true, no duplicate keys. Nothing is
+    /// ever truncated: anything else refuses the write.
+    /// </summary>
+    public static string? StoryScreensProblem(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("storyScreens", out var progress)) return null;
+        if (progress.ValueKind != JsonValueKind.Object) return "storyScreens must be an object.";
+        foreach (var field in progress.EnumerateObject())
+            if (field.Name is not ("seen" or "pending" or "completed")) return $"storyScreens has an unknown field {Clip(field.Name, 40)}.";
+        foreach (var name in new[] { "seen", "pending", "completed" })
+        {
+            if (!progress.TryGetProperty(name, out var map)) continue;
+            if (map.ValueKind != JsonValueKind.Object) return $"storyScreens.{name} must be an object.";
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in map.EnumerateObject())
+            {
+                if (!keys.Add(entry.Name)) return $"storyScreens.{name} lists a key twice.";
+                if (entry.Value.ValueKind != JsonValueKind.True || entry.Name.Length is 0 or > MaxProgressKeyLength || UnsafeKeys.Contains(entry.Name))
+                    return $"storyScreens.{name} has an entry that isn't valid.";
+            }
+            if (keys.Count > MaxProgressKeys) return $"storyScreens.{name} has {keys.Count} entries; the most allowed is {MaxProgressKeys}.";
+        }
+        return null;
+    }
+
+    private static StoryScreensProgress? ReadStoryScreens(JsonElement value)
+    {
+        if (!value.TryGetProperty("storyScreens", out var progress) || progress.ValueKind != JsonValueKind.Object) return null;
+        IReadOnlyDictionary<string, bool> Map(string name) => progress.TryGetProperty(name, out var map) && map.ValueKind == JsonValueKind.Object
+            ? map.EnumerateObject().ToDictionary(e => e.Name, _ => true, StringComparer.Ordinal)
+            : new Dictionary<string, bool>(StringComparer.Ordinal);
+        return new StoryScreensProgress(Map("seen"), Map("pending"), Map("completed"));
     }
     public const int MaxCheckpointScenes = 200;
     private static IReadOnlyDictionary<string, int>? ReadCheckpoints(JsonElement value)

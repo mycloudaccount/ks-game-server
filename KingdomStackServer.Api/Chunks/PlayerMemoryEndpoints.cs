@@ -16,6 +16,8 @@ public static class PlayerMemoryEndpoints
     private const string PositionKey = "positionrevision";
     private const string WriteId = "X-Memory-Write";
     private const string MetadataKey = "memoryrevision";
+    // #166: tells Explorer this server keeps Story Screens progress; sent on every GET and accepted PUT.
+    private const string StoryScreensCapability = "X-Memory-Story-Screens";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public static void MapPlayerMemory(this RouteGroupBuilder routes,
@@ -84,7 +86,12 @@ public static class PlayerMemoryEndpoints
                     if (count > limit) return Results.StatusCode(413);
                     using var body = JsonDocument.Parse(chars.AsMemory(0, count));
                     if (placeOnly) place = WorldMemory.ReadPlaceOnly(body.RootElement);
-                    else draft = WorldMemory.Read(body.RootElement);
+                    else
+                    {
+                        // Story Screens progress is strict: a bad field refuses the whole write, never a truncation.
+                        if (WorldMemory.StoryScreensProblem(body.RootElement) is { } problem) return Results.BadRequest(new { message = problem });
+                        draft = WorldMemory.Read(body.RootElement);
+                    }
                     if (place is null && draft is null) return Results.BadRequest();
                 }
                 catch (JsonException) { return Results.BadRequest(); }
@@ -122,6 +129,7 @@ public static class PlayerMemoryEndpoints
                     response[Revision] = revision;
                     response[Progress] = progress;
                     response[Position] = position;
+                    response[StoryScreensCapability] = "1";
                     return Results.Ok(current);
                 }
 
@@ -131,6 +139,9 @@ public static class PlayerMemoryEndpoints
                     (mode == "both" && headers[Position].ToString() == position);
                 var memory = placeOnly ? current with { Place = place }
                     : replacePosition ? draft! : draft! with { Place = current.Place };
+                // A save without the field (an older client, or a position-only save) keeps the stored progress; only an
+                // explicit reset clears it.
+                if (!placeOnly) memory = memory with { StoryScreens = draft!.StoryScreens ?? (mode == "reset" ? null : current.StoryScreens) };
                 var next = writeId.ToString("D");
                 if (!placeOnly) progress = Guid.NewGuid().ToString("D");
                 if (replacePosition || mode == "reset") position = next;
@@ -159,6 +170,7 @@ public static class PlayerMemoryEndpoints
                 response[Progress] = progress;
                 response[Position] = position;
                 if (bound) response[Binding] = protector.Protect(owner, TimeSpan.FromHours(12));
+                response[StoryScreensCapability] = "1";
                 return Results.NoContent();
             }
         }

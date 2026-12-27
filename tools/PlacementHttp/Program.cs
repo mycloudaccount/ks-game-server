@@ -33,6 +33,11 @@ if (args is ["--serve", ..] && args.Length <= 2)
     await LocalServe.Run(args.Length == 2 ? int.Parse(args[1]) : 0);
     return;
 }
+if (args is ["--catalog-batch10"])
+{
+    await Batch10Checks.Run();
+    return;
+}
 if (args is ["--catalog-batch9"])
 {
     await Batch9Checks.Run();

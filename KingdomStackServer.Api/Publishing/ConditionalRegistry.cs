@@ -310,7 +310,11 @@ internal sealed partial class ConditionalRegistry : IDisposable
         var operation = "receipt/" + PublicationIndex.Id(owner, "publish", operationId);
         var request = PublicationIndex.Id(owner, gameId, ticket);
         if (state.Get<Receipt>(operation) is { } prior)
+        {
+            // A replay returns the original result with the warnings that publish reported.
+            warnings = prior.Warnings ?? [];
             return prior.Request == request && prior.Result is { } result ? result : throw new PublicationConflict();
+        }
         var candidate = Prepare(state, owner, gameId, ct);
         if (candidate.Ticket != ticket) throw new PublicationConflict();
         warnings = candidate.Warnings;
@@ -356,7 +360,7 @@ internal sealed partial class ConditionalRegistry : IDisposable
         state.Put(write, "retained/" + head.WorldId, retained);
         state.Put(write, "head/" + head.WorldId, new HeadRow(Guid.NewGuid().ToString("N"), owner, gameId, head));
         state.Put(write, "game/" + PublicationIndex.Id(owner, "game", gameId), new WorldLink(owner, gameId, head.WorldId));
-        state.Put(write, operation, new Receipt(request, head));
+        state.Put(write, operation, new Receipt(request, head, Warnings: candidate.Warnings));
         Commit(write, ct);
         return head;
     }

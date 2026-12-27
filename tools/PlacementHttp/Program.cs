@@ -33,6 +33,16 @@ if (args is ["--serve", ..] && args.Length <= 2)
     await LocalServe.Run(args.Length == 2 ? int.Parse(args[1]) : 0);
     return;
 }
+if (args is ["--catalog-batch11"])
+{
+    await Batch11Checks.Run();
+    return;
+}
+if (args is ["--serve-curated", ..] && args.Length <= 2)
+{
+    await LocalServe.Run(args.Length == 2 ? int.Parse(args[1]) : 0, curated: true);
+    return;
+}
 if (args is ["--catalog-batch10"])
 {
     await Batch10Checks.Run();

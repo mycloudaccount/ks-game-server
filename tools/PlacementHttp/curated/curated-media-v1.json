@@ -1,0 +1,173 @@
+{
+    "schema":  1,
+    "note":  "#155 curated library pins (Rosie, batch 11). Images: the nine #156 environments, ks-game-editor art/voxel-scene-environments 51af7f9 docs/concept-art/scene-environments, ids as Patches\u0027 CURATED_CUTAWAY_IMAGES. Sounds: every MP3 tracked in mycloudaccount/ks-content 22ce4328ad2a1e46b9918f3f7d508c32ae158962 sounds/, ids sounds_{folder}_{stem}. Only ids, paths and SHA-256 are kept here; the bytes stay in their own repositories.",
+    "images":  [
+                   {
+                       "id":  "voxel-env-01-sunlit-green-forest",
+                       "file":  "01-sunlit-green-forest.png",
+                       "sha256":  "fabc69e9ed444abdaccb98a42436d87b9f227cbfd6fd5b28455e4f8d46761fd6"
+                   },
+                   {
+                       "id":  "voxel-env-02-deep-emerald-forest",
+                       "file":  "02-deep-emerald-forest.png",
+                       "sha256":  "74c88b5042d14d51d04eac5af58d956ee004d5f3a60a4120dae7c176147ecd40"
+                   },
+                   {
+                       "id":  "voxel-env-03-autumn-woodland-bridge",
+                       "file":  "03-autumn-woodland-bridge.png",
+                       "sha256":  "da0213d0550631aca1dce3ced0a9f0cafcec45a31598b2a1024f9291d900d24c"
+                   },
+                   {
+                       "id":  "voxel-env-04-snowy-evergreen-day",
+                       "file":  "04-snowy-evergreen-day.png",
+                       "sha256":  "22b189944f44e94bdb5fef1158315f5d88c132e712f9771318e29781ece8ed4f"
+                   },
+                   {
+                       "id":  "voxel-env-05-moonlit-winter-forest",
+                       "file":  "05-moonlit-winter-forest.png",
+                       "sha256":  "253ea894286e714d5fd189608c21433eaa24f5c276729301706ff6fbe238df05"
+                   },
+                   {
+                       "id":  "voxel-env-06-purple-enchanted-forest",
+                       "file":  "06-purple-enchanted-forest.png",
+                       "sha256":  "d6e61570f59a695fdc5a1fa64c040924f691e163b4fddf66535a1c80784409ba"
+                   },
+                   {
+                       "id":  "voxel-env-07-lavender-lantern-forest",
+                       "file":  "07-lavender-lantern-forest.png",
+                       "sha256":  "4127d23738e46ff8978dcc1398de0924cdf9c3c44876852a324594d480fd9616"
+                   },
+                   {
+                       "id":  "voxel-env-08-infernal-portal",
+                       "file":  "08-infernal-portal.png",
+                       "sha256":  "8ea76ee0aa9c0ce040310fe6ac744e9dad844f3883c6c6317388e51a23aa2f86"
+                   },
+                   {
+                       "id":  "voxel-env-09-teal-arch-waterfall",
+                       "file":  "09-teal-arch-waterfall.png",
+                       "sha256":  "6158c2b00e2c4ab41957951d6de66a2992e64d7d6d1df96ba137df428f75dbcd"
+                   }
+               ],
+    "sounds":  [
+                   {
+                       "id":  "sounds_editor_click_brick",
+                       "file":  "editor/click_brick.mp3",
+                       "sha256":  "2af7e83b752fa57461e9d266cd56f1c478f6f1c1f52c40de0ed4f29b83c7f2ab"
+                   },
+                   {
+                       "id":  "sounds_editor_dig_sand",
+                       "file":  "editor/dig_sand.mp3",
+                       "sha256":  "558569d2949bd70541aac276c5b9b780a33bef561b925b2cd0657011c29502e3"
+                   },
+                   {
+                       "id":  "sounds_editor_hover_beach",
+                       "file":  "editor/hover_beach.mp3",
+                       "sha256":  "378758c06f8a38021072f19d385cf328bb517cbce7e6fd3b83dab4e4daad970d"
+                   },
+                   {
+                       "id":  "sounds_editor_hover_dirt",
+                       "file":  "editor/hover_dirt.mp3",
+                       "sha256":  "de4940eaa880c8d88dc4e2820b066350a9962ce24e9cd518877dd1b0aea0205e"
+                   },
+                   {
+                       "id":  "sounds_editor_hover_sand",
+                       "file":  "editor/hover_sand.mp3",
+                       "sha256":  "236612cb4e543c5d1b72cebea8400dc450dc6298265c9f0d88557bdb50baa005"
+                   },
+                   {
+                       "id":  "sounds_editor_hover_stone",
+                       "file":  "editor/hover_stone.mp3",
+                       "sha256":  "2dfaf3d69d59d55ff97c6b63c1c63c8c32eadd1739366bbb7633a10f9f40056e"
+                   },
+                   {
+                       "id":  "sounds_editor_hover_water",
+                       "file":  "editor/hover_water.mp3",
+                       "sha256":  "94ebb4f6ed62bc5c615d0600cff679be9891a8d16ea029688e52bc71a6db4a74"
+                   },
+                   {
+                       "id":  "sounds_editor_hover_waterfall",
+                       "file":  "editor/hover_waterfall.mp3",
+                       "sha256":  "504ef8950c6f3b5c036c175ef71b0543bd55bcae1ddf761e3066bfa69df96a7b"
+                   },
+                   {
+                       "id":  "sounds_editor_place_character",
+                       "file":  "editor/place_character.mp3",
+                       "sha256":  "4fd527d163cbb492af6287bc6ee0eb54478dc40085460b68b91ad652b3305cf5"
+                   },
+                   {
+                       "id":  "sounds_editor_place_stone",
+                       "file":  "editor/place_stone.mp3",
+                       "sha256":  "002df5de26a41be977ddc4ddb2cde3b2cb17e551be17207b30e08be1e81d4f08"
+                   },
+                   {
+                       "id":  "sounds_editor_place_water",
+                       "file":  "editor/place_water.mp3",
+                       "sha256":  "4c17fbada1c5c3d33cebe6e5cad81f46570010a69f3ee4b685e886d14edb49b7"
+                   },
+                   {
+                       "id":  "sounds_editor_stack_create",
+                       "file":  "editor/stack_create.mp3",
+                       "sha256":  "7a7a8a7115381c64510c8db7ccd8c336e91249097fcf789d215dd82e5184eb8b"
+                   },
+                   {
+                       "id":  "sounds_editor_stack_delete",
+                       "file":  "editor/stack_delete.mp3",
+                       "sha256":  "8f0d27dc74380ed471f81d866784abf9581d2906cf70f3266ea361517afef275"
+                   },
+                   {
+                       "id":  "sounds_editor_startup_soft",
+                       "file":  "editor/startup_soft.mp3",
+                       "sha256":  "44d88f72030f2ace0a8733bcd8b437e6b627877eec4a0d371aca19e63c3e5371"
+                   },
+                   {
+                       "id":  "sounds_editor_tile_delete",
+                       "file":  "editor/tile_delete.mp3",
+                       "sha256":  "a316e7dc4f886ba9d922c34368d29474ba297c7769ab7eacaca9994cf007fb5b"
+                   },
+                   {
+                       "id":  "sounds_editor_token_chime",
+                       "file":  "editor/token_chime.mp3",
+                       "sha256":  "c66c5ac5eb4a849b3e2b7e5866c5a476575469e16aa1f1bc579bbe16f088d406"
+                   },
+                   {
+                       "id":  "sounds_ui_click_bing",
+                       "file":  "ui/click_bing.mp3",
+                       "sha256":  "ec4f0a70f696060679f7ae228473020b3f59771d0bebfb5fa5d7eae06bc25c23"
+                   },
+                   {
+                       "id":  "sounds_ui_click_electric",
+                       "file":  "ui/click_electric.mp3",
+                       "sha256":  "3ab06b76690800dee2c80b15f58583458d2973606dea0bdcbdae3806e99cb326"
+                   },
+                   {
+                       "id":  "sounds_ui_click_heaviest",
+                       "file":  "ui/click_heaviest.mp3",
+                       "sha256":  "9d015cfd76d785471b2d2eb7e2ad2fbd3054011b384a61b349f623fd04e2c1d2"
+                   },
+                   {
+                       "id":  "sounds_ui_click_heavy",
+                       "file":  "ui/click_heavy.mp3",
+                       "sha256":  "4322d19c2fc45241990c997bf8c3819e2ae77efaf40440ecc9b461d02b524322"
+                   },
+                   {
+                       "id":  "sounds_ui_click_pop",
+                       "file":  "ui/click_pop.mp3",
+                       "sha256":  "41b0844dac2d3694b9072ac66a16c3af63e1a81ddac204cdb3a337c9f8a39ba7"
+                   },
+                   {
+                       "id":  "sounds_ui_error_soft",
+                       "file":  "ui/error_soft.mp3",
+                       "sha256":  "85ed59401ea579e44fe2fcb2db39503b077d06e9142cce0d9bda765ed957c808"
+                   },
+                   {
+                       "id":  "sounds_ui_select_quick",
+                       "file":  "ui/select_quick.mp3",
+                       "sha256":  "1917edcb943af4110a51eb5912d0eb3634a2ca1fb3800c128d996cf4ac7e359c"
+                   },
+                   {
+                       "id":  "sounds_ui_switch_crisp",
+                       "file":  "ui/switch_crisp.mp3",
+                       "sha256":  "576049796aa1f417d47e17662163f96ad92045ba2b48cf9e005a57dbed0b3fcd"
+                   }
+               ]
+}

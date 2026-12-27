@@ -10,6 +10,7 @@ namespace KingdomStackServer.CreatorMedia;
 // Every limit is checked from the header before anything is decoded, the decode is into a buffer of exactly the
 // checked size, and anything Skia can't decode completely is refused. The original is never kept: the master is a
 // lossless WebP re-encode (orientation applied, sRGB, alpha kept, metadata gone), scaled down to a 4096 long side.
+// Before decoding, CreatorMetadata rebuilds the container from an allowlist, so Skia never sees XML or XMP.
 
 internal static class CreatorImages
 {
@@ -21,6 +22,8 @@ internal static class CreatorImages
 
     private static readonly SKSamplingOptions Sampling = new(SKFilterMode.Linear, SKMipmapMode.Linear);
 
+    /// <summary>For the checks: sees exactly the bytes handed to Skia for each upload.</summary>
+    internal static Action<byte[]>? BeforeDecode { get; set; }
     internal static (string Kind, bool Animated) Sniff(byte[] b) => CreatorChecks.Sniff(b);
     internal static (string Kind, int W, int H, UploadProblem? Problem) Check(byte[] bytes) => CreatorChecks.Check(bytes);
 
@@ -36,6 +39,11 @@ internal static class CreatorImages
     {
         var (kind, w, h, problem) = Check(bytes);
         if (problem is not null) return (null, problem);
+        // Only allowlisted container parts reach Skia: no XML/XMP (libexpat advisories), nothing after the image (CreatorMetadata).
+        var (clean, unsafeParts) = CreatorMetadata.Strip(bytes, kind);
+        if (clean is null) return (null, unsafeParts);
+        BeforeDecode?.Invoke(clean);
+        bytes = clean;
         if (!Slots.Wait(SlotWait)) return (null, Busy);
         try
         {

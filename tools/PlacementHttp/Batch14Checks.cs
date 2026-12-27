@@ -25,7 +25,7 @@ internal static class Batch14Checks
     private static void Pass(string text) => Console.WriteLine($"PASS batch14 {++passed}: {text}");
     private static void Require(bool ok, string text) { if (!ok) throw new InvalidDataException("FAIL batch14: " + text); }
 
-    private static string FixtureDir
+    internal static string FixtureDir
     {
         get
         {

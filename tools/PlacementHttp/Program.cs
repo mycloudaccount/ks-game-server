@@ -62,7 +62,23 @@ if (args is ["--curated-release", "--bucket", var releaseBucket, ..] && args.Len
     Console.WriteLine($"catalog SHA-256 (CuratedMedia:CatalogSha256): {KingdomStackServer.Api.Publishing.PublishedAssets.Sha256Hex(File.ReadAllBytes(Path.Combine(Batch11Checks.Dir, "curated-media-v1.json")))}");
     Environment.ExitCode = report.Problems.Count == 0 ? 0 : 1;
     return;
-}if (args is ["--deploy-prep"])
+}if (args is ["--cutover-checks"])
+{
+    await CutoverRunnerChecks.Run();
+    return;
+}
+// #155 dev cutover (reviewed and approved runs only, operator credentials; never run by the suites).
+if (args is ["--cutover", _, ..])
+{
+    Environment.ExitCode = await CutoverAws.RunAsync(args);
+    return;
+}
+if (args is ["--codec-safety"])
+{
+    CodecSafetyChecks.Run();
+    return;
+}
+if (args is ["--deploy-prep"])
 {
     await DeployPrepChecks.Run();
     return;

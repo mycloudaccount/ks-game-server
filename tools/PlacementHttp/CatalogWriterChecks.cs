@@ -622,5 +622,6 @@ internal static class CatalogWriterChecks
         internal int Calls(bool gamesOnly) => State.Reads.Count(r => !gamesOnly || r == "fake-games") + Writes.Count;
         internal int WritesIn(string bucket) => State.Writes.Count(w => w.Bucket == bucket);
         internal int ReadsIn(string bucket) => State.Reads.Count(r => r == bucket);
+        internal int Deletes => State.Writes.Count(w => w.Op == "delete");
     }
 }

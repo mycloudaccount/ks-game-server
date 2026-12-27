@@ -7,7 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 
-namespace KingdomStackServer.CreatorMedia;
+namespace KingdomStackServer.Api.Publishing.Creator;
 
 // #155 batch 12: the creator image library routes (Hazel's binding decision on #153, 8110160367). Signed in; the
 // owner is always the session's account, never a path or body field; another owner's id answers 404 exactly like a

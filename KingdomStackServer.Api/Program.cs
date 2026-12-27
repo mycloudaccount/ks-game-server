@@ -77,6 +77,8 @@ else
 builder.Services.AddSingleton<AzureBlobProxyService>();
 builder.AddNakamaSessions();
 builder.AddWorlds();
+// #155 creator image library: off unless CreatorLibrary:Enabled (registers nothing by default).
+KingdomStackServer.Api.Publishing.Creator.CreatorComposition.AddCreatorLibrary(builder);
 builder.Services.AddControllers(options =>
 {
     options.Filters.Add<AssetFileResultFilter>();

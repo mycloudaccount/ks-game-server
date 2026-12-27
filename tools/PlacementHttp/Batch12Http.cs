@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using KingdomStackServer.Api.Publishing;
 using KingdomStackServer.Api.Storage;
+using KingdomStackServer.Api.Publishing.Creator;
 using KingdomStackServer.CreatorMedia;
 using SkiaSharp;
 using ApiHost = CatalogWriterChecks.ApiHost;
@@ -364,7 +365,7 @@ internal static partial class Batch12Checks
         var worlds = new List<SavedWorld>();
         var scan = (Func<Task<IReadOnlyList<SavedWorld>>>)(() => Task.FromResult<IReadOnlyList<SavedWorld>>([.. worlds]));
         var options = new CreatorLibraryOptions { ReservationLease = TimeSpan.FromMilliseconds(400), DeleteLease = TimeSpan.FromMilliseconds(400) };
-        CreatorLibrary Make() => new(store, (_, _) => scan(), (_, _, _) => [], options);
+        CreatorLibrary Make() => new(store, (_, _) => scan(), (_, _, _) => [], options) { Pipeline = new SkiaCreatorPipeline() };
         const string owner = "lease-owner";
         var first = Make();
         var (x, _, _) = await first.UploadAsync(owner, Tiny(1), "image/png", "X", "x", default);

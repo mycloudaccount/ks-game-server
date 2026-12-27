@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using KingdomStackServer.Api.Publishing;
+using KingdomStackServer.Api.Publishing.Creator;
 using KingdomStackServer.CreatorMedia;
 using SkiaSharp;
 // #155 batch 12 (part 1): the creator image pipeline, before any route or store. Synthetic uploads made by

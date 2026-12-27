@@ -5,7 +5,7 @@ using System.Threading.Channels;
 using KingdomStackServer.Api.Publishing;
 using KingdomStackServer.Api.Storage;
 
-namespace KingdomStackServer.CreatorMedia;
+namespace KingdomStackServer.Api.Publishing.Creator;
 
 // #155 batch 13: the production-shaped creator upload, run locally (Hazel's #69 review of 39cacbf;
 // docs/proposals/creator-media-deployment.md). The API never carries picture bytes: an upload is asked for (its
@@ -32,8 +32,37 @@ internal sealed record SweepReport(int Expired, int QuarantineDeleted, int Orpha
 /// type and expiry, on its own origin; and the bucket's object-created notification, as a queue the worker reads.
 /// The signing secret lives only in memory and is never written to a URL, a response or a log.
 /// </summary>
-internal sealed class CreatorStorage(string origin)
+/// <summary>
+/// Signs the two kinds of private-storage access: a PUT of exactly one upload's bytes into quarantine, and a GET of one
+/// stored object. Local: CreatorStorage. AWS: S3CreatorSigner (pre-signed S3 URLs, no network).
+/// </summary>
+internal interface ICreatorSigner
 {
+    /// <summary>The URL and the headers the browser must send with it (all of them signed).</summary>
+    (string Url, IReadOnlyDictionary<string, string> Headers) SignPut(string key, long length, string sha256, string type, DateTimeOffset expires);
+    string SignGet(string key, long length, string sha256, string type, DateTimeOffset expires);
+}
+
+/// <summary>
+/// The worker's queue: upload events (re-queued by the sweep) and render jobs. Local: CreatorStorage's channels. AWS: a
+/// job object in the quarantine bucket, which the bucket's notification delivers to the worker's SQS queue.
+/// </summary>
+internal interface ICreatorQueue
+{
+    ValueTask EnqueueUploadAsync(string objectKey, CancellationToken ct);
+    ValueTask EnqueueVariantAsync(string folder, string imageId, string key, CancellationToken ct);
+    /// <summary>Work queued and not yet taken, where it can be known cheaply (0 when only the cloud queue knows).</summary>
+    int Backlog { get; }
+}
+
+internal sealed class CreatorStorage(string origin) : ICreatorSigner, ICreatorQueue
+{
+    public (string Url, IReadOnlyDictionary<string, string> Headers) SignPut(string key, long length, string sha256, string type, DateTimeOffset expires) =>
+        (Sign("PUT", key, length, sha256, type, expires), new Dictionary<string, string> { ["Content-Type"] = type, ["x-amz-checksum-sha256"] = Convert.ToBase64String(Convert.FromHexString(sha256)) });
+    public string SignGet(string key, long length, string sha256, string type, DateTimeOffset expires) => Sign("GET", key, length, sha256, type, expires);
+    public ValueTask EnqueueUploadAsync(string objectKey, CancellationToken ct) => ObjectCreated.Writer.WriteAsync(objectKey, ct);
+    public ValueTask EnqueueVariantAsync(string folder, string imageId, string key, CancellationToken ct) => VariantJobs.Writer.WriteAsync((folder, imageId, key), ct);
+    public int Backlog => ObjectCreated.Reader.Count + VariantJobs.Reader.Count;
     private readonly byte[] secret = RandomNumberGenerator.GetBytes(32);
     internal string Origin { get; } = origin.TrimEnd('/');
     internal string Authority => new Uri(Origin).Authority;
@@ -78,8 +107,23 @@ internal sealed partial class CreatorLibrary
 {
     private static readonly System.Text.RegularExpressions.Regex UploadIdPattern = new("^up-[a-z0-9]{20}\\z");
 
-    /// <summary>The bucket stand-in, for the production-shaped transport. Null in the inline composition.</summary>
-    internal CreatorStorage? Storage { get; init; }
+    private CreatorStorage? storage;
+
+    /// <summary>The local bucket stand-in (signer and queue at once). Null in the inline composition.</summary>
+    internal CreatorStorage? Storage
+    {
+        get => storage;
+        init { storage = value; Signer ??= value; Queue ??= value; }
+    }
+
+    /// <summary>Signs private-storage access (production-shaped transport).</summary>
+    internal ICreatorSigner? Signer { get; init; }
+
+    /// <summary>The worker's queue (production-shaped transport).</summary>
+    internal ICreatorQueue? Queue { get; init; }
+
+    /// <summary>The decoder. Null in the API host (it never decodes); the worker and the local inline hosts have one.</summary>
+    internal ICreatorPipeline? Pipeline { get; init; }
 
     private static string QuarantineKey(string ownerHash, string uploadId) => $"quarantine/{ownerHash}/{uploadId}";
 
@@ -88,9 +132,11 @@ internal sealed partial class CreatorLibrary
     private UploadStatusDto Status(PendingUpload u, LibraryIndex index) =>
         new(u.UploadId, u.Status, u.ExpiresAt, u.Status == "ready" ? index.Images.FirstOrDefault(i => i.Id == u.ImageId) is { } r ? Dto(r) : null : null, u.Code, u.Message);
 
-    private BeginUploadDto Target(string owner, PendingUpload u) => new(u.UploadId, u.Status, u.ExpiresAt, new UploadTargetDto("PUT",
-        Storage!.Sign("PUT", QuarantineKey(OwnerHash(owner), u.UploadId), u.Bytes, u.Sha256, u.Type, u.ExpiresAt),
-        new Dictionary<string, string> { ["Content-Type"] = u.Type, ["x-amz-checksum-sha256"] = Convert.ToBase64String(Convert.FromHexString(u.Sha256)) }, u.ExpiresAt));
+    private BeginUploadDto Target(string owner, PendingUpload u)
+    {
+        var (url, headers) = Signer!.SignPut(QuarantineKey(OwnerHash(owner), u.UploadId), u.Bytes, u.Sha256, u.Type, u.ExpiresAt);
+        return new(u.UploadId, u.Status, u.ExpiresAt, new UploadTargetDto("PUT", url, headers, u.ExpiresAt));
+    }
 
     /// <summary>
     /// What a replay answers: a fresh signature (bounded by the upload's own lifetime) only while it still waits for its
@@ -105,7 +151,7 @@ internal sealed partial class CreatorLibrary
     };
 
     /// <summary>Queued storage events and render jobs: the worker's backlog.</summary>
-    private int Backlog => Storage is null ? 0 : Storage.ObjectCreated.Reader.Count + Storage.VariantJobs.Reader.Count;
+    private int Backlog => Queue?.Backlog ?? 0;
 
     private LibraryError BacklogFull => new("busy", 503, "Pictures are waiting to be processed right now. Try again in a moment.");
 
@@ -116,7 +162,7 @@ internal sealed partial class CreatorLibrary
     /// </summary>
     internal async Task<(BeginUploadDto? Upload, bool Replayed, LibraryError? Error)> BeginUploadAsync(string owner, string? name, string? contentType, long bytes, string? sha256, string? key, CancellationToken ct)
     {
-        if (Storage is null) return (null, false, new("unavailable", 503, "Uploads aren't available in this composition."));
+        if (Signer is null) return (null, false, new("unavailable", 503, "Uploads aren't available in this composition."));
         if (string.IsNullOrEmpty(key)) return (null, false, new("precondition-required", 428, "Send an Idempotency-Key with each upload."));
         if (!KeyPattern.IsMatch(key)) return (null, false, new("invalid", 422, "The Idempotency-Key isn't valid."));
         var type = contentType?.Trim().ToLowerInvariant();
@@ -202,6 +248,7 @@ internal sealed partial class CreatorLibrary
     /// </summary>
     internal async Task<string> ProcessUploadAsync(string objectKey, CancellationToken ct)
     {
+        if (Pipeline is null) return "ignored: this composition doesn't process uploads";
         var parts = objectKey.Split('/');
         if (parts.Length != 3 || parts[0] != "quarantine" || parts[1].Length != 32 || !UploadIdPattern.IsMatch(parts[2])) return "ignored: not an upload key";
         var (ownerHash, uploadId) = (parts[1], parts[2]);
@@ -245,8 +292,8 @@ internal sealed partial class CreatorLibrary
             outcome = await FinishAsync(folder, uploadId, attempt, null, ("integrity", "The uploaded file isn't the one that was declared (its length or SHA-256 differs)."));
         else
         {
-            var (normalized, problem) = await Task.Run(() => CreatorImages.Normalize(bytes), ct);
-            var (kind, _) = CreatorImages.Sniff(bytes);
+            var (normalized, problem) = await Task.Run(() => Pipeline!.Normalize(bytes), ct);
+            var (kind, _) = CreatorChecks.Sniff(bytes);
             if (normalized is null) outcome = await FinishAsync(folder, uploadId, attempt, null, (problem!.Code, problem.Message));
             else if ("image/" + kind != taken.Type) outcome = await FinishAsync(folder, uploadId, attempt, null, ("unsupported", $"The file is a {kind.ToUpperInvariant()} picture, but it was declared as {taken.Type}."));
             else
@@ -341,7 +388,7 @@ internal sealed partial class CreatorLibrary
                 queue = true;
                 return (true, (new PreparedVariantDto(key, "processing", null, r.Revision), 202, null));
             }, ct);
-            if (queue && result.Item1 is { } pending) await Storage!.VariantJobs.Writer.WriteAsync((Folder(owner), id, pending.Key), ct);
+            if (queue && result.Item1 is { } pending) await Queue!.EnqueueVariantAsync(Folder(owner), id, pending.Key, ct);
             return result;
         }
         catch (LibraryBusy) { return (null, 503, Busy); }
@@ -350,6 +397,7 @@ internal sealed partial class CreatorLibrary
     /// <summary>The worker, for one variant job: renders from the verified master and commits it, or records why not.</summary>
     internal async Task<string> ProcessVariantAsync(string folder, string id, string key, CancellationToken ct)
     {
+        if (Pipeline is null) return "ignored: this composition doesn't render";
         var (index, _) = await LoadFolderAsync(folder, ct);
         if (index.Images.FirstOrDefault(i => i.Id == id) is not { } record || !record.PendingVariants.TryGetValue(key, out var pending)) return "ignored: nothing pending";
         var masterBlob = await store.DownloadAsync($"{folder}/{id}/master.webp", ct);
@@ -359,7 +407,7 @@ internal sealed partial class CreatorLibrary
         if (master is null || PublishedAssets.Sha256Hex(master) != record.ContentHash) failure = new("integrity", 503, "This picture's stored copy is damaged.");
         else
         {
-            var (variant, problem) = await Task.Run(() => CreatorImages.Variant(master, record.ContentHash, pending.Fit, pending.FocusX, pending.FocusY), ct);
+            var (variant, problem) = await Task.Run(() => Pipeline!.Variant(master, record.ContentHash, pending.Fit, pending.FocusX, pending.FocusY), ct);
             if (variant is null) failure = Map(problem!);
             else if (variant.Bytes.Length > MaxVariantBytes) failure = new("variant-too-large", 422, $"This framing makes a {Mb(variant.Bytes.Length)} picture; the most a story screen can use is {Mb(MaxVariantBytes)}.");
             else
@@ -395,7 +443,7 @@ internal sealed partial class CreatorLibrary
     /// <summary>A short-lived signed GET for the owner's own private bytes: exact object, length, SHA-256 and type.</summary>
     internal async Task<(LinkDto? Link, LibraryError? Error)> LinkAsync(string owner, string id, string kind, string? key, CancellationToken ct)
     {
-        if (Storage is null) return (null, new("unavailable", 503, "Links aren't available in this composition."));
+        if (Signer is null) return (null, new("unavailable", 503, "Links aren't available in this composition."));
         if (!IdPattern.IsMatch(id)) return (null, NotFound);
         var (index, _) = await LoadAsync(owner, ct);
         if (index.Images.FirstOrDefault(i => i.Id == id) is not { } r) return (null, NotFound);
@@ -407,7 +455,7 @@ internal sealed partial class CreatorLibrary
         };
         if (path.Length == 0) return (null, NotFound);
         var expires = DateTimeOffset.UtcNow + limits.LinkTtl;
-        return (new LinkDto(Storage.Sign("GET", path, bytes, hash, "image/webp", expires), expires, bytes, hash, "image/webp"), null);
+        return (new LinkDto(Signer.SignGet(path, bytes, hash, "image/webp", expires), expires, bytes, hash, "image/webp"), null);
     }
 
     /// <summary>
@@ -475,7 +523,7 @@ internal sealed partial class CreatorLibrary
         // A lost storage event (the bytes are there, nothing woke the worker) or a lost lease (a worker that stopped
         // mid-way): queue the event again. Processing is idempotent, so an extra event is harmless.
         var requeued = 0;
-        if (Storage is not null)
+        if (Queue is not null)
         {
             var (latest, _) = await LoadFolderAsync(folder, ct);
             var now = DateTimeOffset.UtcNow;
@@ -483,7 +531,7 @@ internal sealed partial class CreatorLibrary
             {
                 var key = QuarantineKey(ownerHash, u.UploadId);
                 if (await store.GetPropertiesAsync(key, ct) is null) continue;
-                await Storage.ObjectCreated.Writer.WriteAsync(key, ct);
+                await Queue.EnqueueUploadAsync(key, ct);
                 requeued++;
             }
         }

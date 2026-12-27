@@ -4,7 +4,7 @@ using System.Text.Json;
 using KingdomStackServer.Api.Publishing;
 using KingdomStackServer.Api.Storage;
 
-namespace KingdomStackServer.CreatorMedia;
+namespace KingdomStackServer.Api.Publishing.Creator;
 
 // #155 batch 12: each account's private creator image library, behind IBlobStore. One index per owner holds every
 // record, the owner's replayable upload requests and the save reservations; it changes only by a conditional write
@@ -245,6 +245,7 @@ internal sealed partial class CreatorLibrary(
     /// </summary>
     internal async Task<(CreatorImageDto? Image, bool Replayed, LibraryError? Error)> UploadAsync(string owner, byte[] body, string? contentType, string? name, string? key, CancellationToken ct)
     {
+        if (Pipeline is null) return (null, false, new("unavailable", 503, "Uploads go through the production transport here."));
         if (string.IsNullOrEmpty(key)) return (null, false, new("precondition-required", 428, "Send an Idempotency-Key with each upload."));
         if (!KeyPattern.IsMatch(key)) return (null, false, new("invalid", 422, "The Idempotency-Key isn't valid."));
         var type = contentType?.Split(';')[0].Trim().ToLowerInvariant();
@@ -255,9 +256,9 @@ internal sealed partial class CreatorLibrary(
         if (Replay(current, key, digest) is { } early) return early;
         if (Held(current, DateTimeOffset.UtcNow) >= limits.MaxImages)
             return (null, false, new("quota", 409, $"You already have {current.Images.Count} images, the most allowed. Delete one first."));
-        var (normalized, problem) = await Task.Run(() => CreatorImages.Normalize(body), ct);
+        var (normalized, problem) = await Task.Run(() => Pipeline!.Normalize(body), ct);
         if (normalized is null) return (null, false, Map(problem!));
-        var (kind, _) = CreatorImages.Sniff(body);
+        var (kind, _) = CreatorChecks.Sniff(body);
         if ("image/" + kind != type) return (null, false, new("unsupported", 415, $"The file is a {kind.ToUpperInvariant()} picture, but it was sent as {type}."));
         ct.ThrowIfCancellationRequested();
         var id = NewId();
@@ -362,9 +363,10 @@ internal sealed partial class CreatorLibrary(
         if (record.Variants.TryGetValue(key, out var existing)) return (new PreparedVariantDto(key, "ready", existing, record.Revision), null);
         if (record.Variants.Count >= limits.MaxVariants)
             return (null, new("variant-limit", 409, $"This picture already has {record.Variants.Count} framings, the most allowed. Reuse one of them."));
+        if (Pipeline is null) return (null, new("unavailable", 503, "Framings are prepared by the worker here."));
         var (master, readError) = await ReadAsync(owner, id, "master", null, ct);
         if (master is null) return (null, readError);
-        var (rendered, problem) = await Task.Run(() => CreatorImages.Variant(master, record.ContentHash, fit, focusX, focusY), ct);
+        var (rendered, problem) = await Task.Run(() => Pipeline!.Variant(master, record.ContentHash, fit, focusX, focusY), ct);
         if (rendered is null) return (null, Map(problem!));
         if (rendered.Bytes.Length > MaxVariantBytes)
             return (null, new("variant-too-large", 422, $"This framing makes a {Mb(rendered.Bytes.Length)} picture; the most a story screen can use is {Mb(MaxVariantBytes)}."));

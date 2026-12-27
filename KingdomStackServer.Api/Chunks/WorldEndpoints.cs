@@ -39,13 +39,13 @@ public static class WorldEndpoints
         builder.Services.AddDataProtection(); // Player memory bindings use the configured key ring.
     }
 
-    /// <summary>Maps the public routes and returns the signed-in routes, so the caller can require sign-in on them.</summary>
     /// <summary>The saved world's creator pictures, read before a publish or preview (#155 batch 13).</summary>
     private static async Task<object?> PreloadCreatorPictures(HttpContext context, ICreatorPictures creator, string owner, string gameId, CancellationToken ct)
     {
         var saved = await context.RequestServices.GetRequiredService<AzureBlobProxyService>().GetUserGameJsonAsync(owner, gameId, ct);
         return (saved?.Document ?? saved?.Game) is { } save ? await creator.PreloadAsync(owner, save, ct) : null;
     }
+    /// <summary>Maps the public routes and returns the signed-in routes, so the caller can require sign-in on them.</summary>
     public static RouteGroupBuilder MapWorldEndpoints(this WebApplication app)
     {
         app.MapGet("/api/worlds", async (HttpContext context, WorldRegistry registry, CancellationToken cancellationToken) =>

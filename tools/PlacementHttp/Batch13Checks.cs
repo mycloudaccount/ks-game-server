@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using KingdomStackServer.Api.Publishing;
 using KingdomStackServer.Api.Storage;
+using KingdomStackServer.Api.Publishing.Creator;
 using KingdomStackServer.CreatorMedia;
 using Microsoft.Extensions.DependencyInjection;
 using ApiHost = CatalogWriterChecks.ApiHost;
@@ -325,7 +326,7 @@ internal static class Batch13Checks
         var storage = new CreatorStorage("http://storage.local");
         Storages.Add(storage);
         var library = new CreatorLibrary(store, (_, _) => Task.FromResult<IReadOnlyList<SavedWorld>>([]), (_, _, _) => [],
-            new CreatorLibraryOptions { Transport = CreatorTransport.Async, UploadTtl = TimeSpan.FromMilliseconds(600), FinishedKept = TimeSpan.FromMilliseconds(1) }) { Storage = storage };
+            new CreatorLibraryOptions { Transport = CreatorTransport.Async, UploadTtl = TimeSpan.FromMilliseconds(600), FinishedKept = TimeSpan.FromMilliseconds(1) }) { Storage = storage, Pipeline = new SkiaCreatorPipeline() };
         const string owner = "sweep-owner";
         var hash = CreatorLibrary.OwnerHash(owner);
         static string KeyOf(BeginUploadDto u) => Uri.UnescapeDataString(new Uri(u.Target.Url).AbsolutePath["/_storage/".Length..]);
@@ -530,7 +531,7 @@ internal static class Batch13Checks
         var store = new S3BlobStore(s3.Client, "direct-lib", null);
         var storage = new CreatorStorage("http://storage.local");
         Storages.Add(storage);
-        return (new CreatorLibrary(store, (_, _) => Task.FromResult<IReadOnlyList<SavedWorld>>([]), (_, _, _) => [], options) { Storage = storage }, storage, store);
+        return (new CreatorLibrary(store, (_, _) => Task.FromResult<IReadOnlyList<SavedWorld>>([]), (_, _, _) => [], options) { Storage = storage, Pipeline = new SkiaCreatorPipeline() }, storage, store);
     }
 
     private static string KeyOf(BeginUploadDto u) => Uri.UnescapeDataString(new Uri(u.Target!.Url).AbsolutePath["/_storage/".Length..]);

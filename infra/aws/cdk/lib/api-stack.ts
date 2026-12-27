@@ -8,6 +8,7 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import { Construct } from "constructs";
+import { CreatorMedia } from "./creator-media.js";
 
 export interface KingdomStackApiStackProps extends cdk.StackProps {
   /** "dev" or "prod"; used in SSM parameter paths. */
@@ -27,6 +28,12 @@ export interface KingdomStackApiStackProps extends cdk.StackProps {
    * Attaching it is safe before DNS points here; visitors only arrive once DNS is switched.
    */
   customDomain?: { name: string; certificateArn: string };
+  /**
+   * #155 creator image library (prepared offline; no stage sets it in bin/app.ts). When set, the stack adds the
+   * private media bucket, the worker queue and DLQ, the worker and sweep functions, least-privilege grants, and the
+   * /assets/* behavior to the API. The API's CreatorLibrary__Enabled stays "false" until a reviewed activation.
+   */
+  creatorMedia?: { workerCodePath: string; studioOrigins: string[]; workerMemoryMb?: number; workerConcurrency?: number };
 }
 
 /**
@@ -171,6 +178,10 @@ function handler(event) {
       customHeaders: { "X-Ks-Origin-Verify": originSecret },
     });
 
+    const creatorMedia = props.creatorMedia
+      ? new CreatorMedia(this, "CreatorMedia", { stage: props.stage, api: fn, ...props.creatorMedia })
+      : undefined;
+
     const distribution = new cloudfront.Distribution(this, "Site", {
       comment: `Kingdom Stack ${props.stage}`,
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
@@ -212,6 +223,18 @@ function handler(event) {
           allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
           cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
         },
+        // Published worlds' pictures and sounds (#155): verified on every read by the API, never cached (no-store).
+        ...(creatorMedia
+          ? {
+              "/assets/*": {
+                origin: apiOrigin,
+                viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+                cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+                originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+              },
+            }
+          : {}),
         "/api/*": {
           origin: apiOrigin,
           viewerProtocolPolicy:

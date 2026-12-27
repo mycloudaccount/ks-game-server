@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    #155 batch 14: the creator media worker as an AWS Lambda function (prepared offline; nothing deployed). It reads
+    the media bucket's notifications from SQS and runs the same CreatorLibrary worker code the local hosts prove, with
+    the Skia pipeline. Not in KingdomStackServer.slnx and not built by api.yml: the API package never carries Skia.
+    Publish: dotnet publish KingdomStackServer.CreatorWorker -c Release -r linux-arm64 (self-contained false)
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
+    <AWSProjectType>Lambda</AWSProjectType>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <!-- The API is a web executable: its own deps/runtimeconfig files appear twice; the worker uses neither. -->
+    <ErrorOnDuplicatePublishOutputFiles>false</ErrorOnDuplicatePublishOutputFiles>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../KingdomStackServer.Api/KingdomStackServer.Api.csproj" />
+    <ProjectReference Include="../KingdomStackServer.CreatorMedia/KingdomStackServer.CreatorMedia.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Amazon.Lambda.Core" Version="3.4.0" />
+    <PackageReference Include="Amazon.Lambda.SQSEvents" Version="3.0.1" />
+    <PackageReference Include="Amazon.Lambda.Serialization.SystemTextJson" Version="3.0.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="PlacementHttp" />
+  </ItemGroup>
+</Project>

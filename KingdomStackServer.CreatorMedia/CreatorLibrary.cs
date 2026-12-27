@@ -22,7 +22,7 @@ internal sealed record CreatorImageDto(string Id, string Name, string Status, IR
 internal sealed record QuotaDto(int Count, int MaxCount, long Bytes, long MaxBytes);
 internal sealed record LibraryListDto(IReadOnlyList<CreatorImageDto> Images, QuotaDto Quota);
 /// <summary>A prepared framing, with the picture's revision after it (preparing one changes the revision).</summary>
-internal sealed record PreparedVariantDto(string Key, string Status, VariantDto Variant, string Revision);
+internal sealed record PreparedVariantDto(string Key, string Status, VariantDto? Variant, string Revision);
 internal sealed record DeletedDto(IReadOnlyList<string> KeptSnapshots);
 
 /// <summary>A refusal: the contract's code, the HTTP status and a message a creator can read.</summary>
@@ -33,7 +33,37 @@ internal sealed class LibraryIndex
     public List<ImageRecord> Images { get; set; } = [];
     public List<RequestRecord> Requests { get; set; } = [];
     public List<Reservation> Reservations { get; set; } = [];
+    /// <summary>Production-shaped uploads (batch 13): asked for, waiting for their bytes, being processed, or finished.</summary>
+    public List<PendingUpload> Uploads { get; set; } = [];
 }
+
+/// <summary>An upload the server agreed to take: its declared name, type, length and SHA-256, and what became of it.</summary>
+internal sealed class PendingUpload
+{
+    public string UploadId { get; set; } = "";
+    public string ImageId { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Type { get; set; } = "";
+    public long Bytes { get; set; }
+    public string Sha256 { get; set; } = "";
+    public string Key { get; set; } = "";
+    public string Digest { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
+    /// <summary>pending (waiting for its bytes), processing, ready or rejected.</summary>
+    public string Status { get; set; } = "pending";
+    public DateTimeOffset? ProcessingUntil { get; set; }
+    /// <summary>The processing attempt that holds the upload; only it may finish it. Never sent to a client.</summary>
+    public string? Attempt { get; set; }
+    public string? Code { get; set; }
+    public string? Message { get; set; }
+    public DateTimeOffset? FinishedAt { get; set; }
+    public bool Active(DateTimeOffset now) => Status is "pending" or "processing";
+}
+
+/// <summary>A framing asked for and not rendered yet (batch 13's asynchronous variants).</summary>
+internal sealed record PendingVariant(string Fit, double? FocusX, double? FocusY, DateTimeOffset RequestedAt);
+internal sealed record FailedVariant(string Code, int Status, string Message);
 
 internal sealed class ImageRecord
 {
@@ -46,6 +76,8 @@ internal sealed class ImageRecord
     public Dictionary<string, VariantDto> Variants { get; set; } = new(StringComparer.Ordinal);
     public DateTimeOffset CreatedAt { get; set; }
     public string Revision { get; set; } = "";
+    public Dictionary<string, PendingVariant> PendingVariants { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, FailedVariant> FailedVariants { get; set; } = new(StringComparer.Ordinal);
     public string? Deleting { get; set; }
     public DateTimeOffset? DeletingUntil { get; set; }
     public long StoredBytes => Master.Bytes + Thumbnail.Bytes + Variants.Values.Sum(v => v.Bytes);
@@ -65,12 +97,26 @@ internal sealed class CreatorLibraryOptions
     public TimeSpan DeleteLease { get; init; } = TimeSpan.FromSeconds(60);
     public int MaxRequests { get; init; } = 256;
     public TimeSpan RequestsKept { get; init; } = TimeSpan.FromHours(24);
+    /// <summary>Inline: the local synchronous upload (the regression proof). Async: production-shaped (batch 13).</summary>
+    public CreatorTransport Transport { get; init; } = CreatorTransport.Inline;
+    /// <summary>Refuse publish resolution that wasn't preloaded (never wait on storage inside the registry).</summary>
+    public bool RequirePreload { get; init; }
+    /// <summary>How long an asked-for upload may take to arrive and be processed.</summary>
+    public TimeSpan UploadTtl { get; init; } = TimeSpan.FromMinutes(15);
+    /// <summary>How long one processing attempt holds an upload before a retried event may take it over.</summary>
+    public TimeSpan ProcessingLease { get; init; } = TimeSpan.FromMinutes(2);
+    /// <summary>How long a signed link to private bytes lives.</summary>
+    public TimeSpan LinkTtl { get; init; } = TimeSpan.FromMinutes(5);
+    /// <summary>How long finished uploads stay readable by their status route.</summary>
+    public TimeSpan FinishedKept { get; init; } = TimeSpan.FromHours(24);
 }
+
+internal enum CreatorTransport { Inline, Async }
 
 /// <summary>A saved world of the owner: its id, its display name and its stored document.</summary>
 internal sealed record SavedWorld(string GameId, string Name, JsonElement Save);
 
-internal sealed class CreatorLibrary(
+internal sealed partial class CreatorLibrary(
     IBlobStore store,
     Func<string, CancellationToken, Task<IReadOnlyList<SavedWorld>>> savedWorlds,
     Func<string, IEnumerable<string>, string, IReadOnlyList<string>> versionsHolding,
@@ -87,8 +133,11 @@ internal sealed class CreatorLibrary(
 
     internal CreatorLibraryOptions Limits => limits;
 
-    private static string Folder(string owner) => "image-library/" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(owner)))[..32];
-    private static string IndexPath(string owner) => Folder(owner) + "/index.json";
+    // Every path is under the owner's folder, named by a hash of the owner (never the owner itself). The asynchronous
+    // worker only knows the folder (from the object key), so everything below also works from the folder alone.
+    internal static string OwnerHash(string owner) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(owner)))[..32];
+    private static string Folder(string owner) => FolderOf(OwnerHash(owner));
+    private static string FolderOf(string ownerHash) => "image-library/" + ownerHash;
     private static string MasterPath(string owner, string id) => $"{Folder(owner)}/{id}/master.webp";
     private static string ThumbnailPath(string owner, string id) => $"{Folder(owner)}/{id}/thumbnail.webp";
     private static string VariantPath(string owner, string id, string bytesHash) => $"{Folder(owner)}/{id}/variants/{bytesHash}.webp";
@@ -110,9 +159,11 @@ internal sealed class CreatorLibrary(
 
     private static string NewRevision() => Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
 
-    private async Task<(LibraryIndex Index, string? ETag)> LoadAsync(string owner, CancellationToken ct)
+    private Task<(LibraryIndex Index, string? ETag)> LoadAsync(string owner, CancellationToken ct) => LoadFolderAsync(Folder(owner), ct);
+
+    private async Task<(LibraryIndex Index, string? ETag)> LoadFolderAsync(string folder, CancellationToken ct)
     {
-        var blob = await store.DownloadAsync(IndexPath(owner), ct);
+        var blob = await store.DownloadAsync(folder + "/index.json", ct);
         if (blob is null) return (new LibraryIndex(), null);
         return (JsonSerializer.Deserialize<LibraryIndex>(blob.Content.ToArray(), Json) ?? throw new InvalidDataException("unreadable image library index"), blob.Properties.ETag);
     }
@@ -121,11 +172,14 @@ internal sealed class CreatorLibrary(
     /// Applies a change to a freshly read index and commits it only if nobody else committed in between; otherwise it
     /// reads again and re-applies. `change` returns whether to write and the result.
     /// </summary>
-    private async Task<(T Result, bool Committed)> MutateAsync<T>(string owner, Func<LibraryIndex, DateTimeOffset, (bool Write, T Result)> change, CancellationToken ct)
+    private Task<(T Result, bool Committed)> MutateAsync<T>(string owner, Func<LibraryIndex, DateTimeOffset, (bool Write, T Result)> change, CancellationToken ct) =>
+        MutateFolderAsync(Folder(owner), change, ct);
+
+    private async Task<(T Result, bool Committed)> MutateFolderAsync<T>(string folder, Func<LibraryIndex, DateTimeOffset, (bool Write, T Result)> change, CancellationToken ct)
     {
         for (var attempt = 0; attempt < Attempts; attempt++)
         {
-            var (index, etag) = await LoadAsync(owner, ct);
+            var (index, etag) = await LoadFolderAsync(folder, ct);
             var now = DateTimeOffset.UtcNow;
             index.Reservations.RemoveAll(r => r.Until <= now);
             // A delete that stopped half way (a crash, a restart) releases its mark once its lease has run out.
@@ -137,7 +191,7 @@ internal sealed class CreatorLibrary(
                 : new BlobWriteOptions("application/json", null, BlobWriteCondition.IfMatch, etag);
             try
             {
-                await store.UploadAsync(IndexPath(owner), new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(index, Json)), options, ct);
+                await store.UploadAsync(folder + "/index.json", new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(index, Json)), options, ct);
                 return (result, true);
             }
             catch (BlobConditionFailedException) { await Task.Delay(Random.Shared.Next(1, 4 + attempt * 2), ct); }
@@ -152,7 +206,10 @@ internal sealed class CreatorLibrary(
     internal static CreatorImageDto Dto(ImageRecord r) => new(r.Id, r.Name, "ready", null, r.ContentHash, r.Master, r.Thumbnail,
         new SortedDictionary<string, VariantDto>(r.Variants, StringComparer.Ordinal), r.CreatedAt, r.Revision);
 
-    private QuotaDto Quota(LibraryIndex index) => new(index.Images.Count, limits.MaxImages, index.Images.Sum(i => i.StoredBytes), limits.MaxBytes);
+        private QuotaDto Quota(LibraryIndex index) => new(index.Images.Count, limits.MaxImages, index.Images.Sum(i => i.StoredBytes), limits.MaxBytes);
+
+    /// <summary>Pictures stored plus uploads still under way: an asked-for upload holds its place in the quota.</summary>
+    private static int Held(LibraryIndex index, DateTimeOffset now) => index.Images.Count + index.Uploads.Count(u => u.Active(now));
 
     private static string Mb(long bytes) => $"{Math.Round(bytes / (1024.0 * 1024) * 10, MidpointRounding.AwayFromZero) / 10} MB";
 
@@ -188,7 +245,7 @@ internal sealed class CreatorLibrary(
         var digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{type}\n{name}\n{PublishedAssets.Sha256Hex(body)}")));
         var (current, _) = await LoadAsync(owner, ct);
         if (Replay(current, key, digest) is { } early) return early;
-        if (current.Images.Count >= limits.MaxImages)
+        if (Held(current, DateTimeOffset.UtcNow) >= limits.MaxImages)
             return (null, false, new("quota", 409, $"You already have {current.Images.Count} images, the most allowed. Delete one first."));
         var (normalized, problem) = await Task.Run(() => CreatorImages.Normalize(body), ct);
         if (normalized is null) return (null, false, Map(problem!));
@@ -214,7 +271,7 @@ internal sealed class CreatorLibrary(
             (outcome, _) = await MutateAsync<(CreatorImageDto?, bool, LibraryError?)>(owner, (index, now) =>
             {
                 if (Replay(index, key, digest) is { } replay) return (false, replay);
-                if (index.Images.Count + 1 > limits.MaxImages)
+                if (Held(index, now) + 1 > limits.MaxImages)
                     return (false, (null, false, new LibraryError("quota", 409, $"You already have {index.Images.Count} images, the most allowed. Delete one first.")));
                 if (index.Images.Sum(i => i.StoredBytes) + record.StoredBytes > limits.MaxBytes) return (false, (null, false, QuotaBytes(index, record.StoredBytes)));
                 index.Images.Add(record);
@@ -316,7 +373,7 @@ internal sealed class CreatorLibrary(
             {
                 if (fresh.Images.FirstOrDefault(i => i.Id == id) is not { } r || r.ContentHash != record.ContentHash) return (false, (null, NotFound));
                 if (r.Variants.TryGetValue(key, out var raced)) return (false, (new PreparedVariantDto(key, "ready", raced, r.Revision), null));
-                if (r.Variants.Count >= limits.MaxVariants)
+                if (r.Variants.Count + r.PendingVariants.Count >= limits.MaxVariants)
                     return (false, (null, new LibraryError("variant-limit", 409, $"This picture already has {r.Variants.Count} framings, the most allowed. Reuse one of them.")));
                 if (fresh.Images.Sum(i => i.StoredBytes) + variant.Bytes > limits.MaxBytes) return (false, (null, QuotaBytes(fresh, variant.Bytes)));
                 r.Variants[key] = variant;
@@ -419,7 +476,10 @@ internal sealed class CreatorLibrary(
     public (CreatorVariant? Variant, string? Problem) Resolve(string owner, string id, string? fit, double? focusX, double? focusY)
     {
         if (!IdPattern.IsMatch(id)) return (null, null);
-        // The publish builder is synchronous (inside the registry's prepare); the local store completes synchronously.
+        if (CreatorPreloadScope.Current.Value is CreatorPreload preload) return preload.Resolve(owner, id, fit, focusX, focusY);
+        // Production-shaped: never wait on storage inside the synchronous publish.
+        if (limits.RequirePreload) return (null, $"the picture {id} wasn't read before publishing; save the world first, then try again.");
+        // The local inline host: the in-memory store completes synchronously.
         var (index, _) = LoadAsync(owner, CancellationToken.None).GetAwaiter().GetResult();
         if (index.Images.FirstOrDefault(i => i.Id == id) is not { } r) return (null, $"the picture {id} is not in your image library.");
         if (PublishedAssetsSources.Framing(fit, focusX, focusY, out _, out _) is not { } framing) return (null, null);

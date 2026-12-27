@@ -1,0 +1,414 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using KingdomStackServer.Api.Publishing;
+using KingdomStackServer.Api.Storage;
+
+namespace KingdomStackServer.CreatorMedia;
+
+// #155 batch 13: the production-shaped creator upload, run locally (Hazel's #69 review of 39cacbf;
+// docs/proposals/creator-media-deployment.md). The API never carries picture bytes: an upload is asked for (its
+// declared length and SHA-256 hold a place in the quota), the bytes go to a private quarantine through a short-lived
+// signed PUT, a storage event wakes the worker, and the worker verifies, normalizes and commits by the same CAS as
+// the inline path. Private bytes are read through short-lived signed GET links. A sweep expires stale uploads and
+// deletes unreferenced objects, re-checking the index before every delete. Nothing here is cloud: CreatorStorage
+// stands in for the bucket's signed access and its event notification.
+
+internal sealed record UploadTargetDto(string Method, string Url, IReadOnlyDictionary<string, string> Headers, DateTimeOffset ExpiresAt);
+internal sealed record BeginUploadDto(string UploadId, string Status, DateTimeOffset ExpiresAt, UploadTargetDto Target);
+internal sealed record UploadStatusDto(string UploadId, string Status, DateTimeOffset ExpiresAt, CreatorImageDto? Image, string? Code, string? Message);
+internal sealed record LinkDto(string Url, DateTimeOffset ExpiresAt, long Bytes, string Sha256, string Type);
+internal sealed record SweepReport(int Expired, int QuarantineDeleted, int OrphansDeleted, int FinishedDropped);
+
+/// <summary>
+/// The local stand-in for the private bucket: HMAC-signed URLs bound to one method, object key, exact length, SHA-256,
+/// type and expiry, on its own origin; and the bucket's object-created notification, as a queue the worker reads.
+/// The signing secret lives only in memory and is never written to a URL, a response or a log.
+/// </summary>
+internal sealed class CreatorStorage(string origin)
+{
+    private readonly byte[] secret = RandomNumberGenerator.GetBytes(32);
+    internal string Origin { get; } = origin.TrimEnd('/');
+    internal string Authority => new Uri(Origin).Authority;
+    internal readonly Channel<string> ObjectCreated = Channel.CreateUnbounded<string>();
+    internal readonly Channel<(string Folder, string ImageId, string Key)> VariantJobs = Channel.CreateUnbounded<(string, string, string)>();
+
+    /// <summary>For the checks only: whether a string contains the secret in any of the encodings a leak would use.</summary>
+    internal bool Leaks(string text) =>
+        text.Contains(Convert.ToHexStringLower(secret), StringComparison.OrdinalIgnoreCase) || text.Contains(Convert.ToBase64String(secret), StringComparison.Ordinal);
+
+    private string Signature(string method, string key, long length, string sha256, string type, long expires) =>
+        Convert.ToHexStringLower(HMACSHA256.HashData(secret, Encoding.UTF8.GetBytes($"{method}\n{key}\n{length}\n{sha256}\n{type}\n{expires}")));
+
+    internal string Sign(string method, string key, long length, string sha256, string type, DateTimeOffset expires)
+    {
+        var exp = expires.ToUnixTimeSeconds();
+        var path = string.Join('/', key.Split('/').Select(Uri.EscapeDataString));
+        return $"{Origin}/_storage/{path}?len={length}&sha={sha256}&type={Uri.EscapeDataString(type)}&exp={exp}&sig={Signature(method, key, length, sha256, type, exp)}";
+    }
+
+    internal bool Verify(string method, string key, long length, string sha256, string type, long expires, string signature, DateTimeOffset now) =>
+        expires > now.ToUnixTimeSeconds() &&
+        CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(Signature(method, key, length, sha256, type, expires)), Encoding.ASCII.GetBytes(signature));
+}
+
+/// <summary>What a publish or preview read before the synchronous registry ran: the owner's prepared variants it names.</summary>
+internal sealed class CreatorPreload(string owner, IReadOnlyDictionary<string, string> contentHashes, IReadOnlyDictionary<string, CreatorVariant> variants)
+{
+    internal string Owner { get; } = owner;
+
+    internal (CreatorVariant? Variant, string? Problem) Resolve(string owner, string id, string? fit, double? focusX, double? focusY)
+    {
+        // A preload belongs to one owner; another owner's resolve finds nothing in it.
+        if (owner != Owner || !contentHashes.TryGetValue(id, out var contentHash)) return (null, $"the picture {id} is not in your image library.");
+        if (PublishedAssetsSources.Framing(fit, focusX, focusY, out _, out _) is not { } framing) return (null, null);
+        return variants.TryGetValue($"v1:{contentHash}{framing}", out var variant)
+            ? (variant, null) : (null, $"the picture {id} hasn't been prepared with this framing yet.");
+    }
+}
+
+internal sealed partial class CreatorLibrary
+{
+    private static readonly System.Text.RegularExpressions.Regex UploadIdPattern = new("^up-[a-z0-9]{20}\\z");
+
+    /// <summary>The bucket stand-in, for the production-shaped transport. Null in the inline composition.</summary>
+    internal CreatorStorage? Storage { get; init; }
+
+    private static string QuarantineKey(string ownerHash, string uploadId) => $"quarantine/{ownerHash}/{uploadId}";
+
+    private static string NewUploadId() => "up-" + NewId()[4..];
+
+    private UploadStatusDto Status(PendingUpload u, LibraryIndex index) =>
+        new(u.UploadId, u.Status, u.ExpiresAt, u.Status == "ready" ? index.Images.FirstOrDefault(i => i.Id == u.ImageId) is { } r ? Dto(r) : null : null, u.Code, u.Message);
+
+    private BeginUploadDto Target(string owner, PendingUpload u) => new(u.UploadId, u.Status, u.ExpiresAt, new UploadTargetDto("PUT",
+        Storage!.Sign("PUT", QuarantineKey(OwnerHash(owner), u.UploadId), u.Bytes, u.Sha256, u.Type, u.ExpiresAt),
+        new Dictionary<string, string> { ["Content-Type"] = u.Type, ["x-amz-checksum-sha256"] = Convert.ToBase64String(Convert.FromHexString(u.Sha256)) }, u.ExpiresAt));
+
+    /// <summary>
+    /// Asks for an upload: checks the declared type, name and length (1 byte to 8 MB) and holds a place in the quota,
+    /// replays the same request under the same key, refuses a different one, and answers a signed PUT for exactly
+    /// those bytes. No picture bytes pass through here.
+    /// </summary>
+    internal async Task<(BeginUploadDto? Upload, bool Replayed, LibraryError? Error)> BeginUploadAsync(string owner, string? name, string? contentType, long bytes, string? sha256, string? key, CancellationToken ct)
+    {
+        if (Storage is null) return (null, false, new("unavailable", 503, "Uploads aren't available in this composition."));
+        if (string.IsNullOrEmpty(key)) return (null, false, new("precondition-required", 428, "Send an Idempotency-Key with each upload."));
+        if (!KeyPattern.IsMatch(key)) return (null, false, new("invalid", 422, "The Idempotency-Key isn't valid."));
+        var type = contentType?.Trim().ToLowerInvariant();
+        if (type is null || !AcceptedTypes.Contains(type)) return (null, false, new("unsupported", 415, "Send the picture as PNG, JPEG or WebP (image/png, image/jpeg or image/webp)."));
+        if (NameProblem(name) is { } bad) return (null, false, new("invalid", 422, bad));
+        if (bytes < 1) return (null, false, new("empty", 422, "The file is empty."));
+        if (bytes > CreatorLimits.MaxInputBytes) return (null, false, new("too-large", 413, $"The file is {Mb(bytes)}; the most allowed is {Mb(CreatorLimits.MaxInputBytes)}."));
+        if (sha256 is null || !PublishedAssets.IsHash(sha256)) return (null, false, new("invalid", 422, "Send the file's SHA-256 as 64 lowercase hex characters."));
+        var digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"async\n{type}\n{name}\n{bytes}\n{sha256}")));
+        try
+        {
+            var (result, _) = await MutateAsync<(BeginUploadDto?, bool, LibraryError?)>(owner, (index, now) =>
+            {
+                if (index.Uploads.FirstOrDefault(u => u.Key == key) is { } earlier)
+                    return (false, earlier.Digest == digest
+                        ? (Target(owner, earlier), true, null)
+                        : (null, false, new LibraryError("idempotency-conflict", 409, "This Idempotency-Key was already used for a different upload.")));
+                if (Held(index, now) + 1 > limits.MaxImages)
+                    return (false, (null, false, new LibraryError("quota", 409, $"You already have {Held(index, now)} images and uploads, the most allowed. Delete one first.")));
+                var upload = new PendingUpload
+                {
+                    UploadId = NewUploadId(), ImageId = NewId(), Name = name!, Type = type, Bytes = bytes, Sha256 = sha256, Key = key, Digest = digest,
+                    CreatedAt = now, ExpiresAt = now + limits.UploadTtl,
+                };
+                index.Uploads.Add(upload);
+                return (true, (Target(owner, upload), false, null));
+            }, ct);
+            return result;
+        }
+        catch (LibraryBusy) { return (null, false, Busy); }
+    }
+
+    internal async Task<(UploadStatusDto? Status, LibraryError? Error)> UploadStatusAsync(string owner, string uploadId, CancellationToken ct)
+    {
+        if (!UploadIdPattern.IsMatch(uploadId)) return (null, NotFound);
+        var (index, _) = await LoadAsync(owner, ct);
+        return index.Uploads.FirstOrDefault(u => u.UploadId == uploadId) is { } u ? (Status(u, index), null) : (null, NotFound);
+    }
+
+    /// <summary>
+    /// The worker, for one object-created event. Safe to run more than once, at once, or late: only an upload that is
+    /// still waiting (or whose processing lease ran out) is taken; its object must have exactly the declared length and
+    /// SHA-256; the result commits only if the upload is still taken by this attempt; a duplicate finds it finished.
+    /// Answers what happened, for the checks and the log.
+    /// </summary>
+    internal async Task<string> ProcessUploadAsync(string objectKey, CancellationToken ct)
+    {
+        var parts = objectKey.Split('/');
+        if (parts.Length != 3 || parts[0] != "quarantine" || parts[1].Length != 32 || !UploadIdPattern.IsMatch(parts[2])) return "ignored: not an upload key";
+        var (ownerHash, uploadId) = (parts[1], parts[2]);
+        var folder = FolderOf(ownerHash);
+        var attempt = NewRevision();
+        // Take the upload.
+        var (taken, _) = await MutateFolderAsync<PendingUpload?>(folder, (index, now) =>
+        {
+            if (index.Uploads.FirstOrDefault(u => u.UploadId == uploadId) is not { } u) return (false, null);
+            if (u.Status == "pending" && u.ExpiresAt <= now) { Reject(u, now, "expired", "The upload took too long. Try again."); return (true, null); }
+            if (u.Status == "pending" || (u.Status == "processing" && u.ProcessingUntil <= now))
+            {
+                (u.Status, u.ProcessingUntil, u.Attempt) = ("processing", now + limits.ProcessingLease, attempt);
+                return (true, u);
+            }
+            return (false, null);
+        }, ct);
+        if (taken is null)
+        {
+            var (now, _) = await LoadFolderAsync(folder, ct);
+            var u = now.Uploads.FirstOrDefault(x => x.UploadId == uploadId);
+            // A finished or unknown upload's object is no longer needed; a running one is left to its worker.
+            if (u is null || !u.Active(DateTimeOffset.UtcNow)) await store.DeleteIfExistsAsync(objectKey, CancellationToken.None);
+            return u is null ? "ignored: unknown upload" : $"ignored: {u.Status}";
+        }
+        var blob = await store.DownloadAsync(objectKey, ct);
+        if (blob is null)
+        {
+            // The event came before the bytes (or the object went away): give the upload back to wait for its bytes.
+            await MutateFolderAsync<bool>(folder, (index, _) =>
+                index.Uploads.FirstOrDefault(u => u.UploadId == uploadId) is { Status: "processing" } u && u.Attempt == attempt ? (true, Release(u)) : (false, false), CancellationToken.None);
+            return "ignored: no object yet";
+        }
+        var bytes = blob.Content.ToArray();
+        string outcome;
+        if (bytes.Length != taken.Bytes || PublishedAssets.Sha256Hex(bytes) != taken.Sha256)
+            outcome = await FinishAsync(folder, uploadId, attempt, null, ("integrity", "The uploaded file isn't the one that was declared (its length or SHA-256 differs)."));
+        else
+        {
+            var (normalized, problem) = await Task.Run(() => CreatorImages.Normalize(bytes), ct);
+            var (kind, _) = CreatorImages.Sniff(bytes);
+            if (normalized is null) outcome = await FinishAsync(folder, uploadId, attempt, null, (problem!.Code, problem.Message));
+            else if ("image/" + kind != taken.Type) outcome = await FinishAsync(folder, uploadId, attempt, null, ("unsupported", $"The file is a {kind.ToUpperInvariant()} picture, but it was declared as {taken.Type}."));
+            else
+            {
+                var id = taken.ImageId;
+                // Bytes under the upload's own image id first; the pending upload names them, so the sweep keeps them.
+                foreach (var (path, data) in new[] { ($"{folder}/{id}/master.webp", normalized.Master), ($"{folder}/{id}/thumbnail.webp", normalized.Thumbnail) })
+                    try { await store.UploadAsync(path, new MemoryStream(data), new BlobWriteOptions("image/webp", null, BlobWriteCondition.IfNotExists), ct); }
+                    catch (BlobConditionFailedException) { /* a concurrent attempt wrote the same deterministic bytes */ }
+                outcome = await FinishAsync(folder, uploadId, attempt, normalized, null);
+            }
+        }
+        await store.DeleteIfExistsAsync(objectKey, CancellationToken.None);
+        return outcome;
+    }
+
+    private static bool Release(PendingUpload u)
+    {
+        (u.Status, u.ProcessingUntil, u.Attempt) = ("pending", null, null);
+        return true;
+    }
+
+    private static void Reject(PendingUpload u, DateTimeOffset now, string code, string message) =>
+        (u.Status, u.Code, u.Message, u.FinishedAt, u.ProcessingUntil, u.Attempt) = ("rejected", code, message, now, null, null);
+
+    private async Task<string> FinishAsync(string folder, string uploadId, string attempt, NormalizedImage? image, (string Code, string Message)? rejection)
+    {
+        var (outcome, _) = await MutateFolderAsync<string>(folder, (index, now) =>
+        {
+            if (index.Uploads.FirstOrDefault(u => u.UploadId == uploadId) is not { Status: "processing" } u || u.Attempt != attempt) return (false, "lost: another attempt or the sweep finished it");
+            if (rejection is { } r) { Reject(u, now, r.Code, r.Message); return (true, "rejected: " + r.Code); }
+            var record = new ImageRecord
+            {
+                Id = u.ImageId, Name = u.Name, ContentHash = image!.ContentHash, CreatedAt = now, Revision = NewRevision(),
+                Master = new RenditionDto(image.Width, image.Height, image.Master.Length, "image/webp"),
+                Thumbnail = new RenditionDto(CreatorLimits.ThumbW, CreatorLimits.ThumbH, image.Thumbnail.Length, "image/webp"),
+                ThumbnailHash = PublishedAssets.Sha256Hex(image.Thumbnail),
+            };
+            // The place was held at ask time; the bytes are only known now.
+            if (index.Images.Sum(i => i.StoredBytes) + record.StoredBytes > limits.MaxBytes)
+            {
+                Reject(u, now, "quota", $"This picture would take you past {Mb(limits.MaxBytes)}. Delete an image first.");
+                return (true, "rejected: quota");
+            }
+            index.Images.Add(record);
+            (u.Status, u.Code, u.Message, u.FinishedAt, u.ProcessingUntil, u.Attempt) = ("ready", null, null, now, null, null);
+            return (true, "ready");
+        }, CancellationToken.None);
+        // A refused or lost result never leaves its bytes behind (unless the image they belong to was committed).
+        if (outcome != "ready" && image is not null)
+        {
+            var (index, _) = await LoadFolderAsync(folder, CancellationToken.None);
+            var imageId = index.Uploads.First(u => u.UploadId == uploadId).ImageId;
+            if (index.Images.All(i => i.Id != imageId))
+                foreach (var name in new[] { "master.webp", "thumbnail.webp" }) await store.DeleteIfExistsAsync($"{folder}/{imageId}/{name}", CancellationToken.None);
+        }
+        return outcome;
+    }
+
+    /// <summary>
+    /// Asks for a framing in the production-shaped transport: ready at once if it exists (200), otherwise recorded as
+    /// pending (counting toward the 16) and rendered by the worker (202 processing). Asking again is the poll; a
+    /// failed render is answered once with its code.
+    /// </summary>
+    internal async Task<(PreparedVariantDto? Variant, int Status, LibraryError? Error)> RequestVariantAsync(string owner, string id, string? fit, double? focusX, double? focusY, CancellationToken ct)
+    {
+        if (!IdPattern.IsMatch(id)) return (null, 404, NotFound);
+        if (PublishedAssetsSources.Framing(fit, focusX, focusY, out _, out _) is not { } framing)
+            return (null, 422, new("bad-framing", 422, "The framing isn't valid: cover with a focus between 0 and 1, or contain."));
+        try
+        {
+            var queue = false;
+            var (result, _) = await MutateAsync<(PreparedVariantDto?, int, LibraryError?)>(owner, (index, now) =>
+            {
+                queue = false;
+                if (index.Images.FirstOrDefault(i => i.Id == id) is not { } r) return (false, (null, 404, NotFound));
+                var key = $"v1:{r.ContentHash}{framing}";
+                if (r.Variants.TryGetValue(key, out var ready)) return (false, (new PreparedVariantDto(key, "ready", ready, r.Revision), 200, null));
+                if (r.FailedVariants.Remove(key, out var failed)) return (true, (null, failed.Status, new LibraryError(failed.Code, failed.Status, failed.Message)));
+                if (r.PendingVariants.ContainsKey(key)) return (false, (new PreparedVariantDto(key, "processing", null, r.Revision), 202, null));
+                if (r.Variants.Count + r.PendingVariants.Count >= limits.MaxVariants)
+                    return (false, (null, 409, new LibraryError("variant-limit", 409, $"This picture already has {r.Variants.Count + r.PendingVariants.Count} framings, the most allowed. Reuse one of them.")));
+                var (canonicalFit, x, y) = CuratedRenditions.FramingOf(key, r.ContentHash)!.Value;
+                r.PendingVariants[key] = new PendingVariant(canonicalFit, x, y, now);
+                r.Revision = NewRevision();
+                queue = true;
+                return (true, (new PreparedVariantDto(key, "processing", null, r.Revision), 202, null));
+            }, ct);
+            if (queue && result.Item1 is { } pending) await Storage!.VariantJobs.Writer.WriteAsync((Folder(owner), id, pending.Key), ct);
+            return result;
+        }
+        catch (LibraryBusy) { return (null, 503, Busy); }
+    }
+
+    /// <summary>The worker, for one variant job: renders from the verified master and commits it, or records why not.</summary>
+    internal async Task<string> ProcessVariantAsync(string folder, string id, string key, CancellationToken ct)
+    {
+        var (index, _) = await LoadFolderAsync(folder, ct);
+        if (index.Images.FirstOrDefault(i => i.Id == id) is not { } record || !record.PendingVariants.TryGetValue(key, out var pending)) return "ignored: nothing pending";
+        var masterBlob = await store.DownloadAsync($"{folder}/{id}/master.webp", ct);
+        var master = masterBlob?.Content.ToArray();
+        LibraryError? failure = null;
+        RenderedVariant? rendered = null;
+        if (master is null || PublishedAssets.Sha256Hex(master) != record.ContentHash) failure = new("integrity", 503, "This picture's stored copy is damaged.");
+        else
+        {
+            var (variant, problem) = await Task.Run(() => CreatorImages.Variant(master, record.ContentHash, pending.Fit, pending.FocusX, pending.FocusY), ct);
+            if (variant is null) failure = Map(problem!);
+            else if (variant.Bytes.Length > MaxVariantBytes) failure = new("variant-too-large", 422, $"This framing makes a {Mb(variant.Bytes.Length)} picture; the most a story screen can use is {Mb(MaxVariantBytes)}.");
+            else
+            {
+                rendered = variant;
+                try { await store.UploadAsync($"{folder}/{id}/variants/{variant.BytesHash}.webp", new MemoryStream(variant.Bytes), new BlobWriteOptions("image/webp", null, BlobWriteCondition.IfNotExists), ct); }
+                catch (BlobConditionFailedException) { }
+            }
+        }
+        var (outcome, _) = await MutateFolderAsync<string>(folder, (fresh, _) =>
+        {
+            if (fresh.Images.FirstOrDefault(i => i.Id == id) is not { } r || !r.PendingVariants.Remove(key)) return (false, "lost");
+            if (rendered is null) { r.FailedVariants[key] = new FailedVariant(failure!.Code, failure.Status, failure.Message); return (true, "failed: " + failure.Code); }
+            if (fresh.Images.Sum(i => i.StoredBytes) + rendered.Bytes.Length > limits.MaxBytes)
+            {
+                r.FailedVariants[key] = new FailedVariant("quota", 409, $"This framing would take you past {Mb(limits.MaxBytes)}. Delete an image first.");
+                return (true, "failed: quota");
+            }
+            r.Variants[key] = new VariantDto(PublishedAssetsSources.OutW, PublishedAssetsSources.OutH, rendered.Bytes.Length, "image/webp",
+                new FramingDto(rendered.Fit, rendered.FocusX is { } x ? new FocusDto(x, rendered.FocusY!.Value) : null), rendered.BytesHash);
+            r.Revision = NewRevision();
+            return (true, "ready");
+        }, CancellationToken.None);
+        if (outcome != "ready" && rendered is not null)
+        {
+            var (after, _) = await LoadFolderAsync(folder, CancellationToken.None);
+            if (after.Images.FirstOrDefault(i => i.Id == id) is not { } r || r.Variants.Values.All(v => v.BytesHash != rendered.BytesHash))
+                await store.DeleteIfExistsAsync($"{folder}/{id}/variants/{rendered.BytesHash}.webp", CancellationToken.None);
+        }
+        return outcome;
+    }
+
+    /// <summary>A short-lived signed GET for the owner's own private bytes: exact object, length, SHA-256 and type.</summary>
+    internal async Task<(LinkDto? Link, LibraryError? Error)> LinkAsync(string owner, string id, string kind, string? key, CancellationToken ct)
+    {
+        if (Storage is null) return (null, new("unavailable", 503, "Links aren't available in this composition."));
+        if (!IdPattern.IsMatch(id)) return (null, NotFound);
+        var (index, _) = await LoadAsync(owner, ct);
+        if (index.Images.FirstOrDefault(i => i.Id == id) is not { } r) return (null, NotFound);
+        var (path, hash, bytes) = kind switch
+        {
+            "master" => (MasterPath(owner, id), r.ContentHash, r.Master.Bytes),
+            "thumbnail" => (ThumbnailPath(owner, id), r.ThumbnailHash, r.Thumbnail.Bytes),
+            _ => key is not null && r.Variants.TryGetValue(key, out var v) ? (VariantPath(owner, id, v.BytesHash), v.BytesHash, v.Bytes) : ("", "", 0L),
+        };
+        if (path.Length == 0) return (null, NotFound);
+        var expires = DateTimeOffset.UtcNow + limits.LinkTtl;
+        return (new LinkDto(Storage.Sign("GET", path, bytes, hash, "image/webp", expires), expires, bytes, hash, "image/webp"), null);
+    }
+
+    /// <summary>
+    /// Expires uploads that never arrived, drops long-finished ones, deletes quarantine objects nothing waits for, and
+    /// deletes stored objects no record or running upload names. Before every delete it reads the index again, so a
+    /// write that commits meanwhile keeps its bytes.
+    /// </summary>
+    internal async Task<SweepReport> SweepAsync(string owner, CancellationToken ct)
+    {
+        var ownerHash = OwnerHash(owner);
+        var folder = FolderOf(ownerHash);
+        var (counts, _) = await MutateFolderAsync<(int Expired, int Dropped)>(folder, (index, now) =>
+        {
+            var expired = 0;
+            foreach (var u in index.Uploads.Where(u => u.Status == "pending" && u.ExpiresAt <= now)) { Reject(u, now, "expired", "The upload took too long. Try again."); expired++; }
+            var dropped = index.Uploads.RemoveAll(u => !u.Active(now) && u.FinishedAt <= now - limits.FinishedKept);
+            return (expired + dropped > 0, (expired, dropped));
+        }, ct);
+        bool Wanted(LibraryIndex index, string name, DateTimeOffset now)
+        {
+            if (name == folder + "/index.json") return true;
+            var rest = name[(folder.Length + 1)..];
+            var imageId = rest.Split('/')[0];
+            if (index.Uploads.Any(u => u.ImageId == imageId && u.Active(now))) return true;
+            if (index.Images.FirstOrDefault(i => i.Id == imageId) is not { } r) return false;
+            if (rest == $"{imageId}/master.webp" || rest == $"{imageId}/thumbnail.webp") return true;
+            // Variant bytes are written before their record: keep them all while any framing of this picture is pending.
+            return r.PendingVariants.Count > 0 || r.Variants.Values.Any(v => rest == $"{imageId}/variants/{v.BytesHash}.webp");
+        }
+        var orphans = 0;
+        var candidates = new List<string>();
+        await foreach (var item in store.ListAllAsync(folder + "/", includeMetadata: false)) candidates.Add(item.Name);
+        foreach (var name in candidates)
+        {
+            var (index, _) = await LoadFolderAsync(folder, ct);
+            if (Wanted(index, name, DateTimeOffset.UtcNow)) continue;
+            if (await store.DeleteIfExistsAsync(name, ct)) orphans++;
+        }
+        var quarantine = 0;
+        var waiting = new List<string>();
+        await foreach (var item in store.ListAllAsync($"quarantine/{ownerHash}/", includeMetadata: false)) waiting.Add(item.Name);
+        foreach (var name in waiting)
+        {
+            var (index, _) = await LoadFolderAsync(folder, ct);
+            var uploadId = name.Split('/')[^1];
+            if (index.Uploads.Any(u => u.UploadId == uploadId && u.Active(DateTimeOffset.UtcNow))) continue;
+            if (await store.DeleteIfExistsAsync(name, ct)) quarantine++;
+        }
+        return new SweepReport(counts.Expired, quarantine, orphans, counts.Dropped);
+    }
+
+    /// <summary>ICreatorPictures: every prepared variant of the owner's pictures the save names, read and verified now.</summary>
+    public async Task<object?> PreloadAsync(string owner, JsonElement save, CancellationToken ct)
+    {
+        var (references, _) = PublishedAssetsSources.StoryScreenMedia(save);
+        var wanted = references.Where(r => r.Kind == "image" && r.Library == "creator" && IdPattern.IsMatch(r.Id)).ToList();
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        var variants = new Dictionary<string, CreatorVariant>(StringComparer.Ordinal);
+        if (wanted.Count > 0)
+        {
+            var (index, _) = await LoadAsync(owner, ct);
+            foreach (var reference in wanted)
+            {
+                if (index.Images.FirstOrDefault(i => i.Id == reference.Id) is not { } r) continue;
+                hashes[r.Id] = r.ContentHash;
+                if (PublishedAssetsSources.Framing(reference.Fit, reference.FocusX, reference.FocusY, out _, out _) is not { } framing) continue;
+                var key = $"v1:{r.ContentHash}{framing}";
+                if (variants.ContainsKey(key) || !r.Variants.TryGetValue(key, out var v)) continue;
+                var bytes = (await store.DownloadAsync(VariantPath(owner, r.Id, v.BytesHash), ct))?.Content.ToArray();
+                if (bytes is not null && PublishedAssets.Sha256Hex(bytes) == v.BytesHash) variants[key] = new CreatorVariant(r.ContentHash, key, bytes);
+            }
+        }
+        return new CreatorPreload(owner, hashes, variants);
+    }
+}

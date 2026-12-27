@@ -45,6 +45,19 @@ internal sealed record CreatorVariant(string ContentHash, string Key, byte[] Byt
 internal interface ICreatorPictures
 {
     (CreatorVariant? Variant, string? Problem) Resolve(string owner, string id, string? fit, double? focusX, double? focusY);
+
+    /// <summary>
+    /// Reads, before a publish or a preview, every creator picture variant the save names, verified, so that Resolve
+    /// (inside the registry's synchronous prepare) never waits on storage. The endpoint holds the result in
+    /// CreatorPreloadScope for the rest of the request.
+    /// </summary>
+    Task<object?> PreloadAsync(string owner, JsonElement save, CancellationToken ct);
+}
+
+/// <summary>The current request's creator preload (#155 batch 13). Set by the publish and preview endpoints only.</summary>
+internal static class CreatorPreloadScope
+{
+    internal static readonly AsyncLocal<object?> Current = new();
 }
 
 /// <summary>

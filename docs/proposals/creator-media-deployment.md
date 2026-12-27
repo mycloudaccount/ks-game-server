@@ -1,6 +1,6 @@
 # Creator and curated media: deployment design (proposal, #155)
 
-Status: **proposal on paper only.** Nothing here is built, deployed or approved. It answers Hazel's #69 review of
+Status: **proposal.** The transport is implemented and proven locally in batch 13 (`--catalog-batch13`, `--serve-async`), with nothing in the cloud. Nothing here is built, deployed or approved. It answers Hazel's #69 review of
 `a75a20b`: the measured 971 MB peak, the native Linux codec, the upload transport and storage, asynchronous
 resolution, cleanup, and the curated package. Morgan and Hazel decide; each item names what is still unmeasured.
 
@@ -102,3 +102,24 @@ Consequences:
 - The binding contract's shapes, except the upload answer (202 plus `status`). That needs Patches' and Hazel's agreement.
 - The local `--serve` hosts, which keep the synchronous path.
 - The production API package. No Skia, and no library routes, until approved.
+
+## 5. Implemented locally (batch 13)
+
+### 5.1 The async contract (``--serve-async``; the inline ``--serve`` contract is unchanged)
+| Route | Answer |
+| --- | --- |
+| ``POST /api/image-library/uploads`` with JSON ``{name, contentType, bytes, sha256}``, plus ``Idempotency-Key`` | **202** ``{uploadId, status: "pending", expiresAt, target: {method: "PUT", url, headers: {Content-Type, x-amz-checksum-sha256}, expiresAt}}``. The same key and request replay it (``Idempotent-Replayed``); a different request under the key is 409 ``idempotency-conflict``; the quota counts asked-for uploads. |
+| ``PUT {target.url}`` | Sent to the storage origin with exactly those headers and bytes, and **without credentials**. 200, or a bare 403/400/404. |
+| ``GET /api/image-library/uploads/{uploadId}`` | ``{uploadId, status: "pending"/"processing"/"ready"/"rejected", expiresAt, image?, code?, message?}`` |
+| ``POST /api/image-library/{id}/variants`` with ``{fit, focus?}`` | **202** ``{key, status: "processing", revision}`` (ask again to poll), then **200** ``{key, status: "ready", variant, revision}``, or the stored failure once (for example 422 ``bad-framing``). ETag = revision. Pending framings count toward the 16. |
+| ``GET /api/image-library/{id}/master/link``, ``/thumbnail/link``, ``/variants/{key}/link`` | ``{url, expiresAt, bytes, sha256, type}``: a signed GET on the storage origin, 5 minutes. There are no inline byte routes in this transport. |
+
+The list, get, rename and delete routes are unchanged. Absent fields are omitted, never ``null``.
+
+### 5.2 Measured
+- **linux-arm64 package:** ``dotnet publish KingdomStackServer.CreatorMedia -r linux-arm64`` with ``SkiaSharp.NativeAssets.Linux.NoDependencies`` 4.159.0 gives ``libSkiaSharp.so``.
+  - It is a 64-bit ELF with e_machine 0xB7 (AArch64), 12,330,840 bytes.
+  - The whole package is 25.1 MB in 55 files, under the 250 MB unzipped limit.
+- **Bundled codec versions** found in the binary: libjpeg-turbo 3.1.4.1, and a ``1.6.59`` string, which is likely libpng.
+  - The libwebp version isn't recorded as a string, so it must be confirmed from the SkiaSharp release notes before the audit.
+- **Still unmeasured:** the RSS and timing on real linux-arm64 hardware. Docker isn't available on this machine, and there is no ARM64 host.

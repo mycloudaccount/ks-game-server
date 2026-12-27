@@ -109,6 +109,14 @@ internal sealed class CreatorLibraryOptions
     public TimeSpan LinkTtl { get; init; } = TimeSpan.FromMinutes(5);
     /// <summary>How long finished uploads stay readable by their status route.</summary>
     public TimeSpan FinishedKept { get; init; } = TimeSpan.FromHours(24);
+    /// <summary>At most this many uploads of one owner may be under way at once (asked for, not finished).</summary>
+    public int MaxActiveUploads { get; init; } = 5;
+    /// <summary>At most this many declared bytes of one owner may be under way at once.</summary>
+    public long MaxPendingBytes { get; init; } = 40L * 1024 * 1024;
+    /// <summary>The worker's backlog (queued storage events and render jobs) past which new uploads and framings wait.</summary>
+    public int MaxBacklog { get; init; } = 64;
+    /// <summary>How often the background worker sweeps every library (expiry, lost events and leases, orphans).</summary>
+    public TimeSpan SweepEvery { get; init; } = TimeSpan.FromSeconds(30);
 }
 
 internal enum CreatorTransport { Inline, Async }

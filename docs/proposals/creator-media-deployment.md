@@ -123,3 +123,33 @@ The list, get, rename and delete routes are unchanged. Absent fields are omitted
 - **Bundled codec versions** found in the binary: libjpeg-turbo 3.1.4.1, and a ``1.6.59`` string, which is likely libpng.
   - The libwebp version isn't recorded as a string, so it must be confirmed from the SkiaSharp release notes before the audit.
 - **Still unmeasured:** the RSS and timing on real linux-arm64 hardware. Docker isn't available on this machine, and there is no ARM64 host.
+### 5.3 Tightened after the #70 review
+- **Replays answer the upload as it is now.**
+  - **pending:** 202, re-signed only within the upload's own lifetime.
+  - **processing:** 202, no target.
+  - **ready:** 200 with the picture and no target.
+  - **rejected:** 200 with `code` and `message` and no target.
+  - **Past its lifetime:** rejected as `expired`, never re-signed.
+  - A finished upload's old target can still write to quarantine until it expires, but the worker ignores those bytes and deletes them.
+- **Recovery:**
+  - `GET /api/image-library/uploads` returns `{uploads: [{uploadId, name, status, expiresAt, imageId?, code?, message?}]}`, owner-only, holding the pending, processing and rejected uploads.
+  - `DELETE /api/image-library/uploads/{uploadId}` dismisses a finished one (204). One under way is 409 `busy`.
+- **No overwrite:** a second PUT while the object is in quarantine is 412. Treat it as "received" and poll.
+- **Bounds:**
+  - Per owner, at most 5 uploads under way and 40 MB declared (429 `busy`).
+  - The worker's backlog: past 64 queued events and render jobs, new uploads and framings are 503 `busy`.
+  - The worker reads an object's size before anything else and never reads past the declared length.
+- **Fenced cleanup:** only the attempt that finished an upload deletes its quarantined object, or the bytes its own rejection orphaned. A stale attempt (its lease taken) deletes nothing.
+- **Lost events and leases:** the sweep re-queues pending uploads whose bytes are present, and processing uploads whose lease ran out. The worker runs the sweep every 30 s.
+
+### 5.4 What real S3 must enforce (to match the local simulation)
+- **Size, integrity and no overwrite, signed into the PUT.**
+  - The signed headers include `Content-Length` (exact), `Content-Type`, `x-amz-checksum-sha256` (S3 rejects a body that doesn't match it), and `If-None-Match: *` (S3 conditional writes: a second PUT to the key fails 412).
+  - If any of these can't be signed and enforced on a PUT, use a **signed POST** instead: policy `content-length-range` equal to the declared length, exact `Content-Type`, `x-amz-checksum-sha256` as a field, key fixed, the same expiry.
+  - The UI intent is the same either way: ask, send, poll. Patches' client already speaks the POST form.
+- **Least privilege:**
+  - The API role may sign PUTs (or POSTs) for `quarantine/*` only.
+  - The worker role may read and delete `quarantine/*`, and read and write `image-library/*`.
+  - Nothing has public access, and nothing grants `s3:PutObject` on `image-library/*` to a browser.
+- **CORS on the bucket:** the allowed origins are the Studio origins only; `PUT` and `GET`; the headers above; and **no credentials** (`AllowCredentials` absent).
+- **Events:** S3 `ObjectCreated` on `quarantine/` → an SQS queue (durable; its depth is the cross-instance backlog bound) → the worker, with a DLQ. The in-process queue's bound here is a local stand-in for that depth.

@@ -109,6 +109,11 @@ internal static class Batch13Checks
         await Sweep();
         await Variants();
         await Publish();
+        await Replays();
+        await Recovery();
+        await StaleAttempt();
+        await Bounds();
+        await LostEvents();
         Secret();
         Console.WriteLine($"BATCH13 ALL PASS ({passed})");
     }
@@ -450,6 +455,186 @@ internal static class Batch13Checks
             Pass($"publish from a preload: with the worker running in the background, an upload and its framing finish by polling; the world naming the picture publishes, the publish endpoint having read the variant first, and a player reads it from the version's own copy; outside a preload the resolver refuses instead of waiting on storage; a preload holds only its owner's pictures (worker outcomes: {string.Join(", ", worker.Outcomes.Distinct())})");
         }
         finally { await host.DisposeAsync(); }
+    }
+
+    private static async Task Replays()
+    {
+        var host = Host(new CreatorLibraryOptions { Transport = CreatorTransport.Async, RequirePreload = true, UploadTtl = TimeSpan.FromSeconds(3) });
+        try
+        {
+            var library = host.Services.GetRequiredService<CreatorLibrary>();
+            var storage = host.Services.GetRequiredService<CreatorStorage>();
+            using var alice = host.Client("alice");
+            using var browser = host.Client(null);
+            var bytes = Fixture("rgb.png");
+            var first = await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(bytes, "image/png", "Replay"), "rp-1");
+            var pending = await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(bytes, "image/png", "Replay"), "rp-1");
+            Require(pending.Status == 202 && pending.Body["target"] is not null && pending.Body["uploadId"]!.ToString() == first.Body["uploadId"]!.ToString()
+                && pending.Body["expiresAt"]!.ToString() == first.Body["expiresAt"]!.ToString(), "while it waits for its bytes, a replay re-signs within the same lifetime");
+            Require(await Put(browser, first.Body["target"]!, bytes) == 200 && await Put(browser, first.Body["target"]!, bytes) == 412, "a second PUT before processing is 412: it never overwrites");
+            Require(await Deliver(library, storage) == "ready", "the upload is processed");
+            var ready = await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(bytes, "image/png", "Replay"), "rp-1");
+            Require(ready.Status == 200 && ready.Body["status"]!.GetValue<string>() == "ready" && ready.Body["target"] is null && ready.Body["image"]?["id"] is not null,
+                $"after processing, a replay answers 200 ready with the picture and no target: {ready.Body.ToJsonString()}");
+            // The old target still has lifetime left, but its upload is finished: the bytes it writes are never used.
+            Require(await Put(browser, first.Body["target"]!, bytes) == 200 && (await Deliver(library, storage)).StartsWith("ignored"), "a PUT through the old target after processing is ignored by the worker");
+            Require((await Send(alice, HttpMethod.Get, Lib)).Body["images"]!.AsArray().Count == 1, "and no second picture appears");
+            var gif = Fixture("anim.gif");
+            var bad = await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(gif, "image/png", "Bad"), "rp-2");
+            Require(await Put(browser, bad.Body["target"]!, gif) == 200 && (await Deliver(library, storage)).StartsWith("rejected"), "a GIF is rejected");
+            var rejected = await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(gif, "image/png", "Bad"), "rp-2");
+            Require(rejected.Status == 200 && rejected.Body["status"]!.GetValue<string>() == "rejected" && rejected.Body["code"]!.GetValue<string>() == "unsupported" && rejected.Body["target"] is null, "a replay of a rejected upload answers its code, no target");
+            var late = await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(Fixture("rgba.png"), "image/png", "Late"), "rp-3");
+            await Task.Delay(3200);
+            var expired = await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(Fixture("rgba.png"), "image/png", "Late"), "rp-3");
+            Require(expired.Status == 200 && expired.Body["status"]!.GetValue<string>() == "rejected" && expired.Body["code"]!.GetValue<string>() == "expired" && expired.Body["target"] is null,
+                $"a replay past the upload's lifetime finds it expired and is never re-signed: {expired.Body.ToJsonString()}");
+            Require(await Put(browser, late.Body["target"]!, Fixture("rgba.png")) == 403, "and its old target no longer signs");
+            Pass("replays answer the upload as it is: re-signed within the same lifetime while it waits for its bytes; 200 ready with the picture and no target once processed (a PUT through the old target is then ignored, no second picture); 200 rejected with its code and no target; expired, never re-signed, past its lifetime (its old target is refused). A second PUT before processing is 412: quarantine is never overwritten");
+        }
+        finally { await host.DisposeAsync(); }
+    }
+
+    private static async Task Recovery()
+    {
+        var host = Host();
+        try
+        {
+            var library = host.Services.GetRequiredService<CreatorLibrary>();
+            var storage = host.Services.GetRequiredService<CreatorStorage>();
+            using var alice = host.Client("alice");
+            using var bob = host.Client("bob");
+            using var browser = host.Client(null);
+            var waiting = await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(Fixture("rgb.png"), "image/png", "Waiting"), "rc-1");
+            var gif = Fixture("anim.gif");
+            var bad = await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(gif, "image/png", "Bad"), "rc-2");
+            Require(await Put(browser, bad.Body["target"]!, gif) == 200 && (await Deliver(library, storage)).StartsWith("rejected"), "one upload is rejected");
+            await UploadReady(alice, browser, library, storage, Fixture("rgba.png"), "Done");
+            var list = (await Send(alice, HttpMethod.Get, $"{Lib}/uploads")).Body["uploads"]!.AsArray();
+            Require(list.Count == 2 && list.Any(u => u!["name"]!.GetValue<string>() == "Waiting" && u["status"]!.GetValue<string>() == "pending" && u["target"] is null)
+                && list.Any(u => u!["name"]!.GetValue<string>() == "Bad" && u["status"]!.GetValue<string>() == "rejected" && u["code"]!.GetValue<string>() == "unsupported"),
+                $"after a reload the owner's pending and rejected uploads are listed (no targets; finished ones are in the library): {list.ToJsonString()}");
+            Require((await Send(bob, HttpMethod.Get, $"{Lib}/uploads")).Body["uploads"]!.AsArray().Count == 0, "another owner sees none of them");
+            Require((await Send(bob, HttpMethod.Delete, $"{Lib}/uploads/{bad.Body["uploadId"]}")).Status == 404, "nor can dismiss them");
+            Require((await Send(alice, HttpMethod.Delete, $"{Lib}/uploads/{waiting.Body["uploadId"]}")).Status == 409, "an upload under way can't be dismissed");
+            Require((await Send(alice, HttpMethod.Delete, $"{Lib}/uploads/{bad.Body["uploadId"]}")).Status == 204, "a rejected one is dismissed");
+            Require((await Send(alice, HttpMethod.Get, $"{Lib}/uploads")).Body["uploads"]!.AsArray().Count == 1 && (await Send(alice, HttpMethod.Delete, $"{Lib}/uploads/{bad.Body["uploadId"]}")).Status == 404, "and is gone");
+            Pass("recovery after a reload: GET /uploads lists the owner's pending and rejected uploads (with codes, never targets; finished ones are in the library); another owner sees and dismisses none; an upload under way can't be dismissed (409); a rejected one is dismissed (204) and is gone");
+        }
+        finally { await host.DisposeAsync(); }
+    }
+
+    private static (CreatorLibrary Library, CreatorStorage Storage, S3BlobStore Store) Direct(CreatorLibraryOptions options)
+    {
+        var s3 = new CatalogWriterChecks.RecordingS3();
+        var store = new S3BlobStore(s3.Client, "direct-lib", null);
+        var storage = new CreatorStorage("http://storage.local");
+        Storages.Add(storage);
+        return (new CreatorLibrary(store, (_, _) => Task.FromResult<IReadOnlyList<SavedWorld>>([]), (_, _, _) => [], options) { Storage = storage }, storage, store);
+    }
+
+    private static string KeyOf(BeginUploadDto u) => Uri.UnescapeDataString(new Uri(u.Target!.Url).AbsolutePath["/_storage/".Length..]);
+
+    private static async Task StaleAttempt()
+    {
+        var (library, _, store) = Direct(new CreatorLibraryOptions { Transport = CreatorTransport.Async, ProcessingLease = TimeSpan.FromMilliseconds(300) });
+        const string owner = "stale-owner";
+        var bytes = Fixture("rgba.png");
+        var (upload, _, _) = await library.BeginUploadAsync(owner, "Stale", "image/png", bytes.Length, PublishedAssets.Sha256Hex(bytes), "st-1", default);
+        await store.UploadAsync(KeyOf(upload!), new MemoryStream(bytes), new BlobWriteOptions("image/png"), default);
+        // The first attempt stalls after reading its bytes; its lease runs out and a second attempt finishes the upload.
+        var stall = new TaskCompletionSource();
+        var calls = 0;
+        library.BeforeCommit = _ => Interlocked.Increment(ref calls) == 1 ? stall.Task : Task.CompletedTask;
+        var stale = library.ProcessUploadAsync(KeyOf(upload!), default);
+        while (calls == 0) await Task.Delay(10);
+        await Task.Delay(400);
+        var second = await library.ProcessUploadAsync(KeyOf(upload!), default);
+        Require(second == "ready", $"after the stalled attempt's lease, a second attempt takes over and finishes ({second})");
+        var (status, _) = await library.UploadStatusAsync(owner, upload!.UploadId, default);
+        var id = status!.Image!.Id;
+        stall.SetResult();
+        var first = await stale;
+        Require(first.StartsWith("lost"), $"the stalled attempt finds the upload no longer its own ({first})");
+        var hash = CreatorLibrary.OwnerHash(owner);
+        Require((await store.DownloadAsync($"image-library/{hash}/{id}/master.webp", default)) is not null && (await store.DownloadAsync($"image-library/{hash}/{id}/thumbnail.webp", default)) is not null,
+            "and deletes nothing of the picture the second attempt committed");
+        var (link, _) = await library.LinkAsync(owner, id, "master", null, default);
+        Require(link is not null && (await library.ListAsync(owner, default)).Images.Count == 1, "which stays whole and linkable");
+        library.BeforeCommit = null;
+        Pass("fenced cleanup: an attempt that stalls past its 300 ms processing lease is overtaken by a second attempt, which commits; when the stale attempt resumes it finds the upload no longer its own and deletes nothing (not the quarantined object, not the committed master or thumbnail it shares paths with)");
+    }
+
+    private static async Task Bounds()
+    {
+        var host = Host(new CreatorLibraryOptions { Transport = CreatorTransport.Async, RequirePreload = true, MaxActiveUploads = 3, MaxPendingBytes = 40_000, MaxBacklog = 8 });
+        try
+        {
+            var library = host.Services.GetRequiredService<CreatorLibrary>();
+            var storage = host.Services.GetRequiredService<CreatorStorage>();
+            using var alice = host.Client("alice");
+            using var carol = host.Client("carol");
+            using var browser = host.Client(null);
+            var small = Fixture("rgb.png");
+            for (var i = 0; i < 3; i++) Require((await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(Tiny(i), "image/png", $"A{i}"), $"b-{i}")).Status == 202, $"active upload {i + 1} of 3");
+            var fourth = await Send(alice, HttpMethod.Post, $"{Lib}/uploads", Ask(Tiny(9), "image/png", "A3"), "b-3");
+            Require(fourth.Status == 429 && fourth.Body["code"]!.GetValue<string>() == "busy", $"a 4th upload under way is 429 busy: {fourth.Body.ToJsonString()}");
+            var bigBytes = new byte[39_900];
+            var big = await Send(carol, HttpMethod.Post, $"{Lib}/uploads", Ask(bigBytes, "image/png", "Big"), "c-0");
+            Require(big.Status == 202 && (await Send(carol, HttpMethod.Post, $"{Lib}/uploads", Ask(small, "image/png", "More"), "c-1")).Status == 429, "declared bytes under way are bounded too (40,000 per owner)");
+            // The global backlog: the worker's queue past its bound makes new work wait.
+            for (var i = 0; i < 8; i++) await storage.ObjectCreated.Writer.WriteAsync($"quarantine/{new string('0', 32)}/up-{new string('x', 20)}");
+            var dave = host.Client("dave");
+            var waitAsk = await Send(dave, HttpMethod.Post, $"{Lib}/uploads", Ask(small, "image/png", "Wait"), "d-0");
+            Require(waitAsk.Status == 503 && waitAsk.Body["code"]!.GetValue<string>() == "busy", $"with 8 events queued (the bound), a new upload is 503 busy: {waitAsk.Body.ToJsonString()}");
+            while (storage.ObjectCreated.Reader.TryRead(out var key)) await library.ProcessUploadAsync(key, default);
+            Require((await Send(dave, HttpMethod.Post, $"{Lib}/uploads", Ask(small, "image/png", "Wait"), "d-1")).Status == 202, "once the backlog drains, it is accepted");
+            // The worker never reads past what was declared: an object larger than declared is rejected from its size.
+            var declared = await Send(dave, HttpMethod.Post, $"{Lib}/uploads", Ask(small, "image/png", "Larger"), "d-2");
+            var store = new S3BlobStore(host.S3.Client, "fake-image-library", null);
+            var key2 = Uri.UnescapeDataString(new Uri(declared.Body["target"]!["url"]!.GetValue<string>()).AbsolutePath["/_storage/".Length..]);
+            await store.UploadAsync(key2, new MemoryStream(new byte[9 * 1024 * 1024]), new BlobWriteOptions("image/png"), default);
+            Require((await library.ProcessUploadAsync(key2, default)) == "rejected: integrity", "a 9 MB object under a declared small upload is rejected as integrity from its size, never read");
+            Pass("bounds: at most 3 uploads under way per owner (a 4th is 429 busy) and 40,000 declared bytes under way per owner; past the worker's backlog bound (8 queued events) new uploads are 503 busy until it drains; the worker checks an object's size before reading and never reads past what was declared (a 9 MB object under a small declared upload is rejected as integrity)");
+        }
+        finally { await host.DisposeAsync(); }
+    }
+
+    private static async Task LostEvents()
+    {
+        var (library, storage, store) = Direct(new CreatorLibraryOptions { Transport = CreatorTransport.Async, ProcessingLease = TimeSpan.FromMilliseconds(300) });
+        const string owner = "lost-owner";
+        var bytes = Fixture("rgb.png");
+        // A lost storage event: the bytes are there, nothing wakes the worker; the sweep queues it again.
+        var (a, _, _) = await library.BeginUploadAsync(owner, "Lost event", "image/png", bytes.Length, PublishedAssets.Sha256Hex(bytes), "le-1", default);
+        await store.UploadAsync(KeyOf(a!), new MemoryStream(bytes), new BlobWriteOptions("image/png"), default);
+        var swept = await library.SweepAsync(owner, default);
+        Require(swept.Requeued == 1 && storage.ObjectCreated.Reader.TryRead(out var requeued) && await library.ProcessUploadAsync(requeued!, default) == "ready", $"a lost event is queued again by the sweep and the upload finishes ({swept})");
+        // A lost lease: a worker that stopped mid-way; after its lease the sweep queues the event again.
+        var other = Fixture("rgba.png");
+        var (b, _, _) = await library.BeginUploadAsync(owner, "Lost lease", "image/png", other.Length, PublishedAssets.Sha256Hex(other), "le-2", default);
+        await store.UploadAsync(KeyOf(b!), new MemoryStream(other), new BlobWriteOptions("image/png"), default);
+        library.BeforeCommit = _ => throw new IOException("the worker stopped");
+        var crashed = false;
+        try { await library.ProcessUploadAsync(KeyOf(b!), default); } catch (IOException) { crashed = true; }
+        library.BeforeCommit = null;
+        var (mid, _) = await library.UploadStatusAsync(owner, b!.UploadId, default);
+        Require(crashed && mid!.Status == "processing", "the worker stopped with the upload taken");
+        Require((await library.SweepAsync(owner, default)).Requeued == 0, "while its lease holds, the sweep leaves it alone");
+        await Task.Delay(400);
+        var after = await library.SweepAsync(owner, default);
+        Require(after.Requeued == 1 && storage.ObjectCreated.Reader.TryRead(out var again) && await library.ProcessUploadAsync(again!, default) == "ready", $"after the lease, the sweep queues it again and it finishes ({after})");
+        Require((await library.ListAsync(owner, default)).Images.Count == 2, "both uploads became pictures");
+        Pass("lost events and leases: bytes whose storage event was lost are found by the sweep and queued again; a worker that stopped mid-way holds the upload only for its lease, after which the sweep queues it again; both finish as pictures");
+    }
+
+    private static byte[] Tiny(int seed)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(16, 16));
+        surface.Canvas.Clear(new SkiaSharp.SKColor((byte)(seed * 37), (byte)(seed * 91), (byte)(seed * 13)));
+        using var snapshot = surface.Snapshot();
+        using var png = snapshot.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return png.ToArray();
     }
 
     private static void Secret()

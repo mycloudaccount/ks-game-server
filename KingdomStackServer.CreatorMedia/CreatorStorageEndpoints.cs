@@ -55,7 +55,9 @@ internal sealed class CreatorStorageEndpoints(CreatorStorage storage, IBlobStore
         if (checksum != Convert.ToBase64String(Convert.FromHexString(s.Sha))) return Cors(c, Results.StatusCode(403));
         var body = await CreatorLibraryEndpoints.ReadBounded(c.Request, (int)Math.Min(s.Length, CreatorLimits.MaxInputBytes), c.RequestAborted);
         if (body is null || body.Length != s.Length || PublishedAssets.Sha256Hex(body) != s.Sha) return Cors(c, Results.StatusCode(400));
-        await store.UploadAsync(key, new MemoryStream(body), new BlobWriteOptions(s.Type), c.RequestAborted);
+        // No overwrite: a second PUT while the object is still there answers 412 (it was received; poll the upload).
+        try { await store.UploadAsync(key, new MemoryStream(body), new BlobWriteOptions(s.Type, null, BlobWriteCondition.IfNotExists), c.RequestAborted); }
+        catch (BlobConditionFailedException) { return Cors(c, Results.StatusCode(412)); }
         // The bucket's object-created notification.
         await storage.ObjectCreated.Writer.WriteAsync(key, c.RequestAborted);
         return Cors(c, Results.Ok());
@@ -78,7 +80,22 @@ internal sealed class CreatorWorker(CreatorLibrary library, CreatorStorage stora
 {
     internal readonly List<string> Outcomes = [];
 
-    protected override Task ExecuteAsync(CancellationToken stoppingToken) => Task.WhenAll(Uploads(stoppingToken), Variants(stoppingToken));
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) => Task.WhenAll(Uploads(stoppingToken), Variants(stoppingToken), Sweeps(stoppingToken));
+
+    /// <summary>The periodic pass: expiry, lost events and leases re-queued, orphans removed.</summary>
+    private async Task Sweeps(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(library.Limits.SweepEvery);
+        while (await timer.WaitForNextTickAsync(ct))
+        {
+            try
+            {
+                var report = await library.SweepAllAsync(ct);
+                lock (Outcomes) Outcomes.Add($"sweep {report}");
+            }
+            catch (Exception e) when (e is not OperationCanceledException) { lock (Outcomes) Outcomes.Add("sweep failed: " + e.GetType().Name); }
+        }
+    }
 
     private async Task Uploads(CancellationToken ct)
     {

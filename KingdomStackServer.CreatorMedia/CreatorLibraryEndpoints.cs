@@ -35,8 +35,12 @@ internal sealed class CreatorLibraryEndpoints(CreatorLibrary library) : IOptiona
                 var (upload, replayed, error) = await library.BeginUploadAsync(owner, body.Name, body.ContentType, body.Bytes, body.Sha256, c.Request.Headers["Idempotency-Key"].ToString(), ct);
                 if (upload is null) return Error(c, error!);
                 if (replayed) c.Response.Headers["Idempotent-Replayed"] = "true";
-                return Results.Json(upload, Json, statusCode: 202);
+                // 202 while under way; a replay of a finished upload answers 200 with its outcome and no target.
+                return Results.Json(upload, Json, statusCode: upload.Status is "pending" or "processing" ? 202 : 200);
             }));
+            group.MapGet("/uploads", (HttpContext c, CancellationToken _) => Owner(c, async (owner, ct) => Ok(c, new { uploads = await library.ListUploadsAsync(owner, ct) })));
+            group.MapDelete("/uploads/{uploadId}", (HttpContext c, string uploadId) => Owner(c, async (owner, ct) =>
+                await library.DismissUploadAsync(owner, uploadId, ct) is { } error ? Error(c, error) : Results.NoContent()));
             group.MapGet("/uploads/{uploadId}", (HttpContext c, string uploadId) => Owner(c, async (owner, ct) =>
             {
                 var (status, error) = await library.UploadStatusAsync(owner, uploadId, ct);

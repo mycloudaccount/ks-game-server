@@ -23,6 +23,12 @@ internal interface IAuthoritativeMedia
 {
     CuratedImage? Image(string library, string id);
     CuratedSound? Sound(string id);
+
+    /// <summary>
+    /// The bytes of one variant of a picture this source returned, by variant key, or null when it has none. A source
+    /// with fixed renditions looks it up; the curated library renders it from the verified source.
+    /// </summary>
+    byte[]? Rendition(CuratedImage image, string key) => image.Renditions.TryGetValue(key, out var bytes) ? bytes : null;
 }
 
 /// <summary>A media reference as the save states it, with the role it plays.</summary>
@@ -157,7 +163,7 @@ internal static class PublishedAssetsSources
                 if (Framing(reference.Fit, reference.FocusX, reference.FocusY, out var fx, out var fy) is not { } framing)
                 { problems.Add($"{reference.Where}: the picture framing is not valid (cover with a focus between 0 and 1, or contain)."); continue; }
                 var key = $"v1:{source.ContentHash}{framing}";
-                if (!source.Renditions.TryGetValue(key, out var bytes)) { problems.Add($"{reference.Where}: the curated library has no {fit} rendition of {reference.Id} at this framing."); continue; }
+                if (media.Rendition(source, key) is not { } bytes) { problems.Add($"{reference.Where}: the curated library has no {fit} rendition of {reference.Id} at this framing."); continue; }
                 var sniffed = MediaSniff.Image(bytes);
                 if (sniffed.Kind is not ("webp" or "png" or "jpeg") || sniffed.Animated || MediaSniff.Dimensions(bytes, sniffed.Kind) is not { } size || size.W != OutW || size.H != OutH)
                 { problems.Add($"{reference.Where}: the curated rendition of {reference.Id} is not a still {OutW}×{OutH} WebP, PNG or JPEG."); continue; }

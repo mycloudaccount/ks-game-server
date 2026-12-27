@@ -9,6 +9,9 @@ using ApiHost = CatalogWriterChecks.ApiHost;
 // curated media. Real Kestrel on 127.0.0.1 only, an ephemeral port by default, no cloud, no credentials: a request is
 // signed in as whatever user its X-Test-User header names (local test authentication only).
 // Run: dotnet run -c Release --project tools/PlacementHttp -- --serve [port]
+// Or, on the real curated library (batch 11: the #156 pictures and the ks-content sounds, pinned and rendered or
+// measured on the server; needs KS_CURATED_IMAGES and KS_CONTENT_DIR as for --catalog-batch11):
+//      dotnet run -c Release --project tools/PlacementHttp -- --serve-curated [port]
 // It prints one JSON line (origin, header, media ids) and serves until stdin reads "stop" or closes.
 internal static class LocalServe
 {
@@ -31,11 +34,13 @@ internal static class LocalServe
         return media;
     }
 
-    internal static async Task Run(int port)
+    internal static async Task Run(int port, bool curated = false)
     {
         FakePublication.UseAdapter = true;
         var storage = new FakePublication();
-        var media = Media();
+        var fixture = curated ? null : Media();
+        IAuthoritativeMedia media = curated ? Batch11Checks.Library() : fixture!;
+        var catalog = curated ? CuratedCatalog.Parse(File.ReadAllText(Path.Combine(Batch11Checks.Dir, "curated-media-v1.json"))) : null;
         var host = new ApiHost(storage, catalog: true, media: media, deferStart: true);
         host.UseKestrel(options => options.Listen(IPAddress.Loopback, port));
         host.StartServer();
@@ -45,8 +50,13 @@ internal static class LocalServe
             {
                 origin = host.ClientOptions.BaseAddress.ToString().TrimEnd('/'),
                 userHeader = CatalogWriterChecks.HeaderAuth.Header,
-                curatedImages = media.Images.Values.Select(i => new { library = i.Library, id = i.Id, contentHash = i.ContentHash, variants = i.Renditions.Keys.Order(StringComparer.Ordinal) }),
-                sounds = media.Sounds.Values.Select(s => new { id = s.Id, frames = s.Frames, sampleRate = s.SampleRate, channels = s.Channels }),
+                media = curated ? "curated library (rendered and measured on the server)" : "fixture",
+                curatedImages = catalog is not null
+                    ? catalog.Images.Select(i => (object)new { library = "curated", id = i.Id, contentHash = i.Sha256, variants = "any cover focus or contain, rendered on publish" })
+                    : fixture!.Images.Values.Select(i => (object)new { library = i.Library, id = i.Id, contentHash = i.ContentHash, variants = i.Renditions.Keys.Order(StringComparer.Ordinal) }),
+                sounds = catalog is not null
+                    ? catalog.Sounds.Select(s => media.Sound(s.Id) is { } m ? new { id = s.Id, frames = m.Frames, sampleRate = m.SampleRate, channels = m.Channels } : null)
+                    : fixture!.Sounds.Values.Select(s => new { id = s.Id, frames = s.Frames, sampleRate = s.SampleRate, channels = s.Channels }),
                 routes = new[] { "POST /api/games", "POST /api/worlds/preview-chunks", "POST /api/worlds/publish", "GET /api/worlds/{id}", "DELETE /api/worlds/{id}", "GET /assets/{version}/manifest.json", "GET /assets/{version}/{bytesHash}", "POST /api/games/{fromId}/move" },
             }));
             while (await Console.In.ReadLineAsync() is { } line && line.Trim() != "stop") { }

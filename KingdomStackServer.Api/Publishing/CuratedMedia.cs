@@ -1,0 +1,177 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace KingdomStackServer.Api.Publishing;
+
+// #155 batch 11: the curated library as a real authoritative media source. A pinned catalog names each picture and
+// sound by id, its file and the SHA-256 of that file; the bytes come from local content roots (the #156 environment
+// art and the ks-content sound library). A file that is missing, too large or doesn't match its pin is not in the
+// library. Pictures are decoded and their one 1600x900 variant rendered on the server (CuratedRenditions); sounds
+// are measured on the server from their own MP3 frame headers (Mp3Measure). Nothing here trusts a client, and the
+// production composition doesn't create it, so publishing media there still fails closed.
+
+/// <summary>One catalog entry: an id, its file relative to its root, and the file's pinned SHA-256.</summary>
+internal sealed record CuratedEntry(string Id, string File, string Sha256);
+
+/// <summary>The pinned curated catalog (curated-media-v1.json).</summary>
+internal sealed record CuratedCatalog(IReadOnlyList<CuratedEntry> Images, IReadOnlyList<CuratedEntry> Sounds)
+{
+    private static readonly System.Text.RegularExpressions.Regex File = new(@"^[a-z0-9_-]+(/[a-z0-9_-]+)*\.(png|mp3)\z");
+
+    /// <summary>Reads and checks the catalog: unique ids that satisfy the payload's id rules, safe relative paths, hashes.</summary>
+    internal static CuratedCatalog Parse(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        if (root.GetProperty("schema").GetInt32() != 1) throw new InvalidDataException("curated catalog: unknown schema");
+        List<CuratedEntry> Read(string name, System.Text.RegularExpressions.Regex id, string extension)
+        {
+            var list = new List<CuratedEntry>();
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var e in root.GetProperty(name).EnumerateArray())
+            {
+                var entry = new CuratedEntry(e.GetProperty("id").GetString()!, e.GetProperty("file").GetString()!, e.GetProperty("sha256").GetString()!);
+                if (!id.IsMatch(entry.Id) || !ids.Add(entry.Id)) throw new InvalidDataException($"curated catalog: bad or repeated id {entry.Id}");
+                if (!File.IsMatch(entry.File) || !entry.File.EndsWith(extension, StringComparison.Ordinal)) throw new InvalidDataException($"curated catalog: bad file {entry.File}");
+                if (!PublishedAssets.IsHash(entry.Sha256)) throw new InvalidDataException($"curated catalog: bad hash for {entry.Id}");
+                list.Add(entry);
+            }
+            return list;
+        }
+        return new CuratedCatalog(Read("images", new(@"^[a-z0-9][a-z0-9-]{2,63}\z"), ".png"), Read("sounds", new(@"^[A-Za-z0-9._-]{1,80}\z"), ".mp3"));
+    }
+}
+
+/// <summary>The curated library read from local roots, checked against the pinned catalog on every read.</summary>
+internal sealed class LocalCuratedMedia(CuratedCatalog catalog, string imagesRoot, string soundsRoot) : IAuthoritativeMedia
+{
+    /// <summary>The largest curated file read: a source picture or a sound (the publish limit for sounds is 4 MB).</summary>
+    internal const int MaxFileBytes = 16 * 1024 * 1024;
+
+    private readonly Dictionary<string, CuratedEntry> images = catalog.Images.ToDictionary(e => e.Id, StringComparer.Ordinal);
+    private readonly Dictionary<string, CuratedEntry> sounds = catalog.Sounds.ToDictionary(e => e.Id, StringComparer.Ordinal);
+
+    /// <summary>Why the last refused read was refused, for the checks and the host log. Never shown to a client.</summary>
+    internal string? LastProblem { get; private set; }
+
+    private byte[]? ReadPinned(string root, CuratedEntry entry)
+    {
+        var path = Path.GetFullPath(Path.Combine(root, entry.File));
+        if (!path.StartsWith(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        { LastProblem = $"{entry.Id}: the file is outside its root"; return null; }
+        var info = new FileInfo(path);
+        if (!info.Exists) { LastProblem = $"{entry.Id}: {entry.File} is missing"; return null; }
+        if (info.Length > MaxFileBytes) { LastProblem = $"{entry.Id}: {entry.File} is larger than {MaxFileBytes} bytes"; return null; }
+        var bytes = File.ReadAllBytes(path);
+        if (PublishedAssets.Sha256Hex(bytes) != entry.Sha256) { LastProblem = $"{entry.Id}: {entry.File} doesn't match its pinned SHA-256"; return null; }
+        return bytes;
+    }
+
+    public CuratedImage? Image(string library, string id)
+    {
+        if (library != "curated" || !images.TryGetValue(id, out var entry)) return null;
+        if (ReadPinned(imagesRoot, entry) is null) return null;
+        // The source hash is the pinned file hash; variants are rendered on demand from the same verified bytes.
+        return new CuratedImage("curated", id, entry.Sha256, new Dictionary<string, byte[]>());
+    }
+
+    public byte[]? Rendition(CuratedImage image, string key)
+    {
+        if (!images.TryGetValue(image.Id, out var entry) || entry.Sha256 != image.ContentHash) return null;
+        if (CuratedRenditions.FramingOf(key, entry.Sha256) is not { } framing) { LastProblem = $"{image.Id}: {key} is not a variant key"; return null; }
+        // Read and verify again, so the pixels rendered are exactly the pinned file's.
+        if (ReadPinned(imagesRoot, entry) is not { } bytes) return null;
+        var (decoded, problem) = PngDecoder.Decode(bytes);
+        if (decoded is null) { LastProblem = $"{image.Id}: {problem}"; return null; }
+        var plan = CuratedRenditions.Plan(decoded.Width, decoded.Height, framing.Fit, framing.X, framing.Y);
+        if (plan.MasterScaled) { LastProblem = $"{image.Id}: sources over {CuratedRenditions.MasterLongSide} pixels are not supported"; return null; }
+        var pixels = CuratedRenditions.Render(decoded, plan);
+        return JpegEncoder.Encode(PublishedAssetsSources.OutW, PublishedAssetsSources.OutH, pixels, CuratedRenditions.Quality);
+    }
+
+    public CuratedSound? Sound(string id)
+    {
+        if (!sounds.TryGetValue(id, out var entry) || ReadPinned(soundsRoot, entry) is not { } bytes) return null;
+        var (measured, problem) = Mp3Measure.Measure(bytes);
+        if (measured is not { } m) { LastProblem = $"{id}: {problem}"; return null; }
+        return new CuratedSound(id, entry.Sha256, bytes, m.Frames, m.SampleRate, m.Channels);
+    }
+}
+
+/// <summary>
+/// An MP3's decoded length from its frame headers, as a browser decodes it: MPEG-1, -2 or -2.5 Layer III, a constant
+/// sample rate and channel count, every frame complete. A leading Xing/Info or VBRI tag frame carries no audio and is
+/// not counted. An ID3v2 tag at the start and an ID3v1 or APEv2 tag at the end are skipped; anything else (free
+/// format, another layer, a change of rate or channels, a truncated frame, garbage between frames) is refused.
+/// </summary>
+internal static class Mp3Measure
+{
+    private static readonly int[] RatesMpeg1 = [44100, 48000, 32000];
+    private static readonly int[] BitratesV1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    private static readonly int[] BitratesV2L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
+    internal sealed record Header(int Version, int SampleRate, int Channels, int Length, int SamplesPerFrame);
+
+    /// <summary>Version 1 (MPEG-1), 2 (MPEG-2) or 25 (MPEG-2.5).</summary>
+    internal static Header? ReadHeader(byte[] b, int at)
+    {
+        if (at + 4 > b.Length || b[at] != 0xff || (b[at + 1] & 0xe0) != 0xe0) return null;
+        var version = (b[at + 1] >> 3) & 3;
+        var layer = (b[at + 1] >> 1) & 3;
+        var bitrateIndex = b[at + 2] >> 4;
+        var rateIndex = (b[at + 2] >> 2) & 3;
+        if (version == 1 || layer != 1 || bitrateIndex is 0 or 15 || rateIndex == 3) return null;
+        var v = version switch { 3 => 1, 2 => 2, _ => 25 };
+        var rate = RatesMpeg1[rateIndex] / (v == 1 ? 1 : v == 2 ? 2 : 4);
+        var bitrate = (v == 1 ? BitratesV1L3 : BitratesV2L3)[bitrateIndex] * 1000;
+        var padding = (b[at + 2] >> 1) & 1;
+        var channels = (b[at + 3] >> 6) == 3 ? 1 : 2;
+        var length = (v == 1 ? 144 : 72) * bitrate / rate + padding;
+        return new Header(v, rate, channels, length, v == 1 ? 1152 : 576);
+    }
+
+    internal static ((long Frames, int SampleRate, int Channels)? Measured, string? Problem) Measure(byte[] b)
+    {
+        var at = 0;
+        if (b.Length >= 10 && b[0] == 'I' && b[1] == 'D' && b[2] == '3')
+        {
+            if ((b[6] | b[7] | b[8] | b[9]) >= 0x80) return (null, "the ID3v2 size is not syncsafe");
+            var size = (b[6] << 21) | (b[7] << 14) | (b[8] << 7) | b[9];
+            at = 10 + size + ((b[5] & 0x10) != 0 ? 10 : 0);
+        }
+        var end = b.Length;
+        if (end - at >= 128 && b[end - 128] == 'T' && b[end - 127] == 'A' && b[end - 126] == 'G') end -= 128;
+        if (end - at >= 32 && System.Text.Encoding.ASCII.GetString(b, end - 32, 8) == "APETAGEX")
+        {
+            var size = BitConverter.ToInt32(b, end - 20);
+            var hasHeader = (b[end - 9] & 0x80) != 0;
+            end -= size + (hasHeader ? 32 : 0);
+            if (end < at) return (null, "the APE tag is larger than the file");
+        }
+        Header? first = null;
+        long frames = 0;
+        var index = 0;
+        while (at < end)
+        {
+            if (ReadHeader(b, at) is not { } header) return (null, $"no valid Layer III frame at byte {at}");
+            if (at + header.Length > end) return (null, $"the frame at byte {at} is truncated");
+            first ??= header;
+            if (header.Version != first.Version || header.SampleRate != first.SampleRate || header.Channels != first.Channels)
+                return (null, $"the frame at byte {at} changes the version, rate or channels");
+            if (index == 0 && IsTagFrame(b, at, header)) { at += header.Length; index++; continue; }
+            frames += header.SamplesPerFrame;
+            at += header.Length;
+            index++;
+        }
+        if (first is null || frames == 0) return (null, "there are no audio frames");
+        return ((frames, first.SampleRate, first.Channels), null);
+    }
+
+    /// <summary>A Xing/Info tag after the side information, or a VBRI tag 32 bytes after the header.</summary>
+    private static bool IsTagFrame(byte[] b, int at, Header header)
+    {
+        var side = header.Version == 1 ? (header.Channels == 1 ? 17 : 32) : (header.Channels == 1 ? 9 : 17);
+        string Tag(int offset) => at + offset + 4 <= b.Length ? System.Text.Encoding.ASCII.GetString(b, at + offset, 4) : "";
+        return Tag(4 + side) is "Xing" or "Info" || Tag(36) == "VBRI";
+    }
+}

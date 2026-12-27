@@ -77,7 +77,11 @@ else
 builder.Services.AddSingleton<AzureBlobProxyService>();
 builder.AddNakamaSessions();
 builder.AddWorlds();
-// #155 creator image library: off unless CreatorLibrary:Enabled (registers nothing by default).
+// #155 publishing: each composition is off unless its own Enabled flag is true (each registers nothing by default).
+// The curated release (CuratedMedia), the verified catalog registry (PublishingCatalog), then the creator image
+// library (CreatorLibrary), which refuses to start without the other two.
+KingdomStackServer.Api.Publishing.CuratedComposition.AddCuratedMedia(builder);
+KingdomStackServer.Api.Publishing.CatalogComposition.AddPublishingCatalog(builder);
 KingdomStackServer.Api.Publishing.Creator.CreatorComposition.AddCreatorLibrary(builder);
 builder.Services.AddControllers(options =>
 {

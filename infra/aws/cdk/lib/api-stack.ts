@@ -9,6 +9,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import { Construct } from "constructs";
 import { CreatorMedia } from "./creator-media.js";
+import { PublishingCatalog } from "./publishing-catalog.js";
 
 export interface KingdomStackApiStackProps extends cdk.StackProps {
   /** "dev" or "prod"; used in SSM parameter paths. */
@@ -33,7 +34,19 @@ export interface KingdomStackApiStackProps extends cdk.StackProps {
    * private media bucket, the worker queue and DLQ, the worker and sweep functions, least-privilege grants, and the
    * /assets/* behavior to the API. The API's CreatorLibrary__Enabled stays "false" until a reviewed activation.
    */
-  creatorMedia?: { workerCodePath: string; studioOrigins: string[]; workerMemoryMb?: number; workerConcurrency?: number };
+  creatorMedia?: {
+    workerCodePath: string;
+    studioOrigins: string[];
+    workerMemoryMb?: number;
+    workerConcurrency?: number;
+    /** The curated release the API is pinned to: its versioned prefix in the media bucket and its catalog's SHA-256. */
+    curated?: { prefix: string; catalogSha256: string };
+  };
+  /**
+   * #155 verified catalog registry storage (prepared offline; no stage sets it in bin/app.ts): the DynamoDB table and
+   * the private bodies bucket, with the API's least-privilege grants. PublishingCatalog__Enabled stays "false".
+   */
+  publishingCatalog?: boolean;
 }
 
 /**
@@ -181,6 +194,7 @@ function handler(event) {
     const creatorMedia = props.creatorMedia
       ? new CreatorMedia(this, "CreatorMedia", { stage: props.stage, api: fn, ...props.creatorMedia })
       : undefined;
+    if (props.publishingCatalog) new PublishingCatalog(this, "PublishingCatalog", { stage: props.stage, api: fn });
 
     const distribution = new cloudfront.Distribution(this, "Site", {
       comment: `Kingdom Stack ${props.stage}`,
@@ -224,9 +238,11 @@ function handler(event) {
           cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
         },
         // Published worlds' pictures and sounds (#155): verified on every read by the API, never cached (no-store).
+        // Only /assets/{16-character version}/...: Explorer's own build files are /assets/{name}-{hash}.{ext} at
+        // the site root (one segment, served by the default S3 behavior), and must never reach the API.
         ...(creatorMedia
           ? {
-              "/assets/*": {
+              "/assets/????????????????/*": {
                 origin: apiOrigin,
                 viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,

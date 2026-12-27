@@ -439,10 +439,14 @@ internal static class CatalogWriterChecks
         // #155 batch 14: extra configuration, e.g. the production creator composition (CreatorLibrary:Enabled).
         private readonly IReadOnlyDictionary<string, string>? settings;
         internal ConditionalRegistry? Registry => registry;
+        private readonly Action<IServiceCollection>? extraServices;
+        private readonly bool composed;
         internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null, bool requireRevision = false, IAuthoritativeMedia? media = null, bool deferStart = false,
             bool creatorLibrary = false, KingdomStackServer.Api.Publishing.Creator.CreatorLibraryOptions? creatorOptions = null,
-            string storageOrigin = "http://storage.local", bool creatorWorker = true, IReadOnlyDictionary<string, string>? settings = null)
+            string storageOrigin = "http://storage.local", bool creatorWorker = true, IReadOnlyDictionary<string, string>? settings = null, Action<IServiceCollection>? extraServices = null, bool composed = false)
         {
+            this.extraServices = extraServices;
+            this.composed = composed;
             this.storageOrigin = storageOrigin;
             this.settings = settings;
             this.creatorWorker = creatorWorker;
@@ -487,7 +491,7 @@ internal static class CatalogWriterChecks
                 builder.UseSetting(key, value);
             builder.ConfigureTestServices(services =>
             {
-                foreach (var d in services.Where(d => d.ServiceType == typeof(IAmazonS3) || d.ServiceType == typeof(WorldRegistry)).ToList()) services.Remove(d);
+                foreach (var d in services.Where(d => d.ServiceType == typeof(IAmazonS3) || (!composed && d.ServiceType == typeof(WorldRegistry))).ToList()) services.Remove(d);
                 services.AddSingleton(S3.Client);
                 if (creatorLibrary)
                 {
@@ -522,7 +526,8 @@ internal static class CatalogWriterChecks
                     services.AddSingleton<ICreatorReferenceFence>(sp => sp.GetRequiredService<KingdomStackServer.Api.Publishing.Creator.CreatorLibrary>());
                     services.AddSingleton<IOptionalEndpoints>(sp => new KingdomStackServer.Api.Publishing.Creator.CreatorLibraryEndpoints(sp.GetRequiredService<KingdomStackServer.Api.Publishing.Creator.CreatorLibrary>()));
                 }
-                services.AddSingleton(sp =>
+                // A production composition under test (composed: true) keeps its own registry.
+                if (!composed) services.AddSingleton(sp =>
                 {
                     if (withRegistry) registry = new ConditionalRegistry(storage) { Media = media };
                     if (registry is not null && creatorLibrary) registry.Creator = sp.GetRequiredService<KingdomStackServer.Api.Publishing.Creator.CreatorLibrary>();
@@ -552,6 +557,8 @@ internal static class CatalogWriterChecks
                     });
                 // The registry's own request gate and error mapping, as the separately reviewed composition would add it.
                 services.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter>(_ => new DispatchFilter(() => registry));
+                // A composition under test may replace services (for example the cloud clients) after the test host's own.
+                extraServices?.Invoke(services);
                 services.AddAuthentication().AddScheme<AuthenticationSchemeOptions, HeaderAuth>(HeaderAuth.Scheme, _ => { });
                 services.PostConfigure<AuthenticationOptions>(o => o.DefaultAuthenticateScheme = HeaderAuth.Scheme);
             });

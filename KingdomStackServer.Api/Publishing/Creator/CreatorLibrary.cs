@@ -61,8 +61,13 @@ internal sealed class PendingUpload
     public bool Active(DateTimeOffset now) => Status is "pending" or "processing";
 }
 
-/// <summary>A framing asked for and not rendered yet (batch 13's asynchronous variants).</summary>
-internal sealed record PendingVariant(string Fit, double? FocusX, double? FocusY, DateTimeOffset RequestedAt);
+/// <summary>
+/// A framing asked for and not rendered yet (batch 13's asynchronous variants). A render attempt takes it under a
+/// lease (LeaseUntil, Attempt); a lost job, event or attempt is queued again by the sweep once the lease (or, never
+/// taken, the request) is older than the render lease, and after MaxRenderAttempts it fails once with render-failed.
+/// </summary>
+internal sealed record PendingVariant(string Fit, double? FocusX, double? FocusY, DateTimeOffset RequestedAt,
+    DateTimeOffset? LeaseUntil = null, int Attempts = 0, string? Attempt = null);
 internal sealed record FailedVariant(string Code, int Status, string Message);
 
 internal sealed class ImageRecord
@@ -117,6 +122,13 @@ internal sealed class CreatorLibraryOptions
     public int MaxBacklog { get; init; } = 64;
     /// <summary>How often the background worker sweeps every library (expiry, lost events and leases, orphans).</summary>
     public TimeSpan SweepEvery { get; init; } = TimeSpan.FromSeconds(30);
+    /// <summary>How long one render attempt holds a pending framing (the worker's timeout); also how long a framing may
+    /// wait for its job before the sweep queues it again.</summary>
+    public TimeSpan RenderLease { get; init; } = TimeSpan.FromMinutes(2);
+    /// <summary>Render attempts before a framing fails with render-failed (answered once; asking again starts over).</summary>
+    public int MaxRenderAttempts { get; init; } = 3;
+    /// <summary>At most this many lost framings one sweep of one library queues again (bounds a sweep's work).</summary>
+    public int MaxSweepRenders { get; init; } = 8;
 }
 
 internal enum CreatorTransport { Inline, Async }
@@ -131,6 +143,8 @@ internal sealed partial class CreatorLibrary(
     CreatorLibraryOptions? options = null) : ICreatorPictures, ICreatorReferenceFence
 {
     internal const int MaxVariantBytes = 2 * 1024 * 1024;
+    /// <summary>The largest stored master a render reads (a lossless WebP at most 4096 on its long side).</summary>
+    internal const long MaxMasterBytes = 64L * 1024 * 1024;
     private const int Attempts = 16;
     private readonly CreatorLibraryOptions limits = options ?? new();
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);

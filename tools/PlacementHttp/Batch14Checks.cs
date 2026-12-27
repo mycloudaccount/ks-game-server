@@ -9,6 +9,7 @@ using KingdomStackServer.Api.Publishing.Creator;
 using KingdomStackServer.Api.Storage;
 using KingdomStackServer.CreatorWorker;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using ApiHost = CatalogWriterChecks.ApiHost;
 // #155 batch 14: deployment preparation, offline (Hazel, #153 8129457308). No AWS call is made anywhere here.
 // 1. The S3 signer's pre-signed URLs (computed locally with placeholder credentials) bind exactly what the local stand-in
@@ -35,7 +36,7 @@ internal static class Batch14Checks
             throw new InvalidDataException("FAIL batch14: creator-fixtures not found");
         }
     }
-    private static byte[] Fixture(string name) => File.ReadAllBytes(Path.Combine(FixtureDir, name));
+    internal static byte[] Fixture(string name) => File.ReadAllBytes(Path.Combine(FixtureDir, name));
 
     internal static async Task Run()
     {
@@ -113,14 +114,14 @@ internal static class Batch14Checks
         Pass($"S3 signer (offline, placeholder credentials): a PUT is https to the media bucket with SigV4 signed headers {q["X-Amz-SignedHeaders"]} (exact length, type, SHA-256 checksum, If-None-Match: * so S3 refuses a second write), living at most the upload's 15 minutes; the browser is told to send exactly those headers; a GET link signs only the host for at most 5 minutes; the secret is in neither");
     }
 
-    private sealed class Logger : ILambdaLogger
+    internal sealed class Logger : ILambdaLogger
     {
         internal readonly List<string> Lines = [];
         public void Log(string message) { lock (Lines) Lines.Add(message); }
         public void LogLine(string message) { lock (Lines) Lines.Add(message); }
     }
 
-    private sealed class Context : ILambdaContext
+    internal sealed class Context : ILambdaContext
     {
         internal readonly Logger Log = new();
         public string AwsRequestId => "local";
@@ -137,7 +138,7 @@ internal static class Batch14Checks
     }
 
     /// <summary>An S3 event notification as SQS delivers it (keys URL-encoded the way S3 encodes them).</summary>
-    private static SQSEvent Notification(string id, params string[] keys) => new()
+    internal static SQSEvent Notification(string id, params string[] keys) => new()
     {
         Records = [new SQSEvent.SQSMessage
         {
@@ -239,7 +240,12 @@ internal static class Batch14Checks
         Require(threw, "enabled without a bucket, startup refuses");
         // Enabled, end to end with the worker function over the same bucket (MemoryS3 stands in for S3).
         var host = new ApiHost(new FakePublication(), catalog: true, media: Batch7Checks.Media(),
-            settings: new Dictionary<string, string> { ["CreatorLibrary:Enabled"] = "true", ["CreatorLibrary:Bucket"] = "media-dev" });
+            settings: new Dictionary<string, string> { ["CreatorLibrary:Enabled"] = "true", ["CreatorLibrary:Bucket"] = "media-dev", ["CreatorLibrary:QueueUrl"] = "https://sqs.invalid/worker" },
+            extraServices: services =>
+            {
+                services.RemoveAll<Amazon.SQS.IAmazonSQS>();
+                services.AddSingleton(FakeSdk<Amazon.SQS.IAmazonSQS>.Create((_, _) => new Amazon.SQS.Model.GetQueueAttributesResponse { Attributes = new() { ["ApproximateNumberOfMessages"] = "0" } }));
+            });
         try
         {
             var library = host.Services.GetRequiredService<CreatorLibrary>();

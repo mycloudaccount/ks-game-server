@@ -20,6 +20,9 @@ internal static class CreatorComposition
         if (!section.GetValue("Enabled", false)) return;
         var bucket = section["Bucket"];
         if (string.IsNullOrWhiteSpace(bucket)) throw new InvalidOperationException("CreatorLibrary:Bucket is required when CreatorLibrary:Enabled is true.");
+        var queueUrl = section["QueueUrl"];
+        if (string.IsNullOrWhiteSpace(queueUrl)) throw new InvalidOperationException("CreatorLibrary:QueueUrl is required when CreatorLibrary:Enabled is true (the worker backlog is measured there).");
+        builder.Services.TryAddAWSService<Amazon.SQS.IAmazonSQS>();
         builder.Services.AddSingleton(sp =>
         {
             var s3 = sp.GetRequiredService<IAmazonS3>();
@@ -39,6 +42,7 @@ internal static class CreatorComposition
             {
                 Signer = new S3CreatorSigner(s3, bucket),
                 Queue = new S3CreatorQueue(store),
+                BacklogGauge = new SqsCreatorBacklog(sp.GetRequiredService<Amazon.SQS.IAmazonSQS>(), queueUrl),
             };
         });
         builder.Services.AddSingleton<ICreatorReferenceFence>(sp => sp.GetRequiredService<CreatorLibrary>());
@@ -46,12 +50,20 @@ internal static class CreatorComposition
         builder.Services.AddHostedService<CreatorRegistryWiring>();
     }
 
-    /// <summary>Gives the verified (catalog) registry the library as its creator picture source, where it is composed.</summary>
+    /// <summary>
+    /// Gives the verified (catalog) registry the library as its creator picture source. Without that registry, or
+    /// without the server's media composed in it, a creator picture could be uploaded and saved but never published
+    /// (or, through the ordinary publish, silently left out), so startup refuses instead: no flag-only activation.
+    /// </summary>
     private sealed class CreatorRegistryWiring(WorldRegistry registry, CreatorLibrary library) : IHostedService
     {
         public Task StartAsync(CancellationToken cancellationToken)
         {
-            if (registry.Verified is { } verified) verified.Creator = library;
+            if (registry.Verified is not { } verified)
+                throw new InvalidOperationException("CreatorLibrary:Enabled needs the verified catalog registry (PublishingCatalog:Enabled); refusing to start.");
+            if (verified.Media is null)
+                throw new InvalidOperationException("CreatorLibrary:Enabled needs the server's media in the registry (CuratedMedia:Enabled); refusing to start.");
+            verified.Creator = library;
             return Task.CompletedTask;
         }
 

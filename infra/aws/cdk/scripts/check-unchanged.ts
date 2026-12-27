@@ -33,7 +33,11 @@ async function synth(stackModule: string, outdir: string) {
 
 const before = fs.mkdtempSync(path.join(process.cwd(), ".ks-unchanged-before-"));
 try {
-  fs.writeFileSync(path.join(before, "api-stack.ts"), execFileSync("git", ["show", `${revision}:infra/aws/cdk/lib/api-stack.ts`], { encoding: "utf8" }));
+  // Every lib/ module at that revision, so its api-stack.ts imports its own constructs.
+  const files = execFileSync("git", ["ls-tree", "--name-only", "--full-tree", revision, "infra/aws/cdk/lib/"], { encoding: "utf8" })
+    .split("\n").map((f) => path.posix.basename(f.trim())).filter((f) => f.endsWith(".ts"));
+  for (const file of files)
+    fs.writeFileSync(path.join(before, file), execFileSync("git", ["show", `${revision}:infra/aws/cdk/lib/${file}`], { encoding: "utf8" }));
   const old = await synth(path.join(before, "api-stack.ts"), fs.mkdtempSync(path.join(os.tmpdir(), "ks-out-before-")));
   const now = await synth(path.resolve("lib/api-stack.ts"), fs.mkdtempSync(path.join(os.tmpdir(), "ks-out-now-")));
   for (const [id] of stages) {

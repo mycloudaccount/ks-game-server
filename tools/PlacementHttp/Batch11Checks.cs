@@ -48,7 +48,7 @@ internal static class Batch11Checks
         Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value && Directory.Exists(value) ? value
             : throw new InvalidDataException($"FAIL batch11: set {variable} (see the header of Batch11Checks.cs)");
 
-    internal static LocalCuratedMedia Library(string? images = null, string? sounds = null) =>
+    internal static CuratedMedia Library(string? images = null, string? sounds = null) =>
         new(CuratedCatalog.Parse(File.ReadAllText(Path.Combine(Dir, "curated-media-v1.json"))),
             images ?? Root("KS_CURATED_IMAGES"), sounds ?? Path.Combine(Root("KS_CONTENT_DIR"), "sounds"));
 
@@ -66,7 +66,7 @@ internal static class Batch11Checks
         Console.WriteLine($"BATCH11 ALL PASS ({passed})");
     }
 
-    private static void Catalog(LocalCuratedMedia media)
+    private static void Catalog(CuratedMedia media)
     {
         var catalog = CuratedCatalog.Parse(File.ReadAllText(Path.Combine(Dir, "curated-media-v1.json")));
         Require(catalog.Images.Select(i => i.Id).SequenceEqual(PatchesIds), "the catalog's pictures are exactly Patches' nine curated ids, in order");
@@ -249,7 +249,7 @@ internal static class Batch11Checks
         Pass($"bounded PNG decoder: greyscale, RGB, grey+alpha and RGBA with every row filter decode exactly; {refusals.Length} damaged or unsupported files (CRC, interlaced, 16-bit, palette, oversized, animated, unknown critical chunk, trailing data, a truncated chunk, no IEND, short/long data, bad filter, not zlib, not PNG) are refused with a named reason; all {sources} #156 sources decode to exactly Pillow 12.1.0's pixels");
     }
 
-    private static void Render(LocalCuratedMedia media)
+    private static void Render(CuratedMedia media)
     {
         // Exact area averaging: 2x2 blocks of one colour halve to that colour exactly.
         var blocks = new byte[3200 * 1800 * 3];
@@ -347,7 +347,7 @@ internal static class Batch11Checks
         return frame;
     }
 
-    private static void Sounds(LocalCuratedMedia media)
+    private static void Sounds(CuratedMedia media)
     {
         using var chromium = JsonDocument.Parse(File.ReadAllText(Path.Combine(Dir, "chromium-sounds-v1.json")));
         var catalog = CuratedCatalog.Parse(File.ReadAllText(Path.Combine(Dir, "curated-media-v1.json")));
@@ -442,8 +442,8 @@ internal static class Batch11Checks
     private static async Task Hardening()
     {
         // #68 review: the read is bounded by what is read, not by the file's reported length.
-        Require(LocalCuratedMedia.ReadBounded(new Unsized(LocalCuratedMedia.MaxFileBytes + 1), LocalCuratedMedia.MaxFileBytes) is null, "a stream one byte over the limit is refused while reading");
-        Require(LocalCuratedMedia.ReadBounded(new Unsized(LocalCuratedMedia.MaxFileBytes), LocalCuratedMedia.MaxFileBytes)?.Length == LocalCuratedMedia.MaxFileBytes, "and one at the limit is read whole");
+        Require(CuratedMedia.ReadBounded(new Unsized(CuratedMedia.MaxFileBytes + 1), CuratedMedia.MaxFileBytes) is null, "a stream one byte over the limit is refused while reading");
+        Require(CuratedMedia.ReadBounded(new Unsized(CuratedMedia.MaxFileBytes), CuratedMedia.MaxFileBytes)?.Length == CuratedMedia.MaxFileBytes, "and one at the limit is read whole");
         var images = Root("KS_CURATED_IMAGES");
         var copy = Directory.CreateTempSubdirectory("ks155-b11-io-");
         try
@@ -468,10 +468,10 @@ internal static class Batch11Checks
             var keys = Enumerable.Range(0, 24).Select(i => $"v1:{bridge.ContentHash}:cover:{i / 100}.{i % 100:00},0.50:1600x900").ToArray();
             var many = await Task.WhenAll(keys.Select(k => Task.Run(() => media.Rendition(bridge, k))));
             var stats = media.Stats;
-            Require(many.All(b => b is not null) && stats.PeakConcurrent <= LocalCuratedMedia.MaxConcurrentRenders && stats.CachedBytes <= LocalCuratedMedia.MaxCachedBytes,
-                $"24 framings at once render at most {LocalCuratedMedia.MaxConcurrentRenders} at a time (peak {stats.PeakConcurrent}) and the cache stays within {LocalCuratedMedia.MaxCachedBytes} bytes ({stats.CachedBytes} in {stats.CachedVariants} variants)");
+            Require(many.All(b => b is not null) && stats.PeakConcurrent <= CuratedMedia.MaxConcurrentRenders && stats.CachedBytes <= CuratedMedia.MaxCachedBytes,
+                $"24 framings at once render at most {CuratedMedia.MaxConcurrentRenders} at a time (peak {stats.PeakConcurrent}) and the cache stays within {CuratedMedia.MaxCachedBytes} bytes ({stats.CachedBytes} in {stats.CachedVariants} variants)");
             Require(media.Rendition(bridge, key)!.AsSpan().SequenceEqual(same[0]), "a cached variant is the same bytes");
-            Pass($"#68 hardening: the file read is bounded by the bytes actually read (one over the 16 MB limit is refused, exactly at it is read); a locked file and a file deleted between resolving and rendering are controlled refusals; 16 concurrent requests for one framing render once and share the bytes; 24 framings at once render at most {LocalCuratedMedia.MaxConcurrentRenders} at a time (peak {stats.PeakConcurrent}) with the cache bounded at 64 MB ({stats.CachedVariants} variants, {stats.CachedBytes} bytes)");
+            Pass($"#68 hardening: the file read is bounded by the bytes actually read (one over the 16 MB limit is refused, exactly at it is read); a locked file and a file deleted between resolving and rendering are controlled refusals; 16 concurrent requests for one framing render once and share the bytes; 24 framings at once render at most {CuratedMedia.MaxConcurrentRenders} at a time (peak {stats.PeakConcurrent}) with the cache bounded at 64 MB ({stats.CachedVariants} variants, {stats.CachedBytes} bytes)");
         }
         finally { copy.Delete(recursive: true); }
     }
@@ -515,7 +515,7 @@ internal static class Batch11Checks
         return (published["worldId"]!.GetValue<string>(), version, JsonNode.Parse(await manifest.Content.ReadAsByteArrayAsync())!, response);
     }
 
-    private static async Task Http(LocalCuratedMedia media)
+    private static async Task Http(CuratedMedia media)
     {
         FakePublication.UseAdapter = true;
         var host = new ApiHost(new FakePublication(), catalog: true, media: media);

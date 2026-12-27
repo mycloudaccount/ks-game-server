@@ -4,6 +4,7 @@ using Amazon.Lambda.Core;
 using Amazon.Lambda.Serialization.SystemTextJson;
 using Amazon.Lambda.SQSEvents;
 using Amazon.S3;
+using KingdomStackServer.Api.Publishing;
 using KingdomStackServer.Api.Publishing.Creator;
 using KingdomStackServer.Api.Storage;
 using KingdomStackServer.CreatorMedia;
@@ -109,15 +110,23 @@ public sealed class Function
         catch (JsonException) { return []; }
     }
 
+    internal const int MaxJobBytes = 4096;
+
     internal async Task<string> DispatchAsync(string key, CancellationToken ct)
     {
         if (key.StartsWith("quarantine/", StringComparison.Ordinal)) return await library.ProcessUploadAsync(key, ct);
         if (!key.StartsWith(S3CreatorQueue.JobPrefix, StringComparison.Ordinal) || !key.EndsWith(".json", StringComparison.Ordinal)) return "ignored: not a media key";
-        var blob = await store.DownloadAsync(key, ct);
-        if (blob is null) return "ignored: job already done";
+        // The job's size first, then a read bounded to 4 KB: a job object is a few hundred bytes.
+        var properties = await store.GetPropertiesAsync(key, ct);
+        if (properties is null) return "ignored: job already done";
         VariantJob? job = null;
-        if (blob.Content.ToMemory().Length <= 4096)
-            try { job = JsonSerializer.Deserialize<VariantJob>(blob.Content.ToArray()); } catch (JsonException) { }
+        if (properties.ContentLength <= MaxJobBytes && await store.OpenReadAsync(key, ct) is { } blob)
+        {
+            byte[]? body;
+            await using (var content = blob.Content) body = await CuratedMedia.ReadBoundedAsync(content, MaxJobBytes, ct);
+            if (body is not null)
+                try { job = JsonSerializer.Deserialize<VariantJob>(body); } catch (JsonException) { }
+        }
         var outcome = job is null ? "ignored: unreadable job" : await library.ProcessVariantAsync(job.Folder, job.ImageId, job.Key, ct);
         await store.DeleteIfExistsAsync(key, ct);
         return "variant " + outcome;

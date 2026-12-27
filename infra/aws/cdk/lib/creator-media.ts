@@ -34,6 +34,8 @@ export interface CreatorMediaProps {
   workerMemoryMb?: number;
   /** Most worker invocations at once: bounds cost and the account's concurrency pool. */
   workerConcurrency?: number;
+  /** The curated release the API reads (read-only), pinned by its versioned prefix and its catalog's SHA-256. */
+  curated?: { prefix: string; catalogSha256: string };
 }
 
 export class CreatorMedia extends Construct {
@@ -131,9 +133,24 @@ export class CreatorMedia extends Construct {
     allow(this.sweep, ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], ["image-library/"]);
     list(this.sweep, ["image-library/", "quarantine/"]);
 
-    // The API stays OFF: the library routes appear only when a reviewed activation sets this to true (checklist E).
+    // The worker queue's depth is the global backlog the API measures new uploads and framings against.
+    props.api.addToRolePolicy(new iam.PolicyStatement({ actions: ["sqs:GetQueueAttributes"], resources: [this.queue.queueArn] }));
+
+    // The curated release: written once by the reviewed release step (not by any function here); the API may only
+    // read it, and nothing else may touch it.
+    const curated = props.curated ?? { prefix: "curated/v1/", catalogSha256: "" };
+    if (!/^[a-z0-9-]+(\/[a-z0-9-]+)*\/v[0-9]+\/$/.test(curated.prefix)) throw new Error(`curated.prefix must be a versioned release prefix: ${curated.prefix}`);
+    allow(props.api, ["s3:GetObject"], ["curated/"]);
+
+    // The API stays OFF: each part appears only when a reviewed activation sets its flag to true through SSM, which
+    // the API loads after these environment variables (SSM wins). The defaults here are the rollback state.
     props.api.addEnvironment("CreatorLibrary__Enabled", "false");
     props.api.addEnvironment("CreatorLibrary__Bucket", this.bucket.bucketName);
+    props.api.addEnvironment("CreatorLibrary__QueueUrl", this.queue.queueUrl);
+    props.api.addEnvironment("CuratedMedia__Enabled", "false");
+    props.api.addEnvironment("CuratedMedia__Bucket", this.bucket.bucketName);
+    props.api.addEnvironment("CuratedMedia__Prefix", curated.prefix);
+    if (curated.catalogSha256) props.api.addEnvironment("CuratedMedia__CatalogSha256", curated.catalogSha256);
 
     // Alarms (no notification target here; wiring them to someone is part of dev approval).
     new cloudwatch.Alarm(this, "DeadLettersAlarm", {

@@ -55,6 +55,13 @@ internal interface ICreatorQueue
     int Backlog { get; }
 }
 
+/// <summary>The worker's real backlog where only the cloud queue knows it (AWS: the SQS queue's depth).</summary>
+internal interface ICreatorBacklog
+{
+    /// <summary>Messages queued or in flight. A count that can't be read is reported as full (int.MaxValue): fail closed.</summary>
+    ValueTask<int> CountAsync(CancellationToken ct);
+}
+
 internal sealed class CreatorStorage(string origin) : ICreatorSigner, ICreatorQueue
 {
     public (string Url, IReadOnlyDictionary<string, string> Headers) SignPut(string key, long length, string sha256, string type, DateTimeOffset expires) =>
@@ -122,6 +129,9 @@ internal sealed partial class CreatorLibrary
     /// <summary>The worker's queue (production-shaped transport).</summary>
     internal ICreatorQueue? Queue { get; init; }
 
+    /// <summary>The global backlog where the queue itself can't count it (AWS). Null: the queue's own count.</summary>
+    internal ICreatorBacklog? BacklogGauge { get; init; }
+
     /// <summary>The decoder. Null in the API host (it never decodes); the worker and the local inline hosts have one.</summary>
     internal ICreatorPipeline? Pipeline { get; init; }
 
@@ -150,8 +160,8 @@ internal sealed partial class CreatorLibrary
         _ => new(u.UploadId, u.Status, u.ExpiresAt, null),
     };
 
-    /// <summary>Queued storage events and render jobs: the worker's backlog.</summary>
-    private int Backlog => Queue?.Backlog ?? 0;
+    /// <summary>Queued storage events and render jobs: the worker's backlog, across every owner.</summary>
+    private async ValueTask<int> BacklogAsync(CancellationToken ct) => BacklogGauge is { } gauge ? await gauge.CountAsync(ct) : Queue?.Backlog ?? 0;
 
     private LibraryError BacklogFull => new("busy", 503, "Pictures are waiting to be processed right now. Try again in a moment.");
 
@@ -172,7 +182,7 @@ internal sealed partial class CreatorLibrary
         if (bytes > CreatorLimits.MaxInputBytes) return (null, false, new("too-large", 413, $"The file is {Mb(bytes)}; the most allowed is {Mb(CreatorLimits.MaxInputBytes)}."));
         if (sha256 is null || !PublishedAssets.IsHash(sha256)) return (null, false, new("invalid", 422, "Send the file's SHA-256 as 64 lowercase hex characters."));
         var digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"async\n{type}\n{name}\n{bytes}\n{sha256}")));
-        var backlogFull = Backlog >= limits.MaxBacklog;
+        var backlogFull = await BacklogAsync(ct) >= limits.MaxBacklog;
         try
         {
             var (result, _) = await MutateAsync<(BeginUploadDto?, bool, LibraryError?)>(owner, (index, now) =>
@@ -286,7 +296,7 @@ internal sealed partial class CreatorLibrary
         byte[]? bytes = null;
         if (properties.ContentLength == taken.Bytes && taken.Bytes <= CreatorLimits.MaxInputBytes)
             await using (var stream = (await store.OpenReadAsync(objectKey, ct))?.Content)
-                bytes = stream is null ? null : LocalCuratedMedia.ReadBounded(stream, (int)taken.Bytes);
+                bytes = stream is null ? null : CuratedMedia.ReadBounded(stream, (int)taken.Bytes);
         string outcome;
         if (bytes is null || bytes.Length != taken.Bytes || PublishedAssets.Sha256Hex(bytes) != taken.Sha256)
             outcome = await FinishAsync(folder, uploadId, attempt, null, ("integrity", "The uploaded file isn't the one that was declared (its length or SHA-256 differs)."));
@@ -367,7 +377,7 @@ internal sealed partial class CreatorLibrary
         if (!IdPattern.IsMatch(id)) return (null, 404, NotFound);
         if (PublishedAssetsSources.Framing(fit, focusX, focusY, out _, out _) is not { } framing)
             return (null, 422, new("bad-framing", 422, "The framing isn't valid: cover with a focus between 0 and 1, or contain."));
-        var backlogFull = Backlog >= limits.MaxBacklog;
+        var backlogFull = await BacklogAsync(ct) >= limits.MaxBacklog;
         try
         {
             var queue = false;
@@ -388,7 +398,13 @@ internal sealed partial class CreatorLibrary
                 queue = true;
                 return (true, (new PreparedVariantDto(key, "processing", null, r.Revision), 202, null));
             }, ct);
-            if (queue && result.Item1 is { } pending) await Queue!.EnqueueVariantAsync(Folder(owner), id, pending.Key, ct);
+            if (queue && result.Item1 is { } pending)
+            {
+                // The pending framing is already durable. If its job can't be queued now (storage down, a crash right
+                // here), the sweep queues it again once the render lease has passed, so the answer stays 202.
+                try { await Queue!.EnqueueVariantAsync(Folder(owner), id, pending.Key, ct); }
+                catch (Exception e) when (e is not OperationCanceledException) { }
+            }
             return result;
         }
         catch (LibraryBusy) { return (null, 503, Busy); }
@@ -398,16 +414,39 @@ internal sealed partial class CreatorLibrary
     internal async Task<string> ProcessVariantAsync(string folder, string id, string key, CancellationToken ct)
     {
         if (Pipeline is null) return "ignored: this composition doesn't render";
-        var (index, _) = await LoadFolderAsync(folder, ct);
-        if (index.Images.FirstOrDefault(i => i.Id == id) is not { } record || !record.PendingVariants.TryGetValue(key, out var pending)) return "ignored: nothing pending";
-        var masterBlob = await store.DownloadAsync($"{folder}/{id}/master.webp", ct);
-        var master = masterBlob?.Content.ToArray();
+        // Take the framing under a lease, so a duplicate event, a re-queued job and a late retry don't render at once.
+        var attempt = NewRevision();
+        PendingVariant? pending = null;
+        (string ContentHash, long MasterBytes) source = default;
+        var (refused, _) = await MutateFolderAsync<string?>(folder, (index, now) =>
+        {
+            if (index.Images.FirstOrDefault(i => i.Id == id) is not { } r || !r.PendingVariants.TryGetValue(key, out var p)) return (false, "ignored: nothing pending");
+            if (p.LeaseUntil > now) return (false, "ignored: another attempt is rendering it");
+            if (p.Attempts >= limits.MaxRenderAttempts)
+            {
+                r.PendingVariants.Remove(key);
+                r.FailedVariants[key] = new FailedVariant("render-failed", 503, "This framing couldn't be prepared. Try again.");
+                r.Revision = NewRevision();
+                return (true, "failed: render-failed");
+            }
+            pending = p with { LeaseUntil = now + limits.RenderLease, Attempts = p.Attempts + 1, Attempt = attempt };
+            r.PendingVariants[key] = pending;
+            source = (r.ContentHash, r.Master.Bytes);
+            return (true, null);
+        }, ct);
+        if (refused is not null) return refused;
+        // The master's size first, then a read bounded to it: nothing past the recorded length is read or allocated.
+        var masterPath = $"{folder}/{id}/master.webp";
+        byte[]? master = null;
+        if (await store.GetPropertiesAsync(masterPath, ct) is { } properties && properties.ContentLength == source.MasterBytes && source.MasterBytes is > 0 and <= MaxMasterBytes)
+            await using (var stream = (await store.OpenReadAsync(masterPath, ct))?.Content)
+                master = stream is null ? null : await CuratedMedia.ReadBoundedAsync(stream, (int)source.MasterBytes, ct);
         LibraryError? failure = null;
         RenderedVariant? rendered = null;
-        if (master is null || PublishedAssets.Sha256Hex(master) != record.ContentHash) failure = new("integrity", 503, "This picture's stored copy is damaged.");
+        if (master is null || PublishedAssets.Sha256Hex(master) != source.ContentHash) failure = new("integrity", 503, "This picture's stored copy is damaged.");
         else
         {
-            var (variant, problem) = await Task.Run(() => Pipeline!.Variant(master, record.ContentHash, pending.Fit, pending.FocusX, pending.FocusY), ct);
+            var (variant, problem) = await Task.Run(() => Pipeline!.Variant(master, source.ContentHash, pending!.Fit, pending.FocusX, pending.FocusY), ct);
             if (variant is null) failure = Map(problem!);
             else if (variant.Bytes.Length > MaxVariantBytes) failure = new("variant-too-large", 422, $"This framing makes a {Mb(variant.Bytes.Length)} picture; the most a story screen can use is {Mb(MaxVariantBytes)}.");
             else
@@ -419,7 +458,10 @@ internal sealed partial class CreatorLibrary
         }
         var (outcome, _) = await MutateFolderAsync<string>(folder, (fresh, _) =>
         {
-            if (fresh.Images.FirstOrDefault(i => i.Id == id) is not { } r || !r.PendingVariants.Remove(key)) return (false, "lost");
+            if (fresh.Images.FirstOrDefault(i => i.Id == id) is not { } r || !r.PendingVariants.TryGetValue(key, out var mine)) return (false, "lost");
+            // A stale attempt (its lease ran out and another took the framing) commits nothing.
+            if (mine.Attempt != attempt) return (false, "lost: superseded");
+            r.PendingVariants.Remove(key);
             if (rendered is null) { r.FailedVariants[key] = new FailedVariant(failure!.Code, failure.Status, failure.Message); return (true, "failed: " + failure.Code); }
             if (fresh.Images.Sum(i => i.StoredBytes) + rendered.Bytes.Length > limits.MaxBytes)
             {
@@ -434,7 +476,8 @@ internal sealed partial class CreatorLibrary
         if (outcome != "ready" && rendered is not null)
         {
             var (after, _) = await LoadFolderAsync(folder, CancellationToken.None);
-            if (after.Images.FirstOrDefault(i => i.Id == id) is not { } r || r.Variants.Values.All(v => v.BytesHash != rendered.BytesHash))
+            // Only bytes nothing names and no attempt still renders (it may commit the same deterministic bytes).
+            if (after.Images.FirstOrDefault(i => i.Id == id) is not { } r || (r.Variants.Values.All(v => v.BytesHash != rendered.BytesHash) && !r.PendingVariants.ContainsKey(key)))
                 await store.DeleteIfExistsAsync($"{folder}/{id}/variants/{rendered.BytesHash}.webp", CancellationToken.None);
         }
         return outcome;
@@ -534,6 +577,19 @@ internal sealed partial class CreatorLibrary
                 await Queue.EnqueueUploadAsync(key, ct);
                 requeued++;
             }
+            // A framing whose job never arrived (the enqueue failed, the job object or its event was lost) or whose
+            // attempt stopped (lease ran out): queue it again, a bounded number per sweep. Attempts are counted, so a
+            // framing that keeps failing ends as render-failed instead of looping.
+            var renders = 0;
+            foreach (var r in latest.Images)
+                foreach (var (variantKey, p) in r.PendingVariants)
+                {
+                    if (renders >= limits.MaxSweepRenders) break;
+                    if ((p.LeaseUntil ?? p.RequestedAt + limits.RenderLease) > now) continue;
+                    await Queue.EnqueueVariantAsync(folder, r.Id, variantKey, ct);
+                    requeued++;
+                    renders++;
+                }
         }
         return new SweepReport(counts.Expired, quarantine, orphans, counts.Dropped, requeued);
     }

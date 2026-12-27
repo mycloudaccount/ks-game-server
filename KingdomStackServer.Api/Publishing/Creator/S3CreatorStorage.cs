@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Amazon.S3;
 using Amazon.S3.Model;
+using Amazon.SQS;
+using Amazon.SQS.Model;
 using KingdomStackServer.Api.Storage;
 
 namespace KingdomStackServer.Api.Publishing.Creator;
@@ -67,3 +69,47 @@ internal sealed class S3CreatorQueue(IBlobStore quarantine) : ICreatorQueue
 
 /// <summary>A render job as the worker reads it.</summary>
 internal sealed record VariantJob(string Folder, string ImageId, string Key);
+
+/// <summary>
+/// The worker queue's real depth (messages waiting, in flight and delayed), the global backlog every owner's asks
+/// are measured against. Read at most every 10 seconds per instance. A depth that can't be read counts as full for a
+/// short while (new uploads and framings answer 503 busy) instead of letting work pile up unmeasured.
+/// </summary>
+internal sealed class SqsCreatorBacklog(IAmazonSQS sqs, string queueUrl, TimeProvider? time = null) : ICreatorBacklog
+{
+    internal static readonly TimeSpan Fresh = TimeSpan.FromSeconds(10);
+    internal static readonly TimeSpan FailedFor = TimeSpan.FromSeconds(2);
+    private static readonly List<string> Attributes = ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible", "ApproximateNumberOfMessagesDelayed"];
+    private readonly TimeProvider clock = time ?? TimeProvider.System;
+    private readonly SemaphoreSlim gate = new(1, 1);
+    private (int Count, DateTimeOffset Until)? last;
+    internal int Reads;
+
+    public async ValueTask<int> CountAsync(CancellationToken ct)
+    {
+        if (last is { } cached && cached.Until > clock.GetUtcNow()) return cached.Count;
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (last is { } again && again.Until > clock.GetUtcNow()) return again.Count;
+            int count;
+            TimeSpan keep;
+            try
+            {
+                Interlocked.Increment(ref Reads);
+                var response = await sqs.GetQueueAttributesAsync(new GetQueueAttributesRequest { QueueUrl = queueUrl, AttributeNames = Attributes }, ct);
+                count = 0;
+                foreach (var name in Attributes)
+                    count += response.Attributes is { } a && a.TryGetValue(name, out var v) && int.TryParse(v, out var n) && n >= 0 ? n : 0;
+                keep = Fresh;
+            }
+            catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                (count, keep) = (int.MaxValue, FailedFor);
+            }
+            last = (count, clock.GetUtcNow() + keep);
+            return count;
+        }
+        finally { gate.Release(); }
+    }
+}

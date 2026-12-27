@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 // #155 batch 14 (Rosie): the creator-media deployment PLAN for dev, synthesized offline for review. It builds the dev
 // stack exactly as bin/app.ts does, plus `creatorMedia`, with placeholder code assets, and writes the CloudFormation
 // to cdk.out.creator-plan/. It makes no AWS call and deploys nothing: there is no `cdk deploy` here, and bin/app.ts
@@ -29,7 +29,13 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   bucketName: "kingdom-stack-dev-897154406373",
   publicOrigin: "https://dn2b9xiqserj6.cloudfront.net",
   tags: { app: "kingdom-stack", env: "dev" },
-  creatorMedia: { workerCodePath: placeholder("worker"), studioOrigins: ["https://dn2b9xiqserj6.cloudfront.net"] },
+  creatorMedia: {
+    workerCodePath: placeholder("worker"),
+    studioOrigins: ["https://dn2b9xiqserj6.cloudfront.net"],
+    // The v1 release: the exact bytes of tools/PlacementHttp/curated/curated-media-v1.json.
+    curated: { prefix: "curated/v1/", catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f" },
+  },
+  publishingCatalog: true,
 });
 app.synth();
 console.log(`plan written to ${outdir}`);

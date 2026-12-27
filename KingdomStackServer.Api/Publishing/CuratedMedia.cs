@@ -42,9 +42,59 @@ internal sealed record CuratedCatalog(IReadOnlyList<CuratedEntry> Images, IReadO
     }
 }
 
-/// <summary>The curated library read from local roots, checked against the pinned catalog on every read.</summary>
-internal sealed class LocalCuratedMedia(CuratedCatalog catalog, string imagesRoot, string soundsRoot) : IAuthoritativeMedia
+/// <summary>
+/// Where the curated library's pinned files come from: local roots (the checks and local hosts) or the released,
+/// read-only S3 prefix (S3CuratedFiles). Kind is "images" or "sounds". A file is returned only whole and bounded; the
+/// library checks its pinned SHA-256 on every read, whatever the source.
+/// </summary>
+internal interface ICuratedFiles
 {
+    (byte[]? Bytes, string? Problem) Read(string kind, CuratedEntry entry, int maxBytes);
+}
+
+/// <summary>Implemented by a media source whose files must be loaded before the registry's synchronous prepare.</summary>
+internal interface ICuratedPreload
+{
+    Task PreloadAsync(CancellationToken ct);
+}
+
+/// <summary>The pinned files under two local roots.</summary>
+internal sealed class LocalCuratedFiles(string imagesRoot, string soundsRoot) : ICuratedFiles
+{
+    public (byte[]? Bytes, string? Problem) Read(string kind, CuratedEntry entry, int maxBytes)
+    {
+        var root = kind == "images" ? imagesRoot : soundsRoot;
+        var path = Path.GetFullPath(Path.Combine(root, entry.File));
+        if (!path.StartsWith(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            return (null, $"{entry.Id}: the file is outside its root");
+        byte[]? bytes;
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan);
+            bytes = CuratedMedia.ReadBounded(stream, maxBytes);
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        { return (null, $"{entry.Id}: {entry.File} is missing"); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { return (null, $"{entry.Id}: {entry.File} can't be read ({e.GetType().Name})"); }
+        return bytes is null ? (null, $"{entry.Id}: {entry.File} is larger than {maxBytes} bytes") : (bytes, null);
+    }
+}
+
+/// <summary>The curated library, checked against the pinned catalog on every read, from local roots or the S3 release.</summary>
+internal sealed class CuratedMedia : IAuthoritativeMedia
+{
+    private readonly ICuratedFiles files;
+
+    internal CuratedMedia(CuratedCatalog catalog, string imagesRoot, string soundsRoot) : this(catalog, new LocalCuratedFiles(imagesRoot, soundsRoot)) { }
+
+    internal CuratedMedia(CuratedCatalog catalog, ICuratedFiles files)
+    {
+        this.files = files;
+        images = catalog.Images.ToDictionary(e => e.Id, StringComparer.Ordinal);
+        sounds = catalog.Sounds.ToDictionary(e => e.Id, StringComparer.Ordinal);
+    }
+
     /// <summary>The largest curated file read: a source picture or a sound (the publish limit for sounds is 4 MB).</summary>
     internal const int MaxFileBytes = 16 * 1024 * 1024;
 
@@ -57,8 +107,8 @@ internal sealed class LocalCuratedMedia(CuratedCatalog catalog, string imagesRoo
     /// <summary>The rendered variants kept, by variant key: at most this many bytes, least recently used out first.</summary>
     internal const long MaxCachedBytes = 64L * 1024 * 1024;
 
-    private readonly Dictionary<string, CuratedEntry> images = catalog.Images.ToDictionary(e => e.Id, StringComparer.Ordinal);
-    private readonly Dictionary<string, CuratedEntry> sounds = catalog.Sounds.ToDictionary(e => e.Id, StringComparer.Ordinal);
+    private readonly Dictionary<string, CuratedEntry> images;
+    private readonly Dictionary<string, CuratedEntry> sounds;
     private readonly SemaphoreSlim renderSlots = new(MaxConcurrentRenders, MaxConcurrentRenders);
     // One render per key at a time: concurrent publishes of the same framing share it.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<byte[]?>> inFlight = new(StringComparer.Ordinal);
@@ -92,22 +142,24 @@ internal sealed class LocalCuratedMedia(CuratedCatalog catalog, string imagesRoo
         return buffer.ToArray();
     }
 
-    private byte[]? ReadPinned(string root, CuratedEntry entry)
+    /// <summary>Reads at most `max` bytes asynchronously; null when the stream holds more.</summary>
+    internal static async Task<byte[]?> ReadBoundedAsync(Stream stream, int max, CancellationToken ct)
     {
-        var path = Path.GetFullPath(Path.Combine(root, entry.File));
-        if (!path.StartsWith(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-        { LastProblem = $"{entry.Id}: the file is outside its root"; return null; }
-        byte[]? bytes;
-        try
+        var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        int n;
+        while ((n = await stream.ReadAsync(chunk, ct)) > 0)
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan);
-            bytes = ReadBounded(stream, MaxFileBytes);
+            if (buffer.Length + n > max) return null;
+            buffer.Write(chunk, 0, n);
         }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
-        { LastProblem = $"{entry.Id}: {entry.File} is missing"; return null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        { LastProblem = $"{entry.Id}: {entry.File} can't be read ({e.GetType().Name})"; return null; }
-        if (bytes is null) { LastProblem = $"{entry.Id}: {entry.File} is larger than {MaxFileBytes} bytes"; return null; }
+        return buffer.ToArray();
+    }
+
+    private byte[]? ReadPinned(string kind, CuratedEntry entry)
+    {
+        var (bytes, problem) = files.Read(kind, entry, MaxFileBytes);
+        if (bytes is null) { LastProblem = problem ?? $"{entry.Id}: {entry.File} can't be read"; return null; }
         if (PublishedAssets.Sha256Hex(bytes) != entry.Sha256) { LastProblem = $"{entry.Id}: {entry.File} doesn't match its pinned SHA-256"; return null; }
         return bytes;
     }
@@ -115,7 +167,7 @@ internal sealed class LocalCuratedMedia(CuratedCatalog catalog, string imagesRoo
     public CuratedImage? Image(string library, string id)
     {
         if (library != "curated" || !images.TryGetValue(id, out var entry)) return null;
-        if (ReadPinned(imagesRoot, entry) is null) return null;
+        if (ReadPinned("images", entry) is null) return null;
         // The source hash is the pinned file hash; variants are rendered on demand from the same verified bytes.
         return new CuratedImage("curated", id, entry.Sha256, new Dictionary<string, byte[]>());
     }
@@ -148,7 +200,7 @@ internal sealed class LocalCuratedMedia(CuratedCatalog catalog, string imagesRoo
             for (var peak = Volatile.Read(ref peakRendering); now > peak; peak = Volatile.Read(ref peakRendering))
                 if (Interlocked.CompareExchange(ref peakRendering, now, peak) == peak) break;
             // Read and verify again, so the pixels rendered are exactly the pinned file's.
-            if (ReadPinned(imagesRoot, entry) is not { } bytes) { problem = LastProblem; return null; }
+            if (ReadPinned("images", entry) is not { } bytes) { problem = LastProblem; return null; }
             var (decoded, decodeProblem) = PngDecoder.Decode(bytes);
             if (decoded is null) { problem = $"{id}: {decodeProblem}"; return null; }
             var plan = CuratedRenditions.Plan(decoded.Width, decoded.Height, framing.Fit, framing.X, framing.Y);
@@ -180,7 +232,7 @@ internal sealed class LocalCuratedMedia(CuratedCatalog catalog, string imagesRoo
 
     public CuratedSound? Sound(string id)
     {
-        if (!sounds.TryGetValue(id, out var entry) || ReadPinned(soundsRoot, entry) is not { } bytes) return null;
+        if (!sounds.TryGetValue(id, out var entry) || ReadPinned("sounds", entry) is not { } bytes) return null;
         var (measured, problem) = Mp3Measure.Measure(bytes);
         if (measured is not { } m) { LastProblem = $"{id}: {problem}"; return null; }
         return new CuratedSound(id, entry.Sha256, bytes, m.Frames, m.SampleRate, m.Channels);

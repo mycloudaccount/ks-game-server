@@ -59,8 +59,12 @@ const resourcesOf = (s) => (Array.isArray(s.Resource) ? s.Resource : [s.Resource
 const mediaStatements = (stmts) => stmts.filter((s) => resourcesOf(s).some((r) => r.includes(bucketId)));
 const api = mediaStatements(statementsOf("ApiServiceRole"));
 const actionsOf = (s) => (Array.isArray(s.Action) ? s.Action : [s.Action]);
-check(api.length > 0 && api.every((s) => resourcesOf(s).every((r) => /quarantine\/\*|jobs\/variants\/\*|image-library\/\*/.test(r))), "the API's media grants are only on quarantine/*, jobs/variants/* and image-library/*");
+check(api.length > 0 && api.every((s) => resourcesOf(s).every((r) => /quarantine\/\*|jobs\/variants\/\*|image-library\/\*|curated\/\*/.test(r))), "the API's media grants are only on quarantine/*, jobs/variants/*, image-library/* and curated/*");
 check(api.filter((s) => resourcesOf(s).some((r) => r.includes("quarantine"))).every((s) => json(actionsOf(s)) === json(["s3:PutObject"])), "on quarantine/ the API may only put (sign uploads), never read or delete");
+const curatedGrants = api.filter((s) => resourcesOf(s).some((r) => r.includes("curated/")));
+check(curatedGrants.length === 1 && json(actionsOf(curatedGrants[0])) === json(["s3:GetObject"]) && resourcesOf(curatedGrants[0]).length === 1, "on curated/ the API may only read (the release is written by the reviewed release step, never by a function)");
+const touchesCurated = (prefix) => mediaStatements(statementsOf(prefix)).some((s) => resourcesOf(s).some((r) => r.includes("curated/")) || json(s.Condition ?? {}).includes("curated"));
+check(!touchesCurated("CreatorMediaWorkerServiceRole") && !touchesCurated("CreatorMediaSweepServiceRole"), "the worker and the sweep have no access to curated/");
 const workerStatements = mediaStatements(statementsOf("CreatorMediaWorkerServiceRole"));
 check(workerStatements.every((s) => !actionsOf(s).includes("s3:ListBucket")) && workerStatements.every((s) => !actionsOf(s).includes("s3:PutObject") || resourcesOf(s).every((r) => r.includes("image-library"))),
   "the worker can't list, and writes only image-library/");
@@ -70,12 +74,39 @@ const allStatements = [...byType("AWS::IAM::Policy"), ...byType("AWS::S3::Bucket
 check(allStatements.filter((s) => s.Effect === "Allow").every((s) => !actionsOf(s).includes("s3:*")), "no Allow grants s3:* anywhere in the plan (s3:* appears only in the TLS-enforcing Deny)");
 
 const apiFn = functions.find(([id]) => id.startsWith("Api") && !id.includes("CreatorMedia"))?.[1];
-check(apiFn.Environment.Variables.CreatorLibrary__Enabled === "false" && json(apiFn.Environment.Variables.CreatorLibrary__Bucket).includes(bucketId), "the API knows the bucket but keeps the library OFF (CreatorLibrary__Enabled=false)");
+const env = apiFn.Environment.Variables;
+check(env.CreatorLibrary__Enabled === "false" && json(env.CreatorLibrary__Bucket).includes(bucketId), "the API knows the bucket but keeps the library OFF (CreatorLibrary__Enabled=false)");
+const queueId = resources.find(([id, r]) => id.startsWith("CreatorMediaWorkerQueue") && r.Type === "AWS::SQS::Queue")[0];
+check(json(env.CreatorLibrary__QueueUrl).includes(queueId), "the API is told the worker queue, whose depth is the global backlog");
+const sqsGrants = statementsOf("ApiServiceRole").filter((s) => actionsOf(s).some((a) => a.startsWith("sqs:")));
+check(sqsGrants.length === 1 && json(actionsOf(sqsGrants[0])) === json(["sqs:GetQueueAttributes"]) && json(sqsGrants[0].Resource).includes(queueId) && !json(sqsGrants[0].Resource).includes("DeadLetters"),
+  "the API may only read the worker queue's attributes (no send, receive or delete)");
+check(env.CuratedMedia__Enabled === "false" && json(env.CuratedMedia__Bucket).includes(bucketId) && env.CuratedMedia__Prefix === "curated/v1/" && /^[0-9a-f]{64}$/.test(env.CuratedMedia__CatalogSha256 ?? ""),
+  "the API is pinned to the curated release (curated/v1/ and its catalog's SHA-256) but keeps it OFF");
 check(apiFn.MemorySize === 1024 && apiFn.Handler === "KingdomStackServer.Api", "the API function itself is unchanged (1024 MB, same handler)");
 
 const distribution = byType("AWS::CloudFront::Distribution").map(([, r]) => r.Properties.DistributionConfig)[0];
-const assets = distribution.CacheBehaviors.find((b) => b.PathPattern === "/assets/*");
-check(assets && assets.CachePolicyId === "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" && json(assets.AllowedMethods.sort()) === json(["GET", "HEAD"]), "/assets/* goes to the API, uncached (CachingDisabled), GET and HEAD only");
+const assets = distribution.CacheBehaviors.find((b) => b.PathPattern === "/assets/????????????????/*");
+check(assets && assets.CachePolicyId === "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" && json(assets.AllowedMethods.sort()) === json(["GET", "HEAD"]), "/assets/{16-character version}/* goes to the API, uncached (CachingDisabled), GET and HEAD only");
+check(!distribution.CacheBehaviors.some((b) => b.PathPattern === "/assets/*"), "no /assets/* behavior: Explorer's own /assets/{file} build files stay on the site bucket");
+// The verified catalog registry's storage.
+const [tableId, tableResource] = resources.find(([id, r]) => id.startsWith("PublishingCatalog") && r.Type === "AWS::DynamoDB::Table") ?? [];
+const table = tableResource?.Properties;
+check(table && json(table.KeySchema) === json([{ AttributeName: "pk", KeyType: "HASH" }, { AttributeName: "sk", KeyType: "RANGE" }]) && table.BillingMode === "PAY_PER_REQUEST", "the catalog table is pk/sk, on demand");
+check(table.PointInTimeRecoverySpecification?.PointInTimeRecoveryEnabled === true && table.DeletionProtectionEnabled === true && tableResource.DeletionPolicy === "Retain" && tableResource.UpdateReplacePolicy === "Retain",
+  "the catalog table has point-in-time recovery and deletion protection, and is retained");
+const [bodiesId, bodiesResource] = resources.find(([id, r]) => id.startsWith("PublishingCatalogBodies") && r.Type === "AWS::S3::Bucket") ?? [];
+const bodies = bodiesResource?.Properties;
+check(bodies && bodies.VersioningConfiguration?.Status === "Enabled" && bodiesResource.DeletionPolicy === "Retain" && bodies.PublicAccessBlockConfiguration.RestrictPublicBuckets && !bodies.LifecycleConfiguration,
+  "the private bodies bucket is versioned, retained, private, and never expires anything");
+const catalogGrants = statementsOf("ApiServiceRole").filter((s) => resourcesOf(s).some((r) => r.includes(tableId) || r.includes(bodiesId)));
+const tableGrants = catalogGrants.filter((s) => resourcesOf(s).some((r) => r.includes(tableId)));
+check(tableGrants.length === 1 && json(actionsOf(tableGrants[0]).sort()) === json(["dynamodb:ConditionCheckItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"]),
+  "on the table the API may get, query, put and condition-check only (no delete, update or scan)");
+const bodyGrants = catalogGrants.filter((s) => resourcesOf(s).some((r) => r.includes(bodiesId)));
+check(bodyGrants.length === 1 && json(actionsOf(bodyGrants[0]).sort()) === json(["s3:GetObject", "s3:PutObject"]) && resourcesOf(bodyGrants[0]).every((r) => r.includes("private/revisions/*")),
+  "on the bodies the API may read and create under private/revisions/* only (no delete, no list)");
+check(env.PublishingCatalog__Enabled === "false" && json(env.PublishingCatalog__Table).includes(tableId) && json(env.PublishingCatalog__PrivateBucket).includes(bodiesId), "the API knows the catalog storage but keeps the catalog OFF");
 const alarms = byType("AWS::CloudWatch::Alarm").map(([, r]) => r.Properties);
 check(alarms.some((a) => a.MetricName === "ApproximateNumberOfMessagesVisible") && alarms.some((a) => a.MetricName === "ApproximateAgeOfOldestMessage"), "alarms on dead letters and on a backlog older than 5 minutes");
 console.log(`PLAN CHECKS PASS (${passed})`);

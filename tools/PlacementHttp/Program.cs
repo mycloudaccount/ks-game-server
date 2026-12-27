@@ -48,6 +48,25 @@ if (args is ["--catalog-batch14"])
     await Batch14Checks.Run();
     return;
 }
+// #155 rollout stage (reviewed and approved runs only): the curated release into the dev media bucket's curated/v1/.
+// Dry run unless --apply. Uses the caller's own AWS credentials (an operator role, never the API's or the worker's);
+// it is never run by the suites. Needs KS_CURATED_IMAGES and KS_CONTENT_DIR.
+if (args is ["--curated-release", "--bucket", var releaseBucket, ..] && args.Length <= 4 && (args.Length == 3 || args[3] == "--apply"))
+{
+    var apply = args.Length == 4;
+    var store = new KingdomStackServer.Api.Storage.S3BlobStore(new Amazon.S3.AmazonS3Client(), releaseBucket, null);
+    var report = await CuratedRelease.RunAsync(Path.Combine(Batch11Checks.Dir, "curated-media-v1.json"), Batch11Checks.Root("KS_CURATED_IMAGES"),
+        Path.Combine(Batch11Checks.Root("KS_CONTENT_DIR"), "sounds"), store, apply, default);
+    Console.WriteLine($"curated release to s3://{releaseBucket}/{CuratedRelease.Prefix} ({(apply ? "APPLY" : "dry run")}): verified {report.Verified}, written {report.Written}, already there {report.AlreadyThere}, applied {report.Applied}");
+    foreach (var problem in report.Problems) Console.WriteLine("PROBLEM " + problem);
+    Console.WriteLine($"catalog SHA-256 (CuratedMedia:CatalogSha256): {KingdomStackServer.Api.Publishing.PublishedAssets.Sha256Hex(File.ReadAllBytes(Path.Combine(Batch11Checks.Dir, "curated-media-v1.json")))}");
+    Environment.ExitCode = report.Problems.Count == 0 ? 0 : 1;
+    return;
+}if (args is ["--deploy-prep"])
+{
+    await DeployPrepChecks.Run();
+    return;
+}
 if (args is ["--catalog-batch13"])
 {
     await Batch13Checks.Run();

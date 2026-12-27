@@ -121,6 +121,10 @@ public static class PlayerMemoryEndpoints
                     using var existing = JsonDocument.Parse(blob.Content.ToMemory());
                     current = WorldMemory.Read(existing.RootElement);
                     if (current is null) return Results.Problem("Unreadable player memory.");
+                    // A stored progress field that fails the strict rules is reported, never read as absent and silently
+                    // overwritten. Only an explicit reset, which clears the progress on purpose, may replace it.
+                    if (!(split && mode == "reset") && WorldMemory.StoryScreensProblem(existing.RootElement) is { } storedProblem)
+                        return Results.Problem("Stored Story Screens progress is unreadable: " + storedProblem, statusCode: StatusCodes.Status500InternalServerError);
                 }
                 if (read)
                 {

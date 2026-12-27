@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json.Nodes;
+using KingdomStackServer.Api.Storage;
 using ApiHost = CatalogWriterChecks.ApiHost;
 // #155 batch 10: Story Screens progress in a player's world memory (Patches' request on #153, assigned by Hazel): the
 // strict optional `storyScreens` field ({seen, pending, completed} maps of trigger keys to true), the
@@ -58,6 +59,7 @@ internal static class Batch10Checks
             await Refusals(alice);
             await ResetAndCas(alice);
             await Isolation(alice, bob);
+            await CorruptStored(host);
             await ReceiptWarnings(host);
         }
         finally { await host.DisposeAsync(); }
@@ -114,12 +116,23 @@ internal static class Batch10Checks
             var message = await response.Content.ReadAsStringAsync();
             Require((int)response.StatusCode == 400 && message.Contains("storyScreens"), $"{name}: refused with a named problem, got {(int)response.StatusCode} {message}");
         }
-        // A duplicate key can't be built with JsonObject, so send the raw text.
-        var raw = new HttpRequestMessage(HttpMethod.Put, Path) { Content = new StringContent("{\"facts\":[],\"talked\":{},\"storyScreens\":{\"seen\":{\"a\":true,\"a\":true}}}", Encoding.UTF8, "application/json") };
-        var duplicate = await alice.SendAsync(raw);
-        Require((int)duplicate.StatusCode == 400, $"a duplicate key is refused, got {(int)duplicate.StatusCode}");
+        // Duplicates can't be built with JsonObject, so send the raw text. TryGetProperty would otherwise use one of the
+        // two copies, so a duplicate key, map field or top-level field is refused outright.
+        var duplicates = new (string Name, string Json)[]
+        {
+            ("a duplicate key", "{\"facts\":[],\"talked\":{},\"storyScreens\":{\"seen\":{\"a\":true,\"a\":true}}}"),
+            ("a duplicate map field", "{\"facts\":[],\"talked\":{},\"storyScreens\":{\"seen\":{\"a\":true},\"seen\":{\"b\":true}}}"),
+            ("a duplicate storyScreens field", "{\"facts\":[],\"talked\":{},\"storyScreens\":{\"seen\":{\"a\":true}},\"storyScreens\":{\"seen\":{\"b\":true}}}"),
+        };
+        foreach (var (name, json) in duplicates)
+        {
+            var raw = new HttpRequestMessage(HttpMethod.Put, Path) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+            var duplicate = await alice.SendAsync(raw);
+            var message = await duplicate.Content.ReadAsStringAsync();
+            Require((int)duplicate.StatusCode == 400 && message.Contains("twice"), $"{name} is refused as listed twice, got {(int)duplicate.StatusCode} {message}");
+        }
         Require((await Get(alice)).Body.ToJsonString() == before, "no refused write changed anything (no truncation)");
-        Pass($"strict refusals: {bad.Length + 1} malformed storyScreens fields (not an object, null, a list map, a false value, empty, over-400 and __proto__ keys, 513 entries, an unknown field, a duplicate key) each answer 400 naming the field, and nothing is stored");
+        Pass($"strict refusals: {bad.Length + duplicates.Length} malformed storyScreens fields (not an object, null, a list map, a false value, empty, over-400 and __proto__ keys, 513 entries, an unknown field, and, sent as raw JSON, a duplicate key, a duplicate map field and a duplicate storyScreens field) each answer 400 naming the problem, and nothing is stored");
     }
 
     private static async Task ResetAndCas(HttpClient alice)
@@ -153,6 +166,53 @@ internal static class Batch10Checks
         await Put(bob, Path, Memory(Progress("opening|cutaway-other")));
         Require((await Get(alice)).Body["storyScreens"]!["seen"]!.AsObject().ContainsKey("opening|cutaway-intro"), "and its own save never touches the first account's");
         Pass("account isolation: each account's progress is its own; one account's save never reads or changes another's");
+    }
+
+    private static async Task CorruptStored(ApiHost host)
+    {
+        using var carol = host.Client("carol");
+        var prefs = new S3BlobStore(host.S3.Client, "fake-prefs", null);
+        async Task<HashSet<string>> Keys()
+        {
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            await foreach (var item in prefs.ListAllAsync("", includeMetadata: false))
+                if (item.Name.EndsWith("world-memory/" + World + ".json", StringComparison.Ordinal)) keys.Add(item.Name);
+            return keys;
+        }
+        var others = await Keys();
+        Require((int)(await Put(carol, Path, Memory(Progress("opening|cutaway-intro")))).StatusCode == 204, "the account saves valid progress");
+        var key = (await Keys()).Except(others).Single();
+        // The client's bound headers from its last good read, before the damage.
+        var (_, good) = await Get(carol);
+        var valid = (await prefs.DownloadAsync(key, default))!;
+        // Damage the stored copy directly, as a faulty writer or a hand edit would: a duplicate map field.
+        var text = Encoding.UTF8.GetString(valid.Content.ToArray());
+        var damaged = text.Replace("\"storyScreens\":{", "\"storyScreens\":{\"seen\":{\"x\":true},");
+        Require(damaged != text, "the stored copy has a storyScreens field to damage");
+        await prefs.UploadAsync(key, new MemoryStream(Encoding.UTF8.GetBytes(damaged)), new BlobWriteOptions("application/json", valid.Properties.Metadata), default);
+        var read = await carol.GetAsync(Path);
+        var readText = await read.Content.ReadAsStringAsync();
+        Require((int)read.StatusCode == 500 && readText.Contains("Stored Story Screens progress is unreadable") && readText.Contains("listed twice"),
+            $"GET reports the damaged field, got {(int)read.StatusCode} {readText}");
+        var save = await Put(carol, Path, Memory(null, x: 50));
+        Require((int)save.StatusCode == 500, $"a full save without the field doesn't silently drop the damaged progress, got {(int)save.StatusCode}");
+        var place = await Put(carol, Path + "/place", new JsonObject { ["scene"] = "valley", ["x"] = 30, ["y"] = 40 });
+        Require((int)place.StatusCode == 500, $"nor does a position-only save, got {(int)place.StatusCode}");
+        Dictionary<string, string> Bound(string mode) => new()
+        {
+            ["X-Memory-Binding"] = Header(good, "X-Memory-Binding"), ["X-Memory-Write"] = Guid.NewGuid().ToString("D"),
+            ["X-Memory-Revision"] = Header(good, "X-Memory-Revision"), ["X-Memory-Progress"] = Header(good, "X-Memory-Progress"),
+            ["X-Memory-Position"] = Header(good, "X-Memory-Position"), ["X-Memory-Mode"] = mode,
+        };
+        var progress = await Put(carol, "/api/worlds/" + World + "/bound-memory", Memory(null), Bound("progress"));
+        Require((int)progress.StatusCode == 500, $"nor does a bound progress save, got {(int)progress.StatusCode}");
+        Require(Encoding.UTF8.GetString((await prefs.DownloadAsync(key, default))!.Content.ToArray()) == damaged, "the damaged copy is left exactly as found");
+        // An explicit reset clears the progress on purpose, so it alone may replace the damaged copy.
+        var reset = await Put(carol, "/api/worlds/" + World + "/bound-memory", Memory(null), Bound("reset"));
+        Require((int)reset.StatusCode == 204, $"an explicit reset replaces the damaged copy, got {(int)reset.StatusCode}");
+        var (after, _) = await Get(carol);
+        Require(after["storyScreens"] is null, "and the progress then reads back as cleared");
+        Pass("a damaged stored storyScreens field (a duplicate map field written straight to storage) is reported, not read as absent: GET, a full save without the field, a position-only save and a bound progress save all answer 500 naming the problem and leave the stored copy untouched; only an explicit reset replaces it");
     }
 
     private static async Task ReceiptWarnings(ApiHost host)

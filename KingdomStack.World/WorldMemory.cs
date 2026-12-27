@@ -116,9 +116,15 @@ public static partial class WorldMemory
     public static string? StoryScreensProblem(JsonElement value)
     {
         if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("storyScreens", out var progress)) return null;
+        // TryGetProperty would silently use one of two same-named properties, so duplicates are refused outright.
+        if (value.EnumerateObject().Count(p => p.Name == "storyScreens") > 1) return "storyScreens is listed twice.";
         if (progress.ValueKind != JsonValueKind.Object) return "storyScreens must be an object.";
+        var fields = new HashSet<string>(StringComparer.Ordinal);
         foreach (var field in progress.EnumerateObject())
+        {
             if (field.Name is not ("seen" or "pending" or "completed")) return $"storyScreens has an unknown field {Clip(field.Name, 40)}.";
+            if (!fields.Add(field.Name)) return $"storyScreens.{field.Name} is listed twice.";
+        }
         foreach (var name in new[] { "seen", "pending", "completed" })
         {
             if (!progress.TryGetProperty(name, out var map)) continue;

@@ -61,6 +61,7 @@ internal static class Batch11Checks
         Render(media);
         Sounds(media);
         Adapter();
+        await Hardening();
         await Http(media);
         Console.WriteLine($"BATCH11 ALL PASS ({passed})");
     }
@@ -420,6 +421,59 @@ internal static class Batch11Checks
         }
         finally { copy.Delete(recursive: true); }
         Pass("fail closed: a changed picture or sound file, a missing file, a file swapped between resolving and rendering, a creator picture, unknown ids, non-canonical keys and another source's keys are all not in the library");
+    }
+
+    /// <summary>A stream that never says how long it is, so only what is actually read counts.</summary>
+    private sealed class Unsized(long length) : Stream
+    {
+        private long left = length;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) { var n = (int)Math.Min(count, left); left -= n; return n; }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private static async Task Hardening()
+    {
+        // #68 review: the read is bounded by what is read, not by the file's reported length.
+        Require(LocalCuratedMedia.ReadBounded(new Unsized(LocalCuratedMedia.MaxFileBytes + 1), LocalCuratedMedia.MaxFileBytes) is null, "a stream one byte over the limit is refused while reading");
+        Require(LocalCuratedMedia.ReadBounded(new Unsized(LocalCuratedMedia.MaxFileBytes), LocalCuratedMedia.MaxFileBytes)?.Length == LocalCuratedMedia.MaxFileBytes, "and one at the limit is read whole");
+        var images = Root("KS_CURATED_IMAGES");
+        var copy = Directory.CreateTempSubdirectory("ks155-b11-io-");
+        try
+        {
+            foreach (var file in Directory.GetFiles(images, "*.png")) File.Copy(file, Path.Combine(copy.FullName, Path.GetFileName(file)));
+            var sounds = Path.Combine(Root("KS_CONTENT_DIR"), "sounds");
+            var media = Library(copy.FullName, sounds);
+            // A file another process holds exclusively is a controlled refusal, not an exception.
+            var locked = Path.Combine(copy.FullName, "02-deep-emerald-forest.png");
+            using (new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.None))
+                Require(media.Image("curated", "voxel-env-02-deep-emerald-forest") is null && media.LastProblem!.Contains("can't be read"), $"a locked file is refused: {media.LastProblem}");
+            // A file that disappears between resolving and rendering renders nothing.
+            var falls = media.Image("curated", "voxel-env-09-teal-arch-waterfall")!;
+            File.Delete(Path.Combine(copy.FullName, "09-teal-arch-waterfall.png"));
+            Require(media.Rendition(falls, $"v1:{falls.ContentHash}:contain:centred:1600x900") is null && media.LastProblem!.Contains("missing"), $"a file deleted after resolving renders nothing: {media.LastProblem}");
+            // Sixteen concurrent publishes of one framing render it once and share the bytes.
+            var bridge = media.Image("curated", "voxel-env-03-autumn-woodland-bridge")!;
+            var key = $"v1:{bridge.ContentHash}:cover:0.50,0.40:1600x900";
+            var same = await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => Task.Run(() => media.Rendition(bridge, key))));
+            Require(same.All(b => b is not null && b.AsSpan().SequenceEqual(same[0])) && media.Stats.Renders == 1, $"16 concurrent requests for one variant render it once ({media.Stats.Renders})");
+            // Many framings at once never render more than the slot limit at a time, and the cache stays bounded.
+            var keys = Enumerable.Range(0, 24).Select(i => $"v1:{bridge.ContentHash}:cover:{i / 100}.{i % 100:00},0.50:1600x900").ToArray();
+            var many = await Task.WhenAll(keys.Select(k => Task.Run(() => media.Rendition(bridge, k))));
+            var stats = media.Stats;
+            Require(many.All(b => b is not null) && stats.PeakConcurrent <= LocalCuratedMedia.MaxConcurrentRenders && stats.CachedBytes <= LocalCuratedMedia.MaxCachedBytes,
+                $"24 framings at once render at most {LocalCuratedMedia.MaxConcurrentRenders} at a time (peak {stats.PeakConcurrent}) and the cache stays within {LocalCuratedMedia.MaxCachedBytes} bytes ({stats.CachedBytes} in {stats.CachedVariants} variants)");
+            Require(media.Rendition(bridge, key)!.AsSpan().SequenceEqual(same[0]), "a cached variant is the same bytes");
+            Pass($"#68 hardening: the file read is bounded by the bytes actually read (one over the 16 MB limit is refused, exactly at it is read); a locked file and a file deleted between resolving and rendering are controlled refusals; 16 concurrent requests for one framing render once and share the bytes; 24 framings at once render at most {LocalCuratedMedia.MaxConcurrentRenders} at a time (peak {stats.PeakConcurrent}) with the cache bounded at 64 MB ({stats.CachedVariants} variants, {stats.CachedBytes} bytes)");
+        }
+        finally { copy.Delete(recursive: true); }
     }
 
     private static async Task<JsonNode> Json(Task<HttpResponseMessage> call)

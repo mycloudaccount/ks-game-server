@@ -31,6 +31,39 @@ internal interface IAuthoritativeMedia
     byte[]? Rendition(CuratedImage image, string key) => image.Renditions.TryGetValue(key, out var bytes) ? bytes : null;
 }
 
+/// <summary>
+/// One creator picture's variant for a publish: the source master's hash, the variant key and its bytes. Resolved for
+/// the publishing owner only, from the owner's private library, and only when the picture is ready and the screen's
+/// exact framing has been prepared.
+/// </summary>
+internal sealed record CreatorVariant(string ContentHash, string Key, byte[] Bytes);
+
+/// <summary>
+/// The private creator libraries (#155 batch 12). Every call names the owner whose library is read; there is no
+/// shared caller field, so one publish can never resolve another owner's picture. Null when the composition has none.
+/// </summary>
+internal interface ICreatorPictures
+{
+    (CreatorVariant? Variant, string? Problem) Resolve(string owner, string id, string? fit, double? focusX, double? focusY);
+}
+
+/// <summary>
+/// Holds creator pictures a save is about to reference, so a delete can't remove one between the save's check and its
+/// write. Registered only where the creator library is composed.
+/// </summary>
+internal interface ICreatorReferenceFence
+{
+    /// <summary>A reservation token, or the problem when a referenced picture isn't in the owner's library.</summary>
+    Task<(string? Token, string? Problem)> ReserveAsync(string owner, IReadOnlyCollection<string> ids, CancellationToken ct);
+    Task ReleaseAsync(string owner, string token, CancellationToken ct);
+}
+
+/// <summary>Routes a composition adds on purpose. The production composition registers none.</summary>
+internal interface IOptionalEndpoints
+{
+    IEndpointConventionBuilder Map(IEndpointRouteBuilder app);
+}
+
 /// <summary>A media reference as the save states it, with the role it plays.</summary>
 internal sealed record MediaReference(string Kind, string Library, string Id, string? Fit, double? FocusX, double? FocusY, string? Role, string Where);
 
@@ -113,6 +146,20 @@ internal static class PublishedAssetsSources
         return (references, problems);
     }
 
+    /// <summary>
+    /// Every creator picture any Story Screen of a save names (attached or not), for the save fence: a saved world
+    /// that names a picture keeps it from being deleted.
+    /// </summary>
+    internal static SortedSet<string> CreatorImageIds(JsonElement save)
+    {
+        var ids = new SortedSet<string>(StringComparer.Ordinal);
+        if (Prop(save, "game") is { } game && Prop(game, "cutaways") is { ValueKind: JsonValueKind.Array } list)
+            foreach (var screen in list.EnumerateArray())
+                if (Prop(screen, "image") is { ValueKind: JsonValueKind.Object } image && Text(image, "library") == "creator" && Text(image, "id") is { } id)
+                    ids.Add(id);
+        return ids;
+    }
+
     /// <summary>JavaScript's Math.round for the non-negative values here.</summary>
     private static int Round(double value) => (int)Math.Floor(value + 0.5);
 
@@ -143,7 +190,10 @@ internal static class PublishedAssetsSources
     /// Resolves every reference against the authoritative media, measures and hashes the bodies itself, and builds the
     /// canonical payload. Every problem is listed; nothing is built when there is one. No references gives no payload.
     /// </summary>
-    internal static BuiltAssets Build(string worldId, IReadOnlyList<MediaReference> references, IReadOnlyList<string> referenceProblems, IAuthoritativeMedia? media)
+    private static readonly System.Text.RegularExpressions.Regex CreatorId = new("^img-[a-z0-9]{8,32}\\z");
+
+    internal static BuiltAssets Build(string worldId, IReadOnlyList<MediaReference> references, IReadOnlyList<string> referenceProblems, IAuthoritativeMedia? media,
+        ICreatorPictures? creator = null, string? owner = null)
     {
         var problems = new List<string>(referenceProblems);
         var bodies = new Dictionary<string, (byte[], string)>(StringComparer.Ordinal);
@@ -156,7 +206,24 @@ internal static class PublishedAssetsSources
         {
             if (reference.Kind == "image")
             {
-                if (reference.Library == "creator") { problems.Add($"{reference.Where}: creator pictures can't be published yet (no server-side creator library)."); continue; }
+                if (reference.Library == "creator")
+                {
+                    if (creator is null || owner is null) { problems.Add($"{reference.Where}: creator pictures can't be published yet (no server-side creator library)."); continue; }
+                    if (!CreatorId.IsMatch(reference.Id)) { problems.Add($"{reference.Where}: the picture reference is not valid."); continue; }
+                    if (Framing(reference.Fit, reference.FocusX, reference.FocusY, out var cfx, out var cfy) is null)
+                    { problems.Add($"{reference.Where}: the picture framing is not valid (cover with a focus between 0 and 1, or contain)."); continue; }
+                    // The publishing owner's library only: another owner's picture is "not in your library", like a missing one.
+                    var (variant, why) = creator.Resolve(owner, reference.Id, reference.Fit, reference.FocusX, reference.FocusY);
+                    if (variant is null) { problems.Add($"{reference.Where}: {why ?? $"the picture {reference.Id} is not in your image library."}"); continue; }
+                    var csniffed = MediaSniff.Image(variant.Bytes);
+                    if (csniffed.Kind is not ("webp" or "png" or "jpeg") || csniffed.Animated || MediaSniff.Dimensions(variant.Bytes, csniffed.Kind) is not { } csize || csize.W != OutW || csize.H != OutH)
+                    { problems.Add($"{reference.Where}: the prepared picture {reference.Id} is not a still {OutW}×{OutH} WebP, PNG or JPEG."); continue; }
+                    var chash = PublishedAssets.Sha256Hex(variant.Bytes);
+                    bodies[chash] = (variant.Bytes, "image/" + csniffed.Kind);
+                    images.Add(new AssetImage("creator", reference.Id, variant.ContentHash,
+                        [new AssetVariant(variant.Key, reference.Fit ?? "cover", cfx is null ? null : new AssetFocus(cfx.Value, cfy!.Value), OutW, OutH, "image/" + csniffed.Kind, variant.Bytes.Length, chash)]));
+                    continue;
+                }
                 if (reference.Library != "curated" || !ImageId.IsMatch(reference.Id)) { problems.Add($"{reference.Where}: the picture reference is not valid."); continue; }
                 if (media.Image(reference.Library, reference.Id) is not { } source) { problems.Add($"{reference.Where}: the picture {reference.Id} is not in the curated library."); continue; }
                 var fit = reference.Fit ?? "cover";

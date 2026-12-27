@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    #155 creator image library (Rosie, batch 12). Kept out of the API project and out of KingdomStackServer.slnx on
+    purpose: the deployed Lambda (api.yml builds KingdomStackServer.Api only) gains no native dependency and no route
+    until Morgan and Hazel approve it. Only the local test host and the loopback host (tools/PlacementHttp) use it.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../KingdomStackServer.Api/KingdomStackServer.Api.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Skia with libpng, libjpeg-turbo and libwebp; MIT. A Linux deployment would also need SkiaSharp.NativeAssets.Linux.NoDependencies. -->
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="PlacementHttp" />
+  </ItemGroup>
+</Project>

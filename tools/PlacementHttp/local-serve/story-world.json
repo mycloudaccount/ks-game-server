@@ -36,21 +36,24 @@
       "play": "once"
     },
     "effects": {
-      "schema": 1,
       "cues": [
         {
+          "schemaVersion": 1,
           "id": "cue-1",
-          "sound": "sounds_ui_click_pop"
+          "name": "Pop",
+          "trigger": "attackHit",
+          "sound": {
+            "soundId": "sounds_ui_click_pop",
+            "volume": 0.8
+          }
         }
       ],
-      "opaque": {
-        "nested": [
-          1,
-          2.5,
-          "three",
-          null
+      "world": {
+        "attackHit": [
+          "cue-1"
         ]
-      }
+      },
+      "scenes": {}
     }
   },
   "scenes": [

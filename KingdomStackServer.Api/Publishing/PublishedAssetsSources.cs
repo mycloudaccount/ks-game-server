@@ -70,7 +70,8 @@ internal static class PublishedAssetsSources
         void Attach(JsonElement? attachment, string where)
         {
             if (attachment is not { ValueKind: JsonValueKind.Object } a) return;
-            if (Text(a, "cutaway") is not { } id || !screens.ContainsKey(id)) { problems.Add($"{where} shows a story screen that does not exist."); return; }
+            // A missing screen is reported once, by the Story Screens rules; here it just pins nothing.
+            if (Text(a, "cutaway") is not { } id || !screens.ContainsKey(id)) return;
             used.Add(id);
         }
         Attach(game is { } gg ? Prop(gg, "opening") : null, "The opening");
@@ -99,6 +100,10 @@ internal static class PublishedAssetsSources
             if (Text(Prop(screen, "music"), "id") is { } music) references.Add(new MediaReference("sound", "sounds", music, null, null, null, "story-screen-music", $"Story screen {id}"));
             if (Text(Prop(screen, "cue"), "id") is { } cue) references.Add(new MediaReference("sound", "sounds", cue, null, null, null, "story-screen-cue", $"Story screen {id}"));
         }
+        // #169: the sounds of every effect cue a saved assignment names, pinned with the effect-cue role.
+        if (game is { } ge && Prop(ge, "effects") is { ValueKind: JsonValueKind.Object } effects)
+            foreach (var sound in PublishedEffects.SoundsOf(System.Text.Json.Nodes.JsonNode.Parse(effects.GetRawText())))
+                references.Add(new MediaReference("sound", "sounds", sound, null, null, null, "effect-cue", "Effects"));
         return (references, problems);
     }
 

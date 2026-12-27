@@ -44,7 +44,8 @@ try {
   const details = json(await call("GET", `/api/worlds/${published.worldId}`, undefined, null));
   assert.ok(details.storyScreens && details.assetsHash && details.assetsUrl === `/assets/${published.version}/manifest.json`);
   assert.ok(details.scenes[0].milestones.length >= 1);
-  step("world details carry storyScreens, scenes[].milestones, assetsHash and assetsUrl");
+  assert.equal(details.effects.v, 1);
+  step("world details carry storyScreens, scenes[].milestones, effects (v1), assetsHash and assetsUrl");
   const manifest = await call("GET", `/assets/${published.version}/manifest.json`, undefined, null);
   assert.equal(manifest.status, 200);
   assert.equal(manifest.headers.get("cache-control"), "no-store");

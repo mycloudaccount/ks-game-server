@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -5,166 +6,315 @@ using KingdomStack.World;
 
 namespace KingdomStackServer.Api.Publishing;
 
-// #166 Story Screens in a published world, built by the server with the rules Patches confirmed on #153 (her #174
-// `9c44597`/`a279bbf`): only used screens (the opening and attached ones) are published, without the creator-only
-// name; `play` is always written; the image is exactly the pinned variant for that use; triggers are stable ids
-// (start/scene, arrival, exit, milestone by flag id), never positions; the final milestone is stable, attached and
-// unique; an exit's screen needs a destination; a used screen needs a title, text or image. Every problem is listed.
+// #166 Story Screens in a published world: the C# twin of Patches' `buildPublishedStoryScreens` and `cutawayWorldOf`
+// (editor `68021ea`), checked against schemas/published-story-screens/golden-v1.json for exact canonical text and
+// exact problems in order. The input is the world as `cutawayWorldOf` reads the save; the server reads the same thing
+// from the saved document (`WorldOf`). After the shared rules, the server adds the checks only it can make against
+// the built revision (`RevisionProblems`): markers that the published scene doesn't have.
 
-internal sealed record BuiltStoryScreens(StoryScreens? Screens, IReadOnlyDictionary<int, IReadOnlyList<MilestoneFlag>> Milestones, IReadOnlyList<string> Problems);
+internal sealed record BuiltStoryScreens(StoryScreens? Screens, IReadOnlyDictionary<string, IReadOnlyList<MilestoneFlag>> Milestones, IReadOnlyList<string> Problems);
 
 internal static class StoryScreensBuilder
 {
     internal const int MaxScreens = 24, MaxAttachments = 256, MaxTitle = 80, MaxBlurb = 280;
+    private static readonly Regex Id = new("^[A-Za-z0-9._-]{1,80}\\z");
     private static readonly Regex ScreenId = new("^cutaway-[A-Za-z0-9_-]{1,64}\\z");
-    private static readonly Regex FlagId = new("^[A-Za-z0-9._-]{1,80}\\z");
+    private static readonly string[] KindOrder = ["arrival", "exit", "milestone", "start"];
 
-    private static JsonElement? Prop(JsonElement element, string name) =>
-        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) ? value : null;
+    // ---- reading untrusted JSON exactly (strings keep lone surrogates, so they can be refused by name) ----
 
-    private static string? Text(JsonElement? element, string name) =>
-        element is { } e && Prop(e, name) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
+    private static JsonElement? Prop(JsonElement? element, string name) =>
+        element is { ValueKind: JsonValueKind.Object } e && e.TryGetProperty(name, out var value) ? value : null;
 
-    private static int? Int(JsonElement? element, string name) =>
-        element is { } e && Prop(e, name) is { ValueKind: JsonValueKind.Number } value && value.TryGetInt32(out var n) ? n : null;
+    /// <summary>A JSON string's value with every escape decoded and nothing replaced (unlike GetString for lone surrogates).</summary>
+    internal static string? Str(JsonElement? element)
+    {
+        if (element is not { ValueKind: JsonValueKind.String } e) return null;
+        var raw = e.GetRawText();
+        var b = new StringBuilder(raw.Length);
+        for (var i = 1; i < raw.Length - 1; i++)
+        {
+            var c = raw[i];
+            if (c != '\\') { b.Append(c); continue; }
+            var n = raw[++i];
+            switch (n)
+            {
+                case 'n': b.Append('\n'); break;
+                case 't': b.Append('\t'); break;
+                case 'r': b.Append('\r'); break;
+                case 'b': b.Append('\b'); break;
+                case 'f': b.Append('\f'); break;
+                case 'u': b.Append((char)Convert.ToInt32(raw.Substring(i + 1, 4), 16)); i += 4; break;
+                default: b.Append(n); break;
+            }
+        }
+        return b.ToString();
+    }
 
-    /// <summary>
-    /// The world's Story Screens and milestones from the save (scenes in the same order as <paramref name="world"/>'s),
-    /// checked against the built world and the pinned assets payload.
-    /// </summary>
-    internal static BuiltStoryScreens Build(JsonElement save, WorldDefinition world, BuiltAssets assets)
+    private static string? S(JsonElement? element, string name) => Str(Prop(element, name));
+
+    private static IEnumerable<JsonElement> Items(JsonElement? element) =>
+        element is { ValueKind: JsonValueKind.Array } a ? a.EnumerateArray() : [];
+
+    // ---- the save as `cutawayWorldOf` reads it ----
+
+    /// <summary>The Story Screens world (`cutawayWorldOf`) of a saved canonical document, as JSON.</summary>
+    internal static JsonElement WorldOf(JsonElement save)
+    {
+        var world = new JsonObject();
+        var game = Prop(save, "game");
+        if (Prop(game, "cutaways") is { } cutaways) world["cutaways"] = JsonNode.Parse(cutaways.GetRawText());
+        if (Prop(game, "opening") is { } opening) world["opening"] = JsonNode.Parse(opening.GetRawText());
+        var scenes = new JsonArray();
+        foreach (var scene in Items(Prop(save, "scenes")))
+        {
+            var document = Prop(scene, "document");
+            var generation = Prop(Prop(scene, "scene"), "generation");
+            var output = new JsonObject { ["id"] = Prop(document, "id") is { } sid ? JsonNode.Parse(sid.GetRawText()) : null, ["name"] = Prop(document, "name") is { } n ? JsonNode.Parse(n.GetRawText()) : null };
+            JsonNode? Copy(JsonElement? e) => e is { } v ? JsonNode.Parse(v.GetRawText()) : null;
+            if (Prop(Prop(generation, "start"), "cutaway") is { ValueKind: not JsonValueKind.Null } startCutaway) output["start"] = new JsonObject { ["cutaway"] = Copy(startCutaway) };
+            if (Items(Prop(generation, "arrivals")).Any())
+                output["arrivals"] = new JsonArray(Items(Prop(generation, "arrivals")).Select(a =>
+                {
+                    var o = new JsonObject { ["id"] = Copy(Prop(a, "id")), ["name"] = Copy(Prop(a, "name")) };
+                    if (Prop(a, "cutaway") is { ValueKind: not JsonValueKind.Null } c) o["cutaway"] = Copy(c);
+                    return (JsonNode)o;
+                }).ToArray());
+            if (Items(Prop(generation, "exits")).Any())
+                output["exits"] = new JsonArray(Items(Prop(generation, "exits")).Select(x =>
+                {
+                    var o = new JsonObject { ["id"] = Copy(Prop(x, "id")), ["hasDestination"] = Prop(x, "to") is not null };
+                    if (Prop(x, "cutaway") is { ValueKind: not JsonValueKind.Null } c) o["cutaway"] = Copy(c);
+                    return (JsonNode)o;
+                }).ToArray());
+            if (Items(Prop(generation, "checkpoints")).Any())
+                output["milestones"] = new JsonArray(Items(Prop(generation, "checkpoints")).Select(f =>
+                {
+                    var o = new JsonObject();
+                    if (S(f, "id") is { Length: > 0 }) o["id"] = Copy(Prop(f, "id"));
+                    o["x"] = Copy(Prop(f, "x"));
+                    if (Prop(f, "completes") is { ValueKind: JsonValueKind.True }) o["completes"] = true;
+                    if (Prop(f, "cutaway") is { ValueKind: not JsonValueKind.Null } c) o["cutaway"] = Copy(c);
+                    return (JsonNode)o;
+                }).ToArray());
+            scenes.Add(output);
+        }
+        world["scenes"] = scenes;
+        return JsonSerializer.SerializeToElement(world);
+    }
+
+    // ---- the shared rules (`buildPublishedStoryScreens`) ----
+
+    private static string? TextProblem(string text, bool allowNewline)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (c is >= '\ud800' and <= '\udbff')
+            {
+                if (i + 1 >= text.Length || text[i + 1] is not (>= '\udc00' and <= '\udfff')) return "has a broken character";
+                i++;
+                continue;
+            }
+            if (c is >= '\udc00' and <= '\udfff') return "has a broken character";
+            if (c == '\n' && allowNewline) continue;
+            if (c < 0x20 || c == 0x7f) return "has a control character";
+        }
+        return null;
+    }
+
+    private static string Fixed2(double value)
+    {
+        var clamped = double.IsFinite(value) ? Math.Min(1, Math.Max(0, value)) : 0.5;
+        var k = (long)Math.Floor(clamped * 100 + 0.5);
+        return $"{k / 100}.{k % 100:00}";
+    }
+
+    /// <summary>`variantKey(contentHash, canonicalFraming(image))` at 1600×900.</summary>
+    private static string VariantKey(string contentHash, JsonElement image)
+    {
+        var fit = S(image, "fit") ?? "cover";
+        if (fit == "contain") return $"v1:{contentHash}:contain:centred:1600x900";
+        var focus = Prop(image, "focus");
+        double Axis(string name) => Prop(focus, name) is { ValueKind: JsonValueKind.Number } n ? n.GetDouble() : double.NaN;
+        return $"v1:{contentHash}:{fit}:{Fixed2(Axis("x"))},{Fixed2(Axis("y"))}:1600x900";
+    }
+
+    private sealed record Item(StoryTrigger? Trigger, string Where, JsonElement Attachment, bool Reachable);
+
+    /// <summary>The published fields, or every problem in the reference's order (then the result is empty).</summary>
+    internal static BuiltStoryScreens Build(JsonElement world, JsonNode? payload)
     {
         var problems = new List<string>();
-        var screens = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        var game = Prop(save, "game");
-        if (game is { } g && Prop(g, "cutaways") is { ValueKind: JsonValueKind.Array } list)
-            foreach (var screen in list.EnumerateArray())
-                if (Text(screen, "id") is { } id && ScreenId.IsMatch(id) && !screens.TryAdd(id, screen))
-                    problems.Add($"Two story screens have the id {id}.");
-        var used = new SortedSet<string>(StringComparer.Ordinal);
-        string? Play(JsonElement attachment, string where)
+        var library = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var definition in Items(Prop(world, "cutaways")))
         {
-            var play = Text(attachment, "play") ?? "once";
-            if (play is "once" or "every") return play;
-            problems.Add($"{where}: play must be once or every.");
-            return null;
+            var id = S(definition, "id") ?? "undefined";
+            if (library.ContainsKey(id)) problems.Add($"screen {id}: listed twice");
+            else library[id] = definition;
         }
-        string? Screen(JsonElement? attachment, string where)
-        {
-            if (attachment is not { ValueKind: JsonValueKind.Object } a) return null;
-            if (Text(a, "cutaway") is not { } id || !screens.ContainsKey(id)) { problems.Add($"{where} shows a story screen that does not exist."); return null; }
-            used.Add(id);
-            return id;
-        }
+        if (library.Count > MaxScreens) problems.Add($"more than {MaxScreens} screens");
 
-        StoryOpening? opening = null;
-        if (game is { } gg && Prop(gg, "opening") is { ValueKind: JsonValueKind.Object } openingRef && Screen(openingRef, "The opening") is { } openingId && Play(openingRef, "The opening") is { } openingPlay)
-            opening = new StoryOpening(openingId, openingPlay);
-
-        var attachments = new List<StoryAttachment>();
-        var milestones = new Dictionary<int, IReadOnlyList<MilestoneFlag>>();
-        var finals = new List<string>();
-        var savedScenes = Prop(save, "scenes") is { ValueKind: JsonValueKind.Array } array
-            ? array.EnumerateArray().Where(s => Prop(s, "document") is { ValueKind: JsonValueKind.Object }).ToList() : [];
-        for (var index = 0; index < savedScenes.Count && index < world.Scenes.Count; index++)
+        var items = new List<Item>();
+        if (Prop(world, "opening") is { ValueKind: JsonValueKind.Object } opening0) items.Add(new Item(null, "the opening", opening0, true));
+        var milestones = new Dictionary<string, IReadOnlyList<MilestoneFlag>>(StringComparer.Ordinal);
+        var finals = 0;
+        foreach (var scene in Items(Prop(world, "scenes")))
         {
-            var scene = world.Scenes[index];
-            var generation = Prop(savedScenes[index], "scene") is { } body ? Prop(body, "generation") : null;
-            if (generation is not { } gen) continue;
-            void Attach(JsonElement? marker, string kind, string? id, string where)
-            {
-                if (marker is not { } m || Prop(m, "cutaway") is not { ValueKind: JsonValueKind.Object } attachment) return;
-                if (Screen(attachment, where) is { } screen && Play(attachment, where) is { } play)
-                    attachments.Add(new StoryAttachment(new StoryTrigger(kind, scene.Id, id), screen, play));
-            }
-            Attach(Prop(gen, "start"), "start", null, $"The start of {scene.Id}");
-            if (Prop(gen, "arrivals") is { ValueKind: JsonValueKind.Array } arrivals)
-                foreach (var arrival in arrivals.EnumerateArray())
+            var sceneId = S(scene, "id") ?? "undefined";
+            if (!Id.IsMatch(sceneId)) problems.Add($"scene {sceneId}: bad id");
+            if (Prop(Prop(scene, "start"), "cutaway") is { ValueKind: JsonValueKind.Object } start)
+                items.Add(new Item(new StoryTrigger("start", sceneId, null), $"the start of {sceneId}", start, true));
+            foreach (var arrival in Items(Prop(scene, "arrivals")))
+                if (Prop(arrival, "cutaway") is { ValueKind: JsonValueKind.Object } a)
                 {
-                    var id = Text(arrival, "id");
-                    if (Prop(arrival, "cutaway") is { ValueKind: JsonValueKind.Object } && (id is null || scene.Arrivals?.Any(a => a.Id == id) != true))
-                    { problems.Add($"An arrival point in {scene.Id} shows a story screen but is not in the published scene."); continue; }
-                    Attach(arrival, "arrival", id, $"The arrival point {id} in {scene.Id}");
+                    var id = S(arrival, "id") ?? "undefined";
+                    items.Add(new Item(new StoryTrigger("arrival", sceneId, id), $"arrival {sceneId}/{id}", a, true));
                 }
-            if (Prop(gen, "exits") is { ValueKind: JsonValueKind.Array } exits)
-                foreach (var exit in exits.EnumerateArray())
+            foreach (var exit in Items(Prop(scene, "exits")))
+                if (Prop(exit, "cutaway") is { ValueKind: JsonValueKind.Object } x)
                 {
-                    var id = Text(exit, "id");
-                    if (Prop(exit, "cutaway") is not { ValueKind: JsonValueKind.Object }) continue;
-                    // Refused, not dropped: a screen on an exit with no destination could never play (Studio warns the same).
-                    if (id is null || scene.Exits?.FirstOrDefault(e => e.Id == id) is not { To: not null })
-                    { problems.Add($"The exit {id ?? "(no id)"} in {scene.Id} shows a story screen but leads nowhere."); continue; }
-                    Attach(exit, "exit", id, $"The exit {id} in {scene.Id}");
+                    var id = S(exit, "id") ?? "undefined";
+                    items.Add(new Item(new StoryTrigger("exit", sceneId, id), $"exit {sceneId}/{id}", x, Prop(exit, "hasDestination") is not { ValueKind: JsonValueKind.False }));
                 }
             var flags = new List<MilestoneFlag>();
-            if (Prop(gen, "checkpoints") is { ValueKind: JsonValueKind.Array } checkpoints)
-                foreach (var flag in checkpoints.EnumerateArray())
-                {
-                    var id = Text(flag, "id");
-                    var attached = Prop(flag, "cutaway") is { ValueKind: JsonValueKind.Object };
-                    var completes = Prop(flag, "completes") is { ValueKind: JsonValueKind.True };
-                    if (!attached && !completes) continue;
-                    if (id is null || !FlagId.IsMatch(id)) { problems.Add($"A milestone flag in {scene.Id} shows a story screen or is final but has no stable id."); continue; }
-                    if (Int(flag, "x") is not { } x || scene.Checkpoints?.Any(c => c.X == x) != true) { problems.Add($"The milestone flag {id} in {scene.Id} is not in the published scene."); continue; }
-                    if (completes && !attached) problems.Add($"The final milestone {id} in {scene.Id} doesn't show a story screen.");
-                    if (completes) finals.Add($"{scene.Id}/{id}");
-                    if (flags.Any(f => f.Id == id)) { problems.Add($"Two milestone flags in {scene.Id} have the id {id}."); continue; }
-                    flags.Add(new MilestoneFlag(id, x, completes ? true : null));
-                    Attach(flag, "milestone", id, $"The milestone flag {id} in {scene.Id}");
-                }
-            if (flags.Count > 0) milestones[index] = flags.OrderBy(f => f.X).ThenBy(f => f.Id, StringComparer.Ordinal).ToList();
-        }
-        if (finals.Count > 1) problems.Add($"A world has at most one final milestone; this has {finals.Count} ({string.Join(", ", finals)}).");
-
-        if (used.Count > MaxScreens) problems.Add($"A world can publish at most {MaxScreens} story screens; this uses {used.Count}.");
-        if (attachments.Count > MaxAttachments) problems.Add($"A world can attach story screens at most {MaxAttachments} times; this has {attachments.Count}.");
-
-        var payload = assets.Text is { } text ? JsonNode.Parse(text) : null;
-        var variants = payload is null ? [] : PublishedAssets.ReadImages(payload["images"])
-            .SelectMany(i => i.Variants.Select(v => (i.Library, i.Id, v.Key))).ToHashSet();
-        var sounds = payload is null ? [] : PublishedAssets.ReadSounds(payload["sounds"])
-            .SelectMany(s => s.Roles.Select(r => (s.Id, r))).ToHashSet();
-        var published = new List<StoryScreen>();
-        foreach (var id in used)
-        {
-            var screen = screens[id];
-            var title = Text(screen, "title");
-            var blurb = Text(screen, "blurb");
-            if (title is { Length: > MaxTitle }) problems.Add($"Story screen {id}: the title is longer than {MaxTitle} characters.");
-            if (blurb is { Length: > MaxBlurb }) problems.Add($"Story screen {id}: the text is longer than {MaxBlurb} characters.");
-            StoryImage? image = null;
-            if (Prop(screen, "image") is { ValueKind: JsonValueKind.Object } imageRef)
+            foreach (var flag in Items(Prop(scene, "milestones")))
             {
-                // The one expected key for this use, recomputed from the pinned payload: library, id and framing must match exactly.
-                var library = Text(imageRef, "library") is "cutaways" ? "curated" : Text(imageRef, "library");
-                var imageId = Text(imageRef, "id");
-                var expected = PublishedAssetsSources.VariantFor(Text(imageRef, "fit"), Prop(imageRef, "focus"));
-                var match = variants.Where(v => v.Library == library && v.Id == imageId && expected != null && v.Key.EndsWith(expected, StringComparison.Ordinal)).ToList();
-                if (match.Count != 1) problems.Add($"Story screen {id}: its picture is not pinned at this framing.");
-                else image = new StoryImage(library!, imageId!, match[0].Key);
+                var id = S(flag, "id");
+                var cutaway = Prop(flag, "cutaway") is { ValueKind: JsonValueKind.Object } fc ? fc : (JsonElement?)null;
+                var completes = Prop(flag, "completes") is { ValueKind: JsonValueKind.True };
+                var x = Prop(flag, "x") is { ValueKind: JsonValueKind.Number } xn ? xn.GetDouble() : double.NaN;
+                var xText = Prop(flag, "x") is { } xr ? xr.GetRawText() : "undefined";
+                if (string.IsNullOrEmpty(id))
+                {
+                    if (cutaway != null || completes) problems.Add($"milestone {sceneId}@{xText}: has a screen or completes but no id");
+                    continue;
+                }
+                if (!double.IsFinite(x) || Math.Floor(x) != x) problems.Add($"milestone {sceneId}/{id}: bad column");
+                if (completes)
+                {
+                    finals++;
+                    if (cutaway == null) problems.Add($"milestone {sceneId}/{id}: completes but shows no screen");
+                }
+                flags.Add(new MilestoneFlag(id, double.IsFinite(x) ? (int)x : 0, completes ? true : null));
+                if (cutaway is { } c) items.Add(new Item(new StoryTrigger("milestone", sceneId, id), $"milestone {sceneId}/{id}", c, true));
             }
-            var music = Text(Prop(screen, "music"), "id");
-            var cue = Text(Prop(screen, "cue"), "id");
-            if (music != null && !sounds.Contains((music, "story-screen-music"))) problems.Add($"Story screen {id}: its music is not pinned.");
-            if (cue != null && !sounds.Contains((cue, "story-screen-cue"))) problems.Add($"Story screen {id}: its button sound is not pinned.");
-            var transition = Text(screen, "transition");
-            if (transition is not (null or "fade")) problems.Add($"Story screen {id}: the transition must be fade.");
-            if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(blurb) && image is null && Prop(screen, "image") is null)
-                problems.Add($"Story screen {id} is used but has no title, text or image.");
-            published.Add(new StoryScreen(id, string.IsNullOrEmpty(title) ? null : title, string.IsNullOrEmpty(blurb) ? null : blurb, image, music, cue, transition));
+            if (flags.Count > 0)
+            {
+                var ids = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var f in flags)
+                    if (!ids.Add(f.Id)) problems.Add($"milestone {sceneId}/{f.Id}: id used twice");
+                milestones[sceneId] = flags.OrderBy(f => f.X).ThenBy(f => f.Id, StringComparer.Ordinal).ToList();
+            }
         }
-        if (problems.Count > 0) return new BuiltStoryScreens(null, new Dictionary<int, IReadOnlyList<MilestoneFlag>>(), problems.Distinct().ToList());
-        var sorted = attachments.OrderBy(a => a.Trigger.Kind, StringComparer.Ordinal).ThenBy(a => a.Trigger.Scene, StringComparer.Ordinal)
-            .ThenBy(a => a.Trigger.Id ?? "", StringComparer.Ordinal).ToList();
-        var result = used.Count == 0 ? null : new StoryScreens(published, opening, sorted);
+        if (finals > 1) problems.Add($"more than one final milestone ({finals})");
+
+        var attachments = new List<StoryAttachment>();
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        StoryOpening? opening = null;
+        foreach (var item in items)
+        {
+            var playElement = Prop(item.Attachment, "play");
+            var play = playElement is null ? "once" : Str(playElement) ?? playElement.Value.GetRawText();
+            if (play is not ("once" or "every")) problems.Add($"{item.Where}: play must be once or every");
+            if (item.Trigger is { Kind: not "start" } t && !Id.IsMatch(t.Id ?? "undefined")) problems.Add($"{item.Where}: bad id");
+            var screen = S(item.Attachment, "cutaway") ?? "undefined";
+            if (!library.ContainsKey(screen)) { problems.Add($"{item.Where}: screen {screen} doesn't exist"); continue; }
+            if (!item.Reachable) { problems.Add($"{item.Where}: the exit leads nowhere, so its screen can never show"); continue; }
+            used.Add(screen);
+            if (item.Trigger is { } trigger) attachments.Add(new StoryAttachment(trigger, screen, play));
+            else opening = new StoryOpening(screen, play);
+        }
+        if (attachments.Count > MaxAttachments) problems.Add($"more than {MaxAttachments} attachments");
+        static (int, string, string) Key(StoryTrigger t) => (Array.IndexOf(KindOrder, t.Kind), t.Scene, t.Kind == "start" ? "" : t.Id ?? "");
+        attachments = attachments.OrderBy(a => Key(a.Trigger).Item1).ThenBy(a => Key(a.Trigger).Item2, StringComparer.Ordinal)
+            .ThenBy(a => Key(a.Trigger).Item3, StringComparer.Ordinal).ToList();
+        for (var i = 1; i < attachments.Count; i++)
+        {
+            var (ka, sa, ia) = Key(attachments[i - 1].Trigger);
+            var (kb, sb, ib) = Key(attachments[i].Trigger);
+            if (ka == kb && sa == sb && ia == ib) problems.Add($"{attachments[i].Trigger.Kind} {sb}{(ib.Length > 0 ? "/" + ib : "")}: two attachments on one trigger");
+        }
+
+        var images = PublishedAssets.ReadImages(payload?["images"]).GroupBy(i => $"{i.Library}\u0000{i.Id}").ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        var sounds = PublishedAssets.ReadSounds(payload?["sounds"]).GroupBy(s => s.Id ?? "").ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        var screens = new List<StoryScreen>();
+        foreach (var id in used.Order(StringComparer.Ordinal))
+        {
+            var d = library[id];
+            var label = $"screen {id}";
+            if (!ScreenId.IsMatch(id)) problems.Add($"{label}: bad id");
+            var title = S(d, "title") ?? "";
+            var blurb = S(d, "blurb") ?? "";
+            if (title.Length > MaxTitle) problems.Add($"{label}: title longer than {MaxTitle}");
+            if (blurb.Length > MaxBlurb) problems.Add($"{label}: text longer than {MaxBlurb}");
+            if (TextProblem(title, false) is { } tp) problems.Add($"{label}: title {tp}");
+            if (TextProblem(blurb, true) is { } bp) problems.Add($"{label}: text {bp}");
+            StoryImage? image = null;
+            var imageRef = Prop(d, "image") is { ValueKind: JsonValueKind.Object } ir ? ir : (JsonElement?)null;
+            if (imageRef is { } r)
+            {
+                var libraryName = S(r, "library") == "creator" ? "creator" : "curated";
+                var imageId = S(r, "id") ?? "undefined";
+                if (!images.TryGetValue($"{libraryName}\u0000{imageId}", out var source)) problems.Add($"{label}: image {libraryName}:{imageId} isn't in this revision's assets");
+                else
+                {
+                    var expected = VariantKey(source.ContentHash!, r);
+                    if (!source.Variants.Any(v => v.Key == expected)) problems.Add($"{label}: image {libraryName}:{imageId} has no rendition {expected}");
+                    else image = new StoryImage(libraryName, imageId, expected);
+                }
+            }
+            string? music = null, cue = null;
+            foreach (var (field, role) in new[] { ("music", "story-screen-music"), ("cue", "story-screen-cue") })
+            {
+                if (Prop(d, field) is not { ValueKind: JsonValueKind.Object } reference) continue;
+                var soundId = S(reference, "id") ?? "undefined";
+                if (!sounds.TryGetValue(soundId, out var sound)) problems.Add($"{label}: {field} {soundId} isn't in this revision's assets");
+                else if (!sound.Roles.Contains(role)) problems.Add($"{label}: {field} {soundId} isn't listed as {role}");
+                else if (field == "music") music = soundId;
+                else cue = soundId;
+            }
+            if (Prop(d, "transition") is { } transition && Str(transition) != "fade") problems.Add($"{label}: transition must be fade");
+            var publishedTitle = title.Trim().Length > 0 ? title : null;
+            var publishedBlurb = blurb.Trim().Length > 0 ? blurb : null;
+            if (publishedTitle is null && publishedBlurb is null && imageRef is null) problems.Add($"{label}: has no title, text or image");
+            screens.Add(new StoryScreen(id, publishedTitle, publishedBlurb, image, music, cue, "fade"));
+        }
+        if (problems.Count > 0) return new BuiltStoryScreens(null, new Dictionary<string, IReadOnlyList<MilestoneFlag>>(), problems);
+        var result = attachments.Count > 0 || opening != null ? new StoryScreens(screens, opening, attachments) : null;
         return new BuiltStoryScreens(result, milestones, []);
     }
 
-    /// <summary>The world with its Story Screens and milestones set (unchanged when there are none).</summary>
+    /// <summary>
+    /// What only the server can check, against the built revision: every attached arrival, exit and milestone exists in
+    /// the published scene, and an exit with a screen still has a destination after scene links are resolved.
+    /// </summary>
+    internal static IReadOnlyList<string> RevisionProblems(BuiltStoryScreens built, WorldDefinition world)
+    {
+        var problems = new List<string>();
+        var scenes = world.Scenes.ToDictionary(s => s.Id, StringComparer.Ordinal);
+        foreach (var attachment in built.Screens?.Attachments ?? [])
+        {
+            var t = attachment.Trigger;
+            if (!scenes.TryGetValue(t.Scene, out var scene)) { problems.Add($"{t.Kind} {t.Scene}: the scene is not in this revision"); continue; }
+            var exists = t.Kind switch
+            {
+                "start" => true,
+                "arrival" => scene.Arrivals?.Any(a => a.Id == t.Id) == true,
+                "exit" => scene.Exits?.Any(e => e.Id == t.Id && e.To != null) == true,
+                "milestone" => built.Milestones.TryGetValue(t.Scene, out var flags) && flags.Any(f => f.Id == t.Id && scene.Checkpoints?.Any(c => c.X == f.X) == true),
+                _ => false,
+            };
+            if (!exists) problems.Add($"{t.Kind} {t.Scene}/{t.Id}: not in this revision's scene");
+        }
+        return problems;
+    }
+
+    /// <summary>The world with its Story Screens and each scene's milestones set (unchanged when there are none).</summary>
     internal static WorldDefinition Apply(WorldDefinition world, BuiltStoryScreens built)
     {
         if (built.Screens is null && built.Milestones.Count == 0) return world;
-        var scenes = world.Scenes.Select((scene, index) => built.Milestones.TryGetValue(index, out var flags) ? scene with { Milestones = flags } : scene).ToList();
+        var scenes = world.Scenes.Select(scene => built.Milestones.TryGetValue(scene.Id, out var flags) ? scene with { Milestones = flags } : scene).ToList();
         return world with { Scenes = scenes, StoryScreens = built.Screens };
     }
 }

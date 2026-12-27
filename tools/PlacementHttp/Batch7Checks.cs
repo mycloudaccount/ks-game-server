@@ -126,8 +126,8 @@ internal static class Batch7Checks
         var sounds = payload["sounds"]!.AsArray().ToDictionary(s => s!["id"]!.GetValue<string>(), s => s!);
         var pop = sounds["sounds_ui_click_pop"];
         Require(pop["type"]!.GetValue<string>() == "audio/wav" && pop["durationMs"]!.GetValue<long>() == 100 && pop["decodedBytes"]!.GetValue<long>() == 4800 * 4
-            && PublishedAssets.Strings(pop["roles"]).SequenceEqual(["story-screen-cue"]),
-            "the cue's duration (100 ms) and decoded size (4800 frames at 48 kHz × 1 channel × 4 bytes) are derived on the server from the source's sample counts, checked against its WAV header");
+            && PublishedAssets.Strings(pop["roles"]).SequenceEqual(["effect-cue", "story-screen-cue"]),
+            "the cue's duration (100 ms) and decoded size (4800 frames at 48 kHz × 1 channel × 4 bytes) are derived on the server from the source's sample counts, checked against its WAV header, and the sound is pinned for both the screen cue and the effect cue that use it");
         var theme = sounds["sounds_editor_startup_soft"];
         Require(theme["durationMs"]!.GetValue<long>() == 16666 && theme["decodedBytes"]!.GetValue<long>() == 800000 * 2 * 4, "the music's duration and decoded size are derived the same way");
         var listed = new[] { variant["bytesHash"]!.GetValue<string>(), pop["bytesHash"]!.GetValue<string>(), theme["bytesHash"]!.GetValue<string>() };
@@ -190,7 +190,7 @@ internal static class Batch7Checks
         var message = (await refused.Content.ReadAsStringAsync());
         Require((int)refused.StatusCode == 400, $"the publish is refused (400), got {(int)refused.StatusCode} {message}");
         foreach (var part in new[] { "creator pictures can't be published yet", "not-in-library is not in the sound library", "no contain rendition of voxel-env-03",
-                     "shows a story screen that does not exist", "does not match its WAV header" })
+                     "screen cutaway-missing doesn't exist", "does not match its WAV header" })
             Require(message.Contains(part), $"the refusal names '{part}': {message}");
         Require(host.Transport.Db.Rows().Count == rows, "nothing was committed");
         media.Sounds["sounds_ui_click_pop"] = new CuratedSound("sounds_ui_click_pop", H('2'), Wav(4410, 44100, 1, fill: 7), 4410, 44100, 1);

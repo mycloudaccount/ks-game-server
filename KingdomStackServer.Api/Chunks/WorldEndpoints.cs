@@ -209,8 +209,8 @@ public static class WorldEndpoints
                 try
                 {
                     var record = verified.Publish(user.ScopeKey, request.GameId, user.DisplayName,
-                        request.PlacementTicket, cancellationToken, request.OperationId);
-                    return Results.Ok(ToStatus(record));
+                        request.PlacementTicket, cancellationToken, request.OperationId, out var publishWarnings);
+                    return Results.Ok(ToStatus(record, publishWarnings));
                 }
                 catch (PublishException exception)
                 {
@@ -410,11 +410,12 @@ public static class WorldEndpoints
     /// </summary>
     private static IResult WithAssets<T>(WorldDefinition world, string version, T details)
     {
-        if (world.AssetsHash is null && world.StoryScreens is null && world.Scenes.All(s => s.Milestones is null)) return Results.Ok(details);
+        if (world.AssetsHash is null && world.StoryScreens is null && world.Effects is null && world.Scenes.All(s => s.Milestones is null)) return Results.Ok(details);
         var web = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web) { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
         var node = System.Text.Json.JsonSerializer.SerializeToNode(details, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!.AsObject();
         // #166: the published Story Screens and each scene's milestones, exactly as in the version (nulls left out).
-        if (world.StoryScreens is { } screens) node["storyScreens"] = System.Text.Json.JsonSerializer.SerializeToNode(screens, web);
+        if (world.Effects is { } effects) node["effects"] = System.Text.Json.Nodes.JsonNode.Parse(effects.Text);
+        if (world.StoryScreens is { } screens) node["storyScreens"] = System.Text.Json.Nodes.JsonNode.Parse(StoryScreensText.Of(screens));
         for (var i = 0; i < world.Scenes.Count; i++)
             if (world.Scenes[i].Milestones is { } milestones) node["scenes"]![i]!["milestones"] = System.Text.Json.JsonSerializer.SerializeToNode(milestones, web);
         if (world.AssetsHash is { } assetsHash)

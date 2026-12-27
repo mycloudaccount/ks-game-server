@@ -39,6 +39,7 @@ internal static partial class Batch12Checks
         await Variants(masters);
         await Memory();
         await Library();
+        await Leases();
         Console.WriteLine($"BATCH12 ALL PASS ({passed})");
     }
 

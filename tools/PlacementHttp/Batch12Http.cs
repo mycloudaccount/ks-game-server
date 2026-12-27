@@ -133,6 +133,9 @@ internal static partial class Batch12Checks
             Require((await Call(alice, HttpMethod.Patch, $"{Lib}/{id}", new { name = "Gate" }, "\"stale\"")).Status == 412, "a rename with a stale revision is 412");
             var renamed = await Call(alice, HttpMethod.Patch, $"{Lib}/{id}", new { name = "Gate" }, $"\"{revision}\"");
             Require(renamed.Status == 200 && renamed.Body["id"]!.GetValue<string>() == id && renamed.Body["name"]!.GetValue<string>() == "Gate" && renamed.Body["revision"]!.GetValue<string>() != revision, "a rename keeps the id and changes the revision");
+            // Replay after a change: the same id with the picture's current state, still 201.
+            using (var later = await Upload(alice, Fixture("rgb.png"), "image/png", "Forest gate", key))
+                Require((int)later.StatusCode == 201 && (await Body(later))["id"]!.GetValue<string>() == id && (await Body(later))["name"]!.GetValue<string>() == "Gate", "a replay after a rename answers 201 with the same picture as it is now");
             // Variants: canonical key, synchronous answer, idempotent per key, limited to 16.
             var prepared = await Call(alice, HttpMethod.Post, $"{Lib}/{id}/variants", new { fit = "cover", focus = new { x = 0.5, y = 0.4 } });
             var contentHash = image["contentHash"]!.GetValue<string>();
@@ -141,8 +144,16 @@ internal static partial class Batch12Checks
                 && prepared.Body["variant"]!["w"]!.GetValue<int>() == 1600 && prepared.Body["variant"]!["type"]!.GetValue<string>() == "image/webp"
                 && prepared.Body["variant"]!["framing"]!["fit"]!.GetValue<string>() == "cover" && prepared.Body["variant"]!["framing"]!["focus"]!["y"]!.GetValue<double>() == 0.4,
                 $"preparing a framing answers {{key, status: ready, variant}} under variantKey: {prepared.Body.ToJsonString()}");
+            // Preparing changes the picture's revision; the answer carries the new one (#69 review), and the ETag says the same.
+            var afterPrepare = (await Call(alice, HttpMethod.Get, $"{Lib}/{id}")).Body["revision"]!.GetValue<string>();
+            Require(prepared.Body["revision"]?.GetValue<string>() == afterPrepare && afterPrepare != renamed.Body["revision"]!.GetValue<string>(), "a prepared framing answers the picture's new revision");
+            using (var withTag = await alice.PostAsJsonAsync($"{Lib}/{id}/variants", new { fit = "cover", focus = new { x = 0.5, y = 0.4 } }))
+                Require(withTag.Headers.ETag?.Tag == $"\"{afterPrepare}\"", "and its ETag, also when the framing was already prepared");
             var again = await Call(alice, HttpMethod.Post, $"{Lib}/{id}/variants", new { fit = "cover", focus = new { x = 0.504, y = 0.4 } });
-            Require(again.Status == 200 && again.Body["key"]!.GetValue<string>() == variantKey && again.Body["variant"]!["bytesHash"]!.ToString() == prepared.Body["variant"]!["bytesHash"]!.ToString(), "the same canonical framing returns the same variant");
+            Require(again.Status == 200 && again.Body["key"]!.GetValue<string>() == variantKey && again.Body["variant"]!["bytesHash"]!.ToString() == prepared.Body["variant"]!["bytesHash"]!.ToString()
+                && again.Body["revision"]!.GetValue<string>() == afterPrepare, "the same canonical framing returns the same variant and the unchanged revision");
+            Require((await Call(alice, HttpMethod.Patch, $"{Lib}/{id}", new { name = "Gate" }, $"\"{renamed.Body["revision"]}\"")).Status == 412
+                && (await Call(alice, HttpMethod.Patch, $"{Lib}/{id}", new { name = "Gate" }, $"\"{afterPrepare}\"")).Status == 200, "a rename with the pre-prepare revision is stale (412); with the returned one it succeeds");
             using var variantBody = await alice.GetAsync($"{Lib}/{id}/variants/{Uri.EscapeDataString(variantKey)}");
             Require(variantBody.IsSuccessStatusCode && PublishedAssets.Sha256Hex(await variantBody.Content.ReadAsByteArrayAsync()) == prepared.Body["variant"]!["bytesHash"]!.GetValue<string>(), "the variant's bytes hash to its bytesHash");
             Require((await Call(alice, HttpMethod.Post, $"{Lib}/{id}/variants", new { fit = "cover", focus = new { x = 1.5, y = 0.4 } })).Status == 422
@@ -157,7 +168,7 @@ internal static partial class Batch12Checks
             var racing = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Call(alice, HttpMethod.Post, $"{Lib}/{otherId}/variants", new { fit = "contain" })));
             var afterRace = (await Call(alice, HttpMethod.Get, $"{Lib}/{otherId}")).Body;
             Require(racing.All(r => r.Status == 200 && r.Body["key"]!.ToString() == racing[0].Body["key"]!.ToString()) && afterRace["variants"]!.AsObject().Count == 1, "8 concurrent requests for one framing record one variant");
-            Pass("library routes: an upload answers 201 with Patches' CreatorImageDto (server-made id, contentHash and revision, no owner, ETag, no-store); the same key and request replay it, a different request under the key is 409 idempotency-conflict, another owner's key is independent; 8 bad uploads are refused with their codes (428, 415 x3, 422 damaged/animated/too-big, 413) and a bad name with 422, storing nothing; list, get, bytes, rename, variants and delete answer another owner exactly like a missing id (404), and 401 signed out; private bytes are verified, no-store and nosniff; rename needs the exact revision (428/412); framings are canonical, idempotent per key, 16 at most (409 variant-limit), and 8 concurrent requests for one framing record one variant");
+            Pass("library routes: an upload answers 201 with Patches' CreatorImageDto (server-made id, contentHash and revision, no owner, ETag, no-store); the same key and request replay it, a different request under the key is 409 idempotency-conflict, another owner's key is independent; 8 bad uploads are refused with their codes (428, 415 x3, 422 damaged/animated/too-big, 413) and a bad name with 422, storing nothing; list, get, bytes, rename, variants and delete answer another owner exactly like a missing id (404), and 401 signed out; private bytes are verified, no-store and nosniff; rename needs the exact revision (428/412); framings are canonical, idempotent per key and answer the picture's new revision and ETag (the pre-prepare revision is then stale), 16 at most (409 variant-limit); a replay after a rename answers 201 with the same picture as it is now, and 8 concurrent requests for one framing record one variant");
 
             await Quota();
             await Fence(host, alice, bob);
@@ -339,6 +350,69 @@ internal static partial class Batch12Checks
         Require((await guest.GetAsync($"/assets/{versionA}/{bytesHashA}")).StatusCode == System.Net.HttpStatusCode.NotFound && (await guest.GetAsync($"/assets/{versionB}/manifest.json")).StatusCode == System.Net.HttpStatusCode.NotFound,
             "and after unpublishing no version's picture is served");
         Pass("publish: an unprepared framing refuses by name; once prepared the payload pins the owner's variant (creator library, contentHash, key, WebP bytesHash) and a signed-out player reads it byte for byte from the version's own copy, while the master and thumbnail are never served publicly; the resolver reads only the publishing owner's library; B (contain) publishes while A stays readable with its bytes, rolling back republishes exactly A; renaming and deleting the source lists A and B as kept snapshots and A still serves its exact picture; unpublishing revokes every version");
+    }
+
+    /// <summary>
+    /// #69 review: cancel and restart. A save that crashed holding a reservation, and a delete that crashed after its
+    /// mark, block only until their leases run out, also across a restart (a new library over the same store); a slow
+    /// delete that outlives its lease can't remove a picture a save named meanwhile; a cancelled upload stores nothing.
+    /// </summary>
+    private static async Task Leases()
+    {
+        var s3 = new CatalogWriterChecks.RecordingS3();
+        var store = new S3BlobStore(s3.Client, "lease-lib", null);
+        var worlds = new List<SavedWorld>();
+        var scan = (Func<Task<IReadOnlyList<SavedWorld>>>)(() => Task.FromResult<IReadOnlyList<SavedWorld>>([.. worlds]));
+        var options = new CreatorLibraryOptions { ReservationLease = TimeSpan.FromMilliseconds(400), DeleteLease = TimeSpan.FromMilliseconds(400) };
+        CreatorLibrary Make() => new(store, (_, _) => scan(), (_, _, _) => [], options);
+        const string owner = "lease-owner";
+        var first = Make();
+        var (x, _, _) = await first.UploadAsync(owner, Tiny(1), "image/png", "X", "x", default);
+        // A save that crashed holding X: a restarted library refuses the delete until the lease runs out.
+        var (token, _) = await first.ReserveAsync(owner, [x!.Id], default);
+        Require(token is not null, "the save reserves X");
+        var restarted = Make();
+        var (blocked, blockedError) = await restarted.DeleteAsync(owner, x.Id, x.Revision, default);
+        Require(blocked is null && blockedError!.Code == "in-use", $"while the crashed save's lease holds, the delete is in-use ({blockedError?.Code})");
+        await Task.Delay(500);
+        var (deleted, deleteError) = await restarted.DeleteAsync(owner, x.Id, x.Revision, default);
+        Require(deleted is not null, $"after the lease, the delete goes through ({deleteError?.Code})");
+        // A delete that crashed after its mark: a restarted library refuses saves naming Y until the mark's lease runs out, and Y is unchanged.
+        var (y, _, _) = await first.UploadAsync(owner, Tiny(2), "image/png", "Y", "y", default);
+        scan = () => throw new IOException("the process stopped while reading saved worlds");
+        var crashed = false;
+        try { await first.DeleteAsync(owner, y!.Id, y.Revision, default); } catch (IOException) { crashed = true; }
+        scan = () => Task.FromResult<IReadOnlyList<SavedWorld>>([.. worlds]);
+        Require(crashed, "the delete stopped after its mark");
+        var (_, refused) = await restarted.ReserveAsync(owner, [y!.Id], default);
+        Require(refused is not null && refused.Contains("being deleted"), $"while its mark holds, a save naming Y is refused ({refused})");
+        await Task.Delay(500);
+        var (saveToken, saveProblem) = await restarted.ReserveAsync(owner, [y.Id], default);
+        Require(saveToken is not null && (await restarted.GetAsync(owner, y.Id, default)).Image?.Revision == y.Revision, $"after the mark's lease, the save goes ahead and Y is unchanged ({saveProblem})");
+        await restarted.ReleaseAsync(owner, saveToken!, default);
+        // A slow delete that outlives its lease: a save names Z meanwhile; the delete must not remove Z.
+        var (z, _, _) = await first.UploadAsync(owner, Tiny(3), "image/png", "Z", "z", default);
+        var missed = new List<SavedWorld>();
+        scan = async () => { await Task.Delay(700); return missed; };
+        var slow = first.DeleteAsync(owner, z!.Id, z.Revision, default);
+        await Task.Delay(500);
+        var (zToken, zProblem) = await restarted.ReserveAsync(owner, [z.Id], default);
+        Require(zToken is not null, $"once the slow delete's lease has run out, a save can name Z ({zProblem})");
+        worlds.Add(new SavedWorld("names-z", "Names Z", System.Text.Json.JsonDocument.Parse($"{{\"game\":{{\"cutaways\":[{{\"image\":{{\"library\":\"creator\",\"id\":\"{z.Id}\"}}}}]}}}}").RootElement));
+        await restarted.ReleaseAsync(owner, zToken!, default);
+        var (slowDeleted, slowError) = await slow;
+        Require(slowDeleted is null && (await restarted.GetAsync(owner, z.Id, default)).Image is not null, $"the slow delete doesn't remove Z ({slowError?.Code})");
+        scan = () => Task.FromResult<IReadOnlyList<SavedWorld>>([.. worlds]);
+        // A cancelled upload stores nothing.
+        var count = (await restarted.ListAsync(owner, default)).Images.Count;
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        var threw = false;
+        try { await restarted.UploadAsync(owner, Tiny(4), "image/png", "W", "w", cancelled.Token); } catch (OperationCanceledException) { threw = true; }
+        var objects = new List<string>();
+        await foreach (var item in store.ListAllAsync("", includeMetadata: false)) if (item.Name.EndsWith("master.webp", StringComparison.Ordinal)) objects.Add(item.Name);
+        Require(threw && (await restarted.ListAsync(owner, default)).Images.Count == count && objects.Count == count, $"a cancelled upload stores no record and no bytes ({objects.Count} masters for {count} pictures)");
+        Pass("cancel and restart: a save that crashed holding a picture blocks its delete (409 in-use) only until the 400 ms lease runs out, across a restarted library over the same store; a delete that crashed after its mark refuses saves only until its lease runs out, and the picture is unchanged; a slow delete that outlives its lease can't remove a picture a save named meanwhile; a cancelled upload leaves no record and no bytes");
     }
 
     /// <summary>Two concurrent 40 MP uploads with EXIF orientation 6 in a fresh process: the real peak memory of the pipeline.</summary>

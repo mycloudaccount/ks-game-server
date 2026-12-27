@@ -21,7 +21,8 @@ internal sealed record CreatorImageDto(string Id, string Name, string Status, IR
     RenditionDto Master, RenditionDto? Thumbnail, IReadOnlyDictionary<string, VariantDto> Variants, DateTimeOffset CreatedAt, string Revision);
 internal sealed record QuotaDto(int Count, int MaxCount, long Bytes, long MaxBytes);
 internal sealed record LibraryListDto(IReadOnlyList<CreatorImageDto> Images, QuotaDto Quota);
-internal sealed record PreparedVariantDto(string Key, string Status, VariantDto Variant);
+/// <summary>A prepared framing, with the picture's revision after it (preparing one changes the revision).</summary>
+internal sealed record PreparedVariantDto(string Key, string Status, VariantDto Variant, string Revision);
 internal sealed record DeletedDto(IReadOnlyList<string> KeptSnapshots);
 
 /// <summary>A refusal: the contract's code, the HTTP status and a message a creator can read.</summary>
@@ -127,6 +128,8 @@ internal sealed class CreatorLibrary(
             var (index, etag) = await LoadAsync(owner, ct);
             var now = DateTimeOffset.UtcNow;
             index.Reservations.RemoveAll(r => r.Until <= now);
+            // A delete that stopped half way (a crash, a restart) releases its mark once its lease has run out.
+            foreach (var stale in index.Images.Where(i => i.Deleting is not null && i.DeletingUntil <= now)) (stale.Deleting, stale.DeletingUntil) = (null, null);
             var (write, result) = change(index, now);
             if (!write) return (result, false);
             var options = etag is null
@@ -291,7 +294,7 @@ internal sealed class CreatorLibrary(
         var (index, _) = await LoadAsync(owner, ct);
         if (index.Images.FirstOrDefault(i => i.Id == id) is not { } record) return (null, NotFound);
         var key = $"v1:{record.ContentHash}{framing}";
-        if (record.Variants.TryGetValue(key, out var existing)) return (new PreparedVariantDto(key, "ready", existing), null);
+        if (record.Variants.TryGetValue(key, out var existing)) return (new PreparedVariantDto(key, "ready", existing, record.Revision), null);
         if (record.Variants.Count >= limits.MaxVariants)
             return (null, new("variant-limit", 409, $"This picture already has {record.Variants.Count} framings, the most allowed. Reuse one of them."));
         var (master, readError) = await ReadAsync(owner, id, "master", null, ct);
@@ -312,13 +315,13 @@ internal sealed class CreatorLibrary(
             var (result, _) = await MutateAsync<(PreparedVariantDto?, LibraryError?)>(owner, (fresh, now) =>
             {
                 if (fresh.Images.FirstOrDefault(i => i.Id == id) is not { } r || r.ContentHash != record.ContentHash) return (false, (null, NotFound));
-                if (r.Variants.TryGetValue(key, out var raced)) return (false, (new PreparedVariantDto(key, "ready", raced), null));
+                if (r.Variants.TryGetValue(key, out var raced)) return (false, (new PreparedVariantDto(key, "ready", raced, r.Revision), null));
                 if (r.Variants.Count >= limits.MaxVariants)
                     return (false, (null, new LibraryError("variant-limit", 409, $"This picture already has {r.Variants.Count} framings, the most allowed. Reuse one of them.")));
                 if (fresh.Images.Sum(i => i.StoredBytes) + variant.Bytes > limits.MaxBytes) return (false, (null, QuotaBytes(fresh, variant.Bytes)));
                 r.Variants[key] = variant;
                 r.Revision = NewRevision();
-                return (true, (new PreparedVariantDto(key, "ready", variant), null));
+                return (true, (new PreparedVariantDto(key, "ready", variant, r.Revision), null));
             }, ct);
             return result;
         }
@@ -363,7 +366,7 @@ internal sealed class CreatorLibrary(
             var kept = versionsHolding(owner, worlds.Select(w => w.GameId), id);
             var (removed, _) = await MutateAsync<ImageRecord?>(owner, (index, _) =>
             {
-                if (index.Images.FirstOrDefault(i => i.Id == id) is not { } r || r.Deleting != token) return (false, null);
+                if (index.Images.FirstOrDefault(i => i.Id == id) is not { } r || r.Deleting != token || !Deleting(r, DateTimeOffset.UtcNow)) return (false, null);
                 index.Images.Remove(r);
                 index.Requests.RemoveAll(q => q.ImageId == id);
                 return (true, r);

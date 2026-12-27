@@ -36,7 +36,10 @@ internal sealed class CreatorLibraryEndpoints(CreatorLibrary library) : IOptiona
             if (body is null || body.Fit is not ("cover" or "contain") || (body.Fit == "contain" && body.Focus is not null))
                 return Error(c, new LibraryError("bad-framing", 422, "The framing isn't valid: cover with a focus between 0 and 1, or contain."));
             var (variant, error) = await library.PrepareVariantAsync(owner, id, body.Fit, body.Focus?.X, body.Focus?.Y, ct);
-            return variant is null ? Error(c, error!) : Ok(c, variant);
+            if (variant is null) return Error(c, error!);
+            // The picture's revision after preparing (also when the framing was already there), so If-Match never guesses.
+            c.Response.Headers.ETag = $"\"{variant.Revision}\"";
+            return Ok(c, variant);
         }));
         group.MapDelete("/{id}", (HttpContext c, string id) => Owner(c, async (owner, ct) =>
         {

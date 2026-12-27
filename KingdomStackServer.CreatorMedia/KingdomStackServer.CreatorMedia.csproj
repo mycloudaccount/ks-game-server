@@ -17,6 +17,8 @@
   <ItemGroup>
     <!-- Skia with libpng, libjpeg-turbo and libwebp; MIT. A Linux deployment would also need SkiaSharp.NativeAssets.Linux.NoDependencies. -->
     <PackageReference Include="SkiaSharp" Version="4.159.0" />
+    <!-- The Lambda worker would run on linux-arm64 (#155 batch 13); NoDependencies needs no system libraries. -->
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="4.159.0" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="PlacementHttp" />

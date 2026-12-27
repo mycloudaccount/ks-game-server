@@ -34,7 +34,7 @@ internal static class LocalServe
         return media;
     }
 
-    internal static async Task Run(int port, bool curated = false)
+    internal static async Task Run(int port, bool curated = false, bool production = false)
     {
         FakePublication.UseAdapter = true;
         var storage = new FakePublication();
@@ -42,14 +42,27 @@ internal static class LocalServe
         IAuthoritativeMedia media = curated ? Batch11Checks.Library() : fixture!;
         var catalog = curated ? CuratedCatalog.Parse(File.ReadAllText(Path.Combine(Batch11Checks.Dir, "curated-media-v1.json"))) : null;
         // #155 batch 12: the private creator image library (in-memory, owner-scoped) is part of both local hosts.
-        var host = new ApiHost(storage, catalog: true, media: media, deferStart: true, creatorLibrary: true);
-        host.UseKestrel(options => options.Listen(IPAddress.Loopback, port));
+        // --serve-async (#155 batch 13): the production-shaped upload. The storage stand-in gets its own loopback port,
+        // so its origin differs from the API's, and the worker runs in the background.
+        static int FreePort() { var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0); l.Start(); var p = ((IPEndPoint)l.LocalEndpoint).Port; l.Stop(); return p; }
+        var apiPort = production && port == 0 ? FreePort() : port;
+        var storagePort = production ? FreePort() : 0;
+        var host = new ApiHost(storage, catalog: true, media: media, deferStart: true, creatorLibrary: true,
+            creatorOptions: production ? new KingdomStackServer.CreatorMedia.CreatorLibraryOptions { Transport = KingdomStackServer.CreatorMedia.CreatorTransport.Async, RequirePreload = true } : null,
+            storageOrigin: $"http://127.0.0.1:{storagePort}", creatorWorker: true);
+        host.UseKestrel(options =>
+        {
+            options.Listen(IPAddress.Loopback, apiPort);
+            if (production) options.Listen(IPAddress.Loopback, storagePort);
+        });
         host.StartServer();
         try
         {
             Console.WriteLine(JsonSerializer.Serialize(new
             {
-                origin = host.ClientOptions.BaseAddress.ToString().TrimEnd('/'),
+                origin = production ? $"http://127.0.0.1:{apiPort}" : host.ClientOptions.BaseAddress.ToString().TrimEnd('/'),
+                creatorTransport = production ? "async (ask 202, signed PUT to storageOrigin, poll; signed links for private bytes)" : "inline",
+                storageOrigin = production ? $"http://127.0.0.1:{storagePort}" : null,
                 userHeader = CatalogWriterChecks.HeaderAuth.Header,
                 media = curated ? "curated library (rendered and measured on the server)" : "fixture",
                 curatedImages = catalog is not null

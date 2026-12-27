@@ -15,14 +15,38 @@ namespace KingdomStackServer.CreatorMedia;
 // /assets routes. Mapped only where a composition registers this class (the local test hosts).
 internal sealed class CreatorLibraryEndpoints(CreatorLibrary library) : IOptionalEndpoints
 {
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    // Absent optional fields are left out rather than sent as null (Patches, #153 8111022216).
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
 
     public IEndpointConventionBuilder Map(IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/image-library");
         // A second parameter keeps these from binding as a RequestDelegate, which would drop the result.
         group.MapGet("", (HttpContext c, CancellationToken _) => Owner(c, async (owner, ct) => Ok(c, await library.ListAsync(owner, ct))));
-        group.MapPost("/uploads", (HttpContext c, CancellationToken _) => Owner(c, (owner, ct) => Upload(c, owner, ct)));
+        var production = library.Limits.Transport == CreatorTransport.Async;
+        if (!production) group.MapPost("/uploads", (HttpContext c, CancellationToken _) => Owner(c, (owner, ct) => Upload(c, owner, ct)));
+        else
+        {
+            // Production-shaped (batch 13): ask for an upload (JSON, no picture bytes), then poll it.
+            group.MapPost("/uploads", (HttpContext c, CancellationToken _) => Owner(c, async (owner, ct) =>
+            {
+                var body = await Body<BeginBody>(c, 4096);
+                if (body is null) return Error(c, new LibraryError("invalid", 422, "Send {\"name\", \"contentType\", \"bytes\", \"sha256\"}."));
+                var (upload, replayed, error) = await library.BeginUploadAsync(owner, body.Name, body.ContentType, body.Bytes, body.Sha256, c.Request.Headers["Idempotency-Key"].ToString(), ct);
+                if (upload is null) return Error(c, error!);
+                if (replayed) c.Response.Headers["Idempotent-Replayed"] = "true";
+                // 202 while under way; a replay of a finished upload answers 200 with its outcome and no target.
+                return Results.Json(upload, Json, statusCode: upload.Status is "pending" or "processing" ? 202 : 200);
+            }));
+            group.MapGet("/uploads", (HttpContext c, CancellationToken _) => Owner(c, async (owner, ct) => Ok(c, new { uploads = await library.ListUploadsAsync(owner, ct) })));
+            group.MapDelete("/uploads/{uploadId}", (HttpContext c, string uploadId) => Owner(c, async (owner, ct) =>
+                await library.DismissUploadAsync(owner, uploadId, ct) is { } error ? Error(c, error) : Results.NoContent()));
+            group.MapGet("/uploads/{uploadId}", (HttpContext c, string uploadId) => Owner(c, async (owner, ct) =>
+            {
+                var (status, error) = await library.UploadStatusAsync(owner, uploadId, ct);
+                return status is null ? Error(c, error!) : Ok(c, status);
+            }));
+        }
         group.MapGet("/{id}", (HttpContext c, string id) => Owner(c, async (owner, ct) => Answer(c, await library.GetAsync(owner, id, ct))));
         group.MapPatch("/{id}", (HttpContext c, string id) => Owner(c, async (owner, ct) =>
         {
@@ -35,6 +59,14 @@ internal sealed class CreatorLibraryEndpoints(CreatorLibrary library) : IOptiona
             var body = await Body<FramingBody>(c, 4096);
             if (body is null || body.Fit is not ("cover" or "contain") || (body.Fit == "contain" && body.Focus is not null))
                 return Error(c, new LibraryError("bad-framing", 422, "The framing isn't valid: cover with a focus between 0 and 1, or contain."));
+            if (production)
+            {
+                // 200 ready, or 202 processing (ask again to poll); always the picture's current revision.
+                var (asked, status, refused) = await library.RequestVariantAsync(owner, id, body.Fit, body.Focus?.X, body.Focus?.Y, ct);
+                if (asked is null) return Error(c, refused!);
+                c.Response.Headers.ETag = $"\"{asked.Revision}\"";
+                return Results.Json(asked, Json, statusCode: status);
+            }
             var (variant, error) = await library.PrepareVariantAsync(owner, id, body.Fit, body.Focus?.X, body.Focus?.Y, ct);
             if (variant is null) return Error(c, error!);
             // The picture's revision after preparing (also when the framing was already there), so If-Match never guesses.
@@ -46,13 +78,30 @@ internal sealed class CreatorLibraryEndpoints(CreatorLibrary library) : IOptiona
             var (deleted, error) = await library.DeleteAsync(owner, id, c.Request.Headers.IfMatch.ToString(), ct);
             return deleted is null ? Error(c, error!) : Ok(c, deleted);
         }));
-        group.MapGet("/{id}/master", (HttpContext c, string id) => Owner(c, (owner, ct) => Bytes(c, owner, id, "master", null, ct)));
-        group.MapGet("/{id}/thumbnail", (HttpContext c, string id) => Owner(c, (owner, ct) => Bytes(c, owner, id, "thumbnail", null, ct)));
-        group.MapGet("/{id}/variants/{key}", (HttpContext c, string id, string key) => Owner(c, (owner, ct) => Bytes(c, owner, id, "variant", key, ct)));
+        if (!production)
+        {
+            group.MapGet("/{id}/master", (HttpContext c, string id) => Owner(c, (owner, ct) => Bytes(c, owner, id, "master", null, ct)));
+            group.MapGet("/{id}/thumbnail", (HttpContext c, string id) => Owner(c, (owner, ct) => Bytes(c, owner, id, "thumbnail", null, ct)));
+            group.MapGet("/{id}/variants/{key}", (HttpContext c, string id, string key) => Owner(c, (owner, ct) => Bytes(c, owner, id, "variant", key, ct)));
+        }
+        else
+        {
+            // Production-shaped: the owner gets a short-lived signed link to the storage origin, never the bytes or a redirect.
+            group.MapGet("/{id}/master/link", (HttpContext c, string id) => Owner(c, (owner, ct) => Link(c, owner, id, "master", null, ct)));
+            group.MapGet("/{id}/thumbnail/link", (HttpContext c, string id) => Owner(c, (owner, ct) => Link(c, owner, id, "thumbnail", null, ct)));
+            group.MapGet("/{id}/variants/{key}/link", (HttpContext c, string id, string key) => Owner(c, (owner, ct) => Link(c, owner, id, "variant", key, ct)));
+        }
         return group;
     }
 
     private sealed record RenameBody(string? Name);
+    private sealed record BeginBody(string? Name, string? ContentType, long Bytes, string? Sha256);
+
+    private async Task<IResult> Link(HttpContext c, string owner, string id, string kind, string? key, CancellationToken ct)
+    {
+        var (link, error) = await library.LinkAsync(owner, id, kind, key, ct);
+        return link is null ? Error(c, error!) : Ok(c, link);
+    }
     private sealed record FramingBody(string? Fit, FocusDto? Focus);
 
     private static async Task<IResult> Owner(HttpContext c, Func<string, CancellationToken, Task<IResult>> run)

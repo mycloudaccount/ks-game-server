@@ -38,6 +38,16 @@ if (args is ["--creator-memory", var memoryFile])
     await Batch12Checks.MemoryProbe(memoryFile);
     return;
 }
+if (args is ["--serve-async", ..] && args.Length <= 2)
+{
+    await LocalServe.Run(args.Length == 2 ? int.Parse(args[1]) : 0, curated: Environment.GetEnvironmentVariable("KS_CURATED_IMAGES") is { Length: > 0 }, production: true);
+    return;
+}
+if (args is ["--catalog-batch13"])
+{
+    await Batch13Checks.Run();
+    return;
+}
 if (args is ["--catalog-batch12"])
 {
     await Batch12Checks.Run();

@@ -42,9 +42,19 @@ This adds no new role, permission, secret or environment.
   - AWS calls are limited to `sts get-caller-identity`, `cloudformation describe-stacks`/`describe-stack-resources`, `lambda get-function-configuration`/`get-function-concurrency`, `ssm get-parameters-by-path` under `/kingdom-stack/dev/config`, and `iam simulate-principal-policy`.
   - It also makes two public GETs on the dev site: `/api/worlds` and `/api/auth/dev-session`.
   - The summary is redacted JSON, written to the log and the step summary. `*Enabled` flags appear as booleans (a flag parameter that isn't a plain `String`, such as a `SecureString` the read-only role can't decrypt, fails the check with its type reported, so it is never read as off), other variables and parameters by name only, and the creator allowlist as a count. AWS errors are reduced to their code.
-  - A check fails if the session is in another account, the stack isn't `*_COMPLETE`, a #155 flag is true, a stage 1 output is missing (`flags-outputs`, `postflight`), a simulation gives the wrong decision (`iam`, `postflight`: 51 cases), `/api/worlds` doesn't answer 200, or `/api/auth/dev-session` answers 200.
-  - `dev-verify.test.mjs` proves it offline with a fake AWS CLI (19/19), and the build job runs that test.
-- **Stage 1 run:** on a push to `dev`, the deploy job runs `preflight` before `cdk deploy`, and any failure stops the deploy. It runs `postflight` after the deploy, even a failed or partial one, so the state is always reported. Prod deploys skip both.
+  - **Identity:** it runs only as the lookup role. Any other session, including the deploy role or a person's, fails before any stack call.
+  - **Safeguards** (`preflight`, `postflight`): it simulates 21 decisions.
+    - The lookup role is allowed its 6 reads and denied 10 actions: stack update and delete, function changes, flag writes, data writes, `kms:Decrypt`, and role changes.
+    - The deploy role may only assume the lookup role and is denied direct writes.
+    - A simulation that can't be made fails the check.
+  - **Required reads:** an unreadable function environment, reserved concurrency or flag fails the check, and so does a function that isn't Active/Successful.
+  - A check also fails if the session is in another account, the stack isn't `*_COMPLETE`, a #155 flag is true, a stage 1 output is missing (`flags-outputs`, `postflight`), a simulation gives the wrong decision (`iam`, `postflight`: 51 cases), `/api/worlds` doesn't answer 200, or `/api/auth/dev-session` answers 200.
+  - `dev-verify.test.mjs` proves it offline with a fake AWS CLI (31/31), and the build job runs that test.
+- **Stage 1 run:** on a push to `dev`, the deploy job runs `preflight` before `cdk deploy`, and any failure stops the deploy. Once the preflight has passed, it runs `postflight` after the deploy, whatever the deploy's outcome, so the state is always reported.
+  - The postflight gets a fresh deploy-role session and the lookup chain, and runs only if both were obtained.
+  - It is given the deploy step's outcome. Anything but `success` fails it as a state report, never a pass.
+  - If the preflight failed, nothing was deployed and no postflight runs.
+  - Prod deploys skip both.
 - **Reusable after stage 1:** `gh workflow run api.yml -R mycloudaccount/ks-game-server --ref dev -f action=verify-baseline`. The other choices are `verify-flags-outputs`, `verify-iam` and `verify-postflight`; `deploy` is the default and behaves as before. The `verify` job runs only on a manual run from `dev`.
 - **Constraint: this can't run before a deployment.**
   - GitHub runs a manual run from the workflow file on the chosen ref, and today's `dev` file has no verification.

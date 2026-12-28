@@ -48,7 +48,7 @@ internal static class LocalServe
         var apiPort = production && port == 0 ? FreePort() : port;
         var storagePort = production ? FreePort() : 0;
         var host = new ApiHost(storage, catalog: true, media: media, deferStart: true, creatorLibrary: true,
-            creatorOptions: production ? new KingdomStackServer.CreatorMedia.CreatorLibraryOptions { Transport = KingdomStackServer.CreatorMedia.CreatorTransport.Async, RequirePreload = true } : null,
+            creatorOptions: production ? new KingdomStackServer.Api.Publishing.Creator.CreatorLibraryOptions { Transport = KingdomStackServer.Api.Publishing.Creator.CreatorTransport.Async, RequirePreload = true } : null,
             storageOrigin: $"http://127.0.0.1:{storagePort}", creatorWorker: true);
         host.UseKestrel(options =>
         {

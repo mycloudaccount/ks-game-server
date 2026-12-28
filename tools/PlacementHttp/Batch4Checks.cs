@@ -23,13 +23,13 @@ internal static class Batch4Checks
         Table = LocalDynamo.TableName, BaseDelay = TimeSpan.FromMilliseconds(1), Contention = 4, ActivePageSize = pageSize, MaxActivePages = maxPages,
     };
 
-    private static object StampDefinition(string tile = "minecraft_stone") => new
+    internal static object StampDefinition(string tile = "minecraft_stone") => new
     {
         schemaVersion = 1, origin = new { dx = 0, dy = 0 },
         entries = new[] { new { entryId = "e1", entityType = "tile", entitySubtype = (string?)null, dx = 0, dy = 0, payload = new { tileId = tile } } },
     };
 
-    private static object CharacterDefinition() => new
+    internal static object CharacterDefinition() => new
     {
         selectedPackId = (string?)null,
         recipe = new { gender = "male", skinToneId = (string?)null, textureId = (string?)null, hairTextureId = (string?)null, beardTextureId = (string?)null, animationId = (string?)null, enabledAttachmentCategories = Array.Empty<string>(), selectedModelIds = new Dictionary<string, string?>() },
@@ -37,7 +37,7 @@ internal static class Batch4Checks
         attachmentRotationOffsets = new { },
     };
 
-    private static object Effect(string id) => new
+    internal static object Effect(string id) => new
     {
         id, type = "landingImpact",
         config = new { shape = "square", primaryColor = "#0000ff", secondaryColor = "#ffffff", sizeMin = 1, sizeMax = 3, lifeMinMs = 100, lifeMaxMs = 300, burstCount = 3, spreadAngleDeg = 90, forceMin = 1, forceMax = 2, originOffset = new { x = 0, y = 0 } },

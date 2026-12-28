@@ -22,5 +22,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="PlacementHttp" />
+    <InternalsVisibleTo Include="KingdomStackServer.CreatorWorker" />
   </ItemGroup>
 </Project>

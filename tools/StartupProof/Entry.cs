@@ -51,6 +51,11 @@ internal static class Entry
 
     private static async Task<int> Main(string[] args)
     {
+        if (args is ["--flags"])
+        {
+            try { return await FlagPrecedence.Run(); }
+            catch (InvalidOperationException failure) { Console.Error.WriteLine(failure.Message); return 1; }
+        }
         if (args is ["--writers"])
         {
             try { return await WriterMatrix.Run(); }

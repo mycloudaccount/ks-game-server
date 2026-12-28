@@ -5,7 +5,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Hosting;
 
-namespace KingdomStackServer.CreatorMedia;
+namespace KingdomStackServer.Api.Publishing.Creator;
 
 // #155 batch 13: the private bucket's signed access, locally. Served only on the storage origin (its own host and
 // port), anonymous (a signed URL is the only authority, as with S3), never with credentials: CORS allows any origin

@@ -226,18 +226,23 @@ public partial class AzureBlobProxyService
         string blobPath,
         Stream content,
         string contentType,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? studioFields = null)
     {
         if (catalogSources is { } catalog)
             return await UploadUserGameToCatalogAsync(catalog, scopeKey, blobPath, content, contentType, cancellationToken);
         RequireLegacyWriter();
         var normalizedBlobPath = NormalizeBlobPath(blobPath);
         var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), normalizedBlobPath);
-        var properties = await _userGamesStore.UploadAsync(
-            blobName,
-            content,
-            new BlobWriteOptions(string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType),
-            cancellationToken);
+        var options = new BlobWriteOptions(string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType);
+        StoredBlobProperties properties;
+        if (Publishing.CatalogSources.IsSavePath(normalizedBlobPath) && !Publishing.StudioFields.DeclaresAll(studioFields))
+        {
+            // A raw upload over a save is a world write too: the same field guard, bounded like a save.
+            var next = await Publishing.CatalogSources.ReadBoundedAsync(content, cancellationToken);
+            properties = await Publishing.StudioFields.GuardedUploadAsync(_userGamesStore, blobName, next, options, studioFields, cancellationToken);
+        }
+        else properties = await _userGamesStore.UploadAsync(blobName, content, options, cancellationToken);
 
         return new BlobUploadResult(
             normalizedBlobPath,
@@ -353,7 +358,8 @@ public partial class AzureBlobProxyService
         string storedFormat,
         string? storedSchema,
         int? storedVersion,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? studioFields = null)
     {
         if (catalogSources is { } catalog)
         {
@@ -387,10 +393,13 @@ public partial class AzureBlobProxyService
                 storedSchema,
                 storedVersion);
 
-            var properties = await _userGamesStore.UploadAsync(
+            // Old Studios can't drop Effects or Story Screens (StudioFields); a current Studio writes as before.
+            var properties = await Publishing.StudioFields.GuardedUploadAsync(
+                _userGamesStore,
                 blobName,
-                jsonContent,
+                System.Text.Encoding.UTF8.GetBytes(jsonContent),
                 new BlobWriteOptions("application/json", metadata),
+                studioFields,
                 cancellationToken);
 
             return new UserGameSaveResult(
@@ -402,7 +411,7 @@ public partial class AzureBlobProxyService
                 properties.LastModified,
                 properties.ContentLength);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not Publishing.CatalogRefused)
         {
             _logger.LogError(
                 ex,

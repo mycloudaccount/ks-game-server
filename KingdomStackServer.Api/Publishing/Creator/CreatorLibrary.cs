@@ -4,7 +4,7 @@ using System.Text.Json;
 using KingdomStackServer.Api.Publishing;
 using KingdomStackServer.Api.Storage;
 
-namespace KingdomStackServer.CreatorMedia;
+namespace KingdomStackServer.Api.Publishing.Creator;
 
 // #155 batch 12: each account's private creator image library, behind IBlobStore. One index per owner holds every
 // record, the owner's replayable upload requests and the save reservations; it changes only by a conditional write
@@ -61,8 +61,13 @@ internal sealed class PendingUpload
     public bool Active(DateTimeOffset now) => Status is "pending" or "processing";
 }
 
-/// <summary>A framing asked for and not rendered yet (batch 13's asynchronous variants).</summary>
-internal sealed record PendingVariant(string Fit, double? FocusX, double? FocusY, DateTimeOffset RequestedAt);
+/// <summary>
+/// A framing asked for and not rendered yet (batch 13's asynchronous variants). A render attempt takes it under a
+/// lease (LeaseUntil, Attempt); a lost job, event or attempt is queued again by the sweep once the lease (or, never
+/// taken, the request) is older than the render lease, and after MaxRenderAttempts it fails once with render-failed.
+/// </summary>
+internal sealed record PendingVariant(string Fit, double? FocusX, double? FocusY, DateTimeOffset RequestedAt,
+    DateTimeOffset? LeaseUntil = null, int Attempts = 0, string? Attempt = null);
 internal sealed record FailedVariant(string Code, int Status, string Message);
 
 internal sealed class ImageRecord
@@ -117,6 +122,18 @@ internal sealed class CreatorLibraryOptions
     public int MaxBacklog { get; init; } = 64;
     /// <summary>How often the background worker sweeps every library (expiry, lost events and leases, orphans).</summary>
     public TimeSpan SweepEvery { get; init; } = TimeSpan.FromSeconds(30);
+    /// <summary>How long one render attempt holds a pending framing (the worker's timeout); also how long a framing may
+    /// wait for its job before the sweep queues it again.</summary>
+    public TimeSpan RenderLease { get; init; } = TimeSpan.FromMinutes(2);
+    /// <summary>Render attempts before a framing fails with render-failed (answered once; asking again starts over).</summary>
+    public int MaxRenderAttempts { get; init; } = 3;
+    /// <summary>At most this many lost framings one sweep of one library queues again (bounds a sweep's work).</summary>
+    public int MaxSweepRenders { get; init; } = 8;
+    /// <summary>
+    /// The only accounts (scope keys) that may use the library's routes; everyone else gets 404, as if it were off.
+    /// Null: everyone signed in. The AWS composition requires either this list or an explicit OpenToAll.
+    /// </summary>
+    public IReadOnlySet<string>? AllowedOwners { get; init; }
 }
 
 internal enum CreatorTransport { Inline, Async }
@@ -131,6 +148,8 @@ internal sealed partial class CreatorLibrary(
     CreatorLibraryOptions? options = null) : ICreatorPictures, ICreatorReferenceFence
 {
     internal const int MaxVariantBytes = 2 * 1024 * 1024;
+    /// <summary>The largest stored master a render reads (a lossless WebP at most 4096 on its long side).</summary>
+    internal const long MaxMasterBytes = 64L * 1024 * 1024;
     private const int Attempts = 16;
     private readonly CreatorLibraryOptions limits = options ?? new();
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -245,6 +264,7 @@ internal sealed partial class CreatorLibrary(
     /// </summary>
     internal async Task<(CreatorImageDto? Image, bool Replayed, LibraryError? Error)> UploadAsync(string owner, byte[] body, string? contentType, string? name, string? key, CancellationToken ct)
     {
+        if (Pipeline is null) return (null, false, new("unavailable", 503, "Uploads go through the production transport here."));
         if (string.IsNullOrEmpty(key)) return (null, false, new("precondition-required", 428, "Send an Idempotency-Key with each upload."));
         if (!KeyPattern.IsMatch(key)) return (null, false, new("invalid", 422, "The Idempotency-Key isn't valid."));
         var type = contentType?.Split(';')[0].Trim().ToLowerInvariant();
@@ -255,9 +275,9 @@ internal sealed partial class CreatorLibrary(
         if (Replay(current, key, digest) is { } early) return early;
         if (Held(current, DateTimeOffset.UtcNow) >= limits.MaxImages)
             return (null, false, new("quota", 409, $"You already have {current.Images.Count} images, the most allowed. Delete one first."));
-        var (normalized, problem) = await Task.Run(() => CreatorImages.Normalize(body), ct);
+        var (normalized, problem) = await Task.Run(() => Pipeline!.Normalize(body), ct);
         if (normalized is null) return (null, false, Map(problem!));
-        var (kind, _) = CreatorImages.Sniff(body);
+        var (kind, _) = CreatorChecks.Sniff(body);
         if ("image/" + kind != type) return (null, false, new("unsupported", 415, $"The file is a {kind.ToUpperInvariant()} picture, but it was sent as {type}."));
         ct.ThrowIfCancellationRequested();
         var id = NewId();
@@ -362,9 +382,10 @@ internal sealed partial class CreatorLibrary(
         if (record.Variants.TryGetValue(key, out var existing)) return (new PreparedVariantDto(key, "ready", existing, record.Revision), null);
         if (record.Variants.Count >= limits.MaxVariants)
             return (null, new("variant-limit", 409, $"This picture already has {record.Variants.Count} framings, the most allowed. Reuse one of them."));
+        if (Pipeline is null) return (null, new("unavailable", 503, "Framings are prepared by the worker here."));
         var (master, readError) = await ReadAsync(owner, id, "master", null, ct);
         if (master is null) return (null, readError);
-        var (rendered, problem) = await Task.Run(() => CreatorImages.Variant(master, record.ContentHash, fit, focusX, focusY), ct);
+        var (rendered, problem) = await Task.Run(() => Pipeline!.Variant(master, record.ContentHash, fit, focusX, focusY), ct);
         if (rendered is null) return (null, Map(problem!));
         if (rendered.Bytes.Length > MaxVariantBytes)
             return (null, new("variant-too-large", 422, $"This framing makes a {Mb(rendered.Bytes.Length)} picture; the most a story screen can use is {Mb(MaxVariantBytes)}."));

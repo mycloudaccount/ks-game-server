@@ -7,7 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 
-namespace KingdomStackServer.CreatorMedia;
+namespace KingdomStackServer.Api.Publishing.Creator;
 
 // #155 batch 12: the creator image library routes (Hazel's binding decision on #153, 8110160367). Signed in; the
 // owner is always the session's account, never a path or body field; another owner's id answers 404 exactly like a
@@ -104,12 +104,14 @@ internal sealed class CreatorLibraryEndpoints(CreatorLibrary library) : IOptiona
     }
     private sealed record FramingBody(string? Fit, FocusDto? Focus);
 
-    private static async Task<IResult> Owner(HttpContext c, Func<string, CancellationToken, Task<IResult>> run)
+    private async Task<IResult> Owner(HttpContext c, Func<string, CancellationToken, Task<IResult>> run)
     {
         c.Response.Headers.CacheControl = "private, no-store";
         string owner;
         try { owner = (await c.RequestServices.GetRequiredService<IUserContextProvider>().GetUserContextAsync(c.RequestAborted)).ScopeKey; }
         catch (UnauthorizedAccessException) { return Results.Unauthorized(); }
+        // A restricted activation (the dev test identity only): everyone else sees no library at all.
+        if (library.Limits.AllowedOwners is { } allowed && !allowed.Contains(owner)) return Results.NotFound();
         return await run(owner, c.RequestAborted);
     }
 

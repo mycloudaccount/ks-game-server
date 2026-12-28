@@ -284,7 +284,8 @@ public class AssetsController : ControllerBase
             blobPath,
             content,
             request.File.ContentType,
-            cancellationToken);
+            cancellationToken,
+            Request.Headers[Publishing.StudioFields.Header].ToString());
 
         return Ok(result);
     }
@@ -325,7 +326,8 @@ public class AssetsController : ControllerBase
                 storedFormat,
                 storedSchema,
                 storedVersion,
-                cancellationToken);
+                cancellationToken,
+                Request.Headers[Publishing.StudioFields.Header].ToString());
         }
         finally { await releaseFence(); }
 

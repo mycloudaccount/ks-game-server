@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using KingdomStackServer.Api.Publishing;
 using KingdomStackServer.Api.Storage;
+using KingdomStackServer.Api.Publishing.Creator;
 using KingdomStackServer.CreatorMedia;
 using SkiaSharp;
 using ApiHost = CatalogWriterChecks.ApiHost;
@@ -230,7 +231,11 @@ internal static partial class Batch12Checks
 
     private static async Task<int> Save(HttpClient client, string gameId, JsonObject doc)
     {
-        using var response = await client.PostAsJsonAsync("/api/games", new { gameId, name = gameId, document = doc });
+        // This client edits Story Screens (it re-frames a screen's picture), so it declares them like a current Studio
+        // (#153 8138260466: an undeclared save that changes a stored screen is refused).
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/games") { Content = JsonContent.Create(new { gameId, name = gameId, document = doc }) };
+        request.Headers.Add(KingdomStackServer.Api.Publishing.StudioFields.Header, "effects-v1, story-screens-v1");
+        using var response = await client.SendAsync(request);
         return (int)response.StatusCode;
     }
 
@@ -364,7 +369,7 @@ internal static partial class Batch12Checks
         var worlds = new List<SavedWorld>();
         var scan = (Func<Task<IReadOnlyList<SavedWorld>>>)(() => Task.FromResult<IReadOnlyList<SavedWorld>>([.. worlds]));
         var options = new CreatorLibraryOptions { ReservationLease = TimeSpan.FromMilliseconds(400), DeleteLease = TimeSpan.FromMilliseconds(400) };
-        CreatorLibrary Make() => new(store, (_, _) => scan(), (_, _, _) => [], options);
+        CreatorLibrary Make() => new(store, (_, _) => scan(), (_, _, _) => [], options) { Pipeline = new SkiaCreatorPipeline() };
         const string owner = "lease-owner";
         var first = Make();
         var (x, _, _) = await first.UploadAsync(owner, Tiny(1), "image/png", "X", "x", default);

@@ -85,8 +85,8 @@ Consequences:
 - **Idempotency records:** the last 256 per owner, or 24 h, as today.
 
 ### 2.7 Curated package
-- The nine #156 PNGs and the 24 ks-content MP3s would be copied once, by a release step, to a read-only prefix `curated-media/v1/`.
-  - The pins in `curated-media-v1.json` (SHA-256 per file) are checked by the copy tool on the way in, and by `LocalCuratedMedia`, as an S3-backed source, on every read.
+- The nine #156 PNGs and the 24 ks-content MP3s would be copied once, by a release step, to a read-only prefix `curated/v1/` of the media bucket (#71 review: `CuratedRelease`, `--curated-release`).
+  - The pins in `curated-media-v1.json` (SHA-256 per file) are checked by the copy tool on the way in, and by `CuratedMedia` on every read; on AWS its source is `S3CuratedFiles`, pinned to the release by the catalog's SHA-256 (see the rollout plan §5).
 - Curated variants are rendered on demand by the worker, or pre-rendered for a fixed set of framings. The bespoke curated codecs stay curated-only.
 - **Still open:**
   - The deployed sound ids. Specter confirmed `sounds_{folder}_{stem}` matches Studio's two known ids; the full `sounds.json` hasn't been compared.

@@ -39,13 +39,13 @@ public static class WorldEndpoints
         builder.Services.AddDataProtection(); // Player memory bindings use the configured key ring.
     }
 
-    /// <summary>Maps the public routes and returns the signed-in routes, so the caller can require sign-in on them.</summary>
     /// <summary>The saved world's creator pictures, read before a publish or preview (#155 batch 13).</summary>
     private static async Task<object?> PreloadCreatorPictures(HttpContext context, ICreatorPictures creator, string owner, string gameId, CancellationToken ct)
     {
         var saved = await context.RequestServices.GetRequiredService<AzureBlobProxyService>().GetUserGameJsonAsync(owner, gameId, ct);
         return (saved?.Document ?? saved?.Game) is { } save ? await creator.PreloadAsync(owner, save, ct) : null;
     }
+    /// <summary>Maps the public routes and returns the signed-in routes, so the caller can require sign-in on them.</summary>
     public static RouteGroupBuilder MapWorldEndpoints(this WebApplication app)
     {
         app.MapGet("/api/worlds", async (HttpContext context, WorldRegistry registry, CancellationToken cancellationToken) =>
@@ -213,6 +213,8 @@ public static class WorldEndpoints
                 if (string.IsNullOrWhiteSpace(request.OperationId) || request.OperationId.Length > 128)
                     return Results.BadRequest(new { message = "A stable publish operation ID is required." });
                 // Creator pictures are read now, asynchronously, so the synchronous publish below never waits on storage.
+                // The curated release's pinned files too (#155 deployment prep), loaded once per instance.
+                if (verified.Media is ICuratedPreload curated) await curated.PreloadAsync(cancellationToken);
                 if (verified.Creator is { } creatorPictures)
                     CreatorPreloadScope.Current.Value = await PreloadCreatorPictures(context, creatorPictures, user.ScopeKey, request.GameId, cancellationToken);
                 try
@@ -285,6 +287,7 @@ public static class WorldEndpoints
                 context.Response.Headers.CacheControl = "private, no-store";
                 var owner = await users.GetUserContextAsync(cancellationToken);
                 if (request.Generation != null) return Results.BadRequest(new { message = "Preview unsaved settings through a full world draft." });
+                if (verified.Media is ICuratedPreload curated) await curated.PreloadAsync(cancellationToken);
                 if (verified.Creator is { } creatorPictures)
                     CreatorPreloadScope.Current.Value = await PreloadCreatorPictures(context, creatorPictures, owner.ScopeKey, request.GameId, cancellationToken);
                 var preview = request.DraftToken is { } token

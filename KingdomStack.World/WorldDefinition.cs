@@ -18,7 +18,17 @@ public sealed record WorldDefinition(
     IReadOnlyList<SceneDefinition> Scenes,
     // The looks of the characters the scenes' NPCs use (step 6). Left out when there are none.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<WorldCharacter>? Characters = null)
+    IReadOnlyList<WorldCharacter>? Characters = null,
+    // #169 effects v1, built by the server from game.effects (Specter's canonical text, verbatim). Left out when nothing can play.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    PublishedEffectsText? Effects = null,
+    // #166 Story Screens, built by the server from the save's used screens and pinned media. Left out when none are used.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    StoryScreens? StoryScreens = null,
+    // #155: SHA-256 of this world's published-assets payload (pictures and sounds pinned by hash). Always last; left out
+    // when the world publishes no assets, so existing worlds keep their exact bytes and version hash.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? AssetsHash = null)
 {
     private static readonly JsonSerializerOptions CanonicalJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -28,7 +38,10 @@ public sealed record WorldDefinition(
     /// same bytes.
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
-    public string VersionHash => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this, CanonicalJson)))[..16];
+    public string VersionHash => CanonicalDigest()[..16];
+
+    internal string CanonicalDigest() =>
+        Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this, CanonicalJson)));
 
     public SceneDefinition? FindScene(string sceneId) =>
         Scenes.FirstOrDefault(scene => string.Equals(scene.Id, sceneId, StringComparison.Ordinal));
@@ -71,7 +84,55 @@ public sealed record SceneDefinition(
     IReadOnlyList<ArrivalPoint>? Arrivals = null,
     // Scene links (#92): invisible exit thresholds, each leading to a scene's arrival point. Left out when there are none.
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<SceneExit>? Exits = null);
+    IReadOnlyList<SceneExit>? Exits = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? PlacementVersion = null,
+    // #166: milestone flags with a stable id (attached to a story screen, or the final one), so Explorer can map a reached
+    // flag to its id. Left out when there are none; checkpoints stay as they are for respawn.
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    [property: System.Text.Json.Serialization.JsonConverter(typeof(MilestonesJson))]
+    IReadOnlyList<MilestoneFlag>? Milestones = null);
+/// <summary>#169: a world's published effects v1 as its exact canonical text (ASCII; written raw so the version hash covers those bytes).</summary>
+[System.Text.Json.Serialization.JsonConverter(typeof(PublishedEffectsJson))]
+public sealed record PublishedEffectsText(string Text);
+
+/// <summary>#166: the Story Screens a world publishes: the used screens, the opening, and every marker attachment.
+/// Written as exactly Patches' canonical text (StoryScreensText), so the version bytes match the shared reference.</summary>
+[System.Text.Json.Serialization.JsonConverter(typeof(StoryScreensJson))]
+public sealed record StoryScreens(
+    IReadOnlyList<StoryScreen> Screens,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    StoryOpening? Opening,
+    IReadOnlyList<StoryAttachment> Attachments);
+/// <summary>A published screen. Text is plain (Explorer renders it as text). The image is the exact pinned variant for this use.</summary>
+public sealed record StoryScreen(
+    string Id,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Title,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Blurb,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    StoryImage? Image,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Music,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Cue,
+    string Transition);
+public sealed record StoryImage(string Library, string Id, string Variant);
+public sealed record StoryOpening(string Screen, string Play);
+/// <summary>A trigger by stable identity: kind start (scene), arrival, exit or milestone (scene and marker id).</summary>
+public sealed record StoryTrigger(
+    string Kind,
+    string Scene,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Id);
+public sealed record StoryAttachment(StoryTrigger Trigger, string Screen, string Play);
+/// <summary>A milestone flag with a stable id at column X; Completes marks the world's one final milestone.</summary>
+public sealed record MilestoneFlag(
+    string Id,
+    int X,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    bool? Completes);
 /// <summary>A named place in a scene where a scene link arrives: column X, dropping from row Y (or the top).</summary>
 public sealed record ArrivalPoint(string Id, string Name, int X, int? Y);
 /// <summary>Where a scene link leads: a scene and one of its arrival points, by ID.</summary>

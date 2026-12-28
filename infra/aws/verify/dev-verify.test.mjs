@@ -1,0 +1,188 @@
+// Offline proof of dev-verify.mjs (no AWS, no network beyond 127.0.0.1): a fake AWS CLI answers from fixtures and
+// logs every call, and a local server stands in for the dev site.
+// Run: node infra/aws/verify/dev-verify.test.mjs
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { safeguardCases, simulationCases, TARGET, STAGE1_OUTPUTS } from "./dev-verify.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const script = join(here, "dev-verify.mjs"), shim = join(here, "dev-verify-shim.mjs");
+const dir = mkdtempSync(join(tmpdir(), "dev-verify-"));
+let passed = 0;
+const check = (ok, text) => { if (!ok) { console.error(`FAIL dev-verify: ${text}`); process.exit(1); } console.log(`PASS dev-verify ${++passed}: ${text}`); };
+
+const SECRET = "s3cr3t-value-never-printed", SCOPE = "test-scope-key-private";
+const stackId = `arn:aws:cloudformation:us-east-1:${TARGET.account}:stack/${TARGET.stack}/guid`;
+const stage1 = {
+  ChunksBucketName: "chunks-b", CatalogTableName: "catalog-t", CatalogBodiesBucketName: "bodies-b", CutoverBackupBucketName: "backup-b",
+  CutoverOperatorRoleArn: `arn:aws:iam::${TARGET.account}:role/operator`, CuratedReleaseRoleArn: `arn:aws:iam::${TARGET.account}:role/release`,
+  FunctionName: "api-fn", WorkerQueueUrl: `https://sqs.us-east-1.amazonaws.com/${TARGET.account}/worker-q`, MediaBucketName: "media-b",
+};
+const fnArn = `arn:aws:lambda:us-east-1:${TARGET.account}:function:api-fn`;
+const fixture = ({ account = TARGET.account, role = TARGET.lookupRole, outputs = { WebBucketName: "web", DistributionId: "D1" }, env = {}, params = [], deny = [], flip, fn = {} } = {}) => {
+  const simulate = {};
+  for (const c of safeguardCases(fnArn, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
+  if (outputs.CutoverOperatorRoleArn) for (const c of simulationCases(outputs, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
+  if (flip) simulate[flip] = simulate[flip] === "allowed" ? "explicitDeny" : "allowed";
+  return {
+    deny, simulate,
+    answers: {
+      "sts get-caller-identity": { Account: account, Arn: `arn:aws:sts::${account}:assumed-role/${role}/GitHubActions`, UserId: "AROA:x" },
+      "cloudformation describe-stacks": { Stacks: [{ StackName: TARGET.stack, StackId: stackId, StackStatus: "UPDATE_COMPLETE", LastUpdatedTime: "2026-12-23T16:00:00Z", Outputs: Object.entries(outputs).map(([OutputKey, OutputValue]) => ({ OutputKey, OutputValue })) }] },
+      "cloudformation describe-stack-resources": { StackResources: [{ LogicalResourceId: "Api1A2B3C4D", ResourceType: "AWS::Lambda::Function", PhysicalResourceId: "api-fn" }] },
+      "lambda get-function-configuration": { State: "Active", LastUpdateStatus: "Successful", LastModified: "2026-12-23T16:00:00Z", CodeSha256: "abc=", Runtime: "dotnet10", Architectures: ["arm64"],
+        Environment: { Variables: { Cognito__ClientSecret: SECRET, Identity__Mode: "Cognito", ...env } }, ...fn },
+      "lambda get-function-concurrency": {},
+      "ssm get-parameters-by-path": { Parameters: params.map(([n, v, Type = "String"]) => ({ Name: `${TARGET.configPath}/${n}`, Value: v, Type })) },
+    },
+  };
+};
+
+const site = { worlds: 200, devSession: 404 };
+const server = createServer((req, res) => {
+  if (req.url === "/api/worlds") { res.writeHead(site.worlds, { "content-type": "application/json" }); res.end(JSON.stringify([{ id: "a" }, { id: "b" }])); }
+  else if (req.url === "/api/auth/dev-session") { res.writeHead(site.devSession); res.end(site.devSession === 200 ? `{"token":"${SECRET}"}` : ""); }
+  else { res.writeHead(404); res.end(); }
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const siteBase = `http://127.0.0.1:${server.address().port}`;
+
+let n = 0;
+async function verify(checkName, fx, extraEnv = {}) {
+  const fxPath = join(dir, `fx-${++n}.json`), log = join(dir, `log-${n}.txt`);
+  writeFileSync(fxPath, JSON.stringify(fx)); writeFileSync(log, "");
+  // Asynchronous, so the local site keeps answering while the check runs.
+  const r = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [script, checkName], { env: { ...process.env, KS_VERIFY_AWS_SHIM: shim, KS_VERIFY_FIXTURE: fxPath, KS_VERIFY_LOG: log, KS_VERIFY_SITE: siteBase, GITHUB_STEP_SUMMARY: "", ...extraEnv } });
+    let out = "", err = ""; p.stdout.on("data", (d) => (out += d)); p.stderr.on("data", (d) => (err += d));
+    p.on("close", (code) => resolve({ code, out, err }));
+  });
+  const calls = readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  let summary = null; try { summary = JSON.parse(r.out); } catch { /* usage errors print nothing */ }
+  return { ...r, calls, summary };
+}
+
+const READ_ONLY = /^(sts get-caller-identity|cloudformation describe-stacks|cloudformation describe-stack-resources|lambda get-function-configuration|lambda get-function-concurrency|ssm get-parameters-by-path|iam simulate-principal-policy)$/;
+const allCalls = [];
+const fixedTarget = (calls) => calls.every((a) => {
+  const v = (flag) => a[a.indexOf(flag) + 1];
+  return a.at(-4) === "--region" && a.at(-3) === TARGET.region && (!a.includes("--stack-name") || v("--stack-name") === TARGET.stack) && (!a.includes("--path") || v("--path") === TARGET.configPath);
+});
+
+// 1. Preflight against today's dev stack shape: no stage 1 outputs, no flags anywhere.
+let r = await verify("preflight", fixture({ env: { Other__Enabled: "true" } }));
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.result === "PASS" && r.summary.caller.role.startsWith("cdk-hnb659fds-lookup-role") && r.summary.function.flags.Other__Enabled === true && r.summary.smoke.worlds === 200 && r.summary.smoke.worldCount === 2 && r.summary.smoke.devSessionSignedOut === 404,
+  `preflight on the current stack shape passes: caller, stack, function, parameters and smoke reported; an unrelated Enabled flag is reported (true), not judged (${r.code})`);
+check(!r.out.includes(SECRET) && r.summary.function.otherVariables.includes("Cognito__ClientSecret"), "an environment variable's value is never printed, only its name");
+
+// 2. Flags: any true flag in the function environment or in SSM fails; false ones are reported as false.
+r = await verify("preflight", fixture({ env: { PublishingCatalog__Enabled: "false", CreatorLibrary__Enabled: "TRUE" }, params: [["CuratedMedia/Enabled", "false"], ["CreatorLibrary/AllowedOwners", SCOPE]] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.includes("CreatorLibrary__Enabled is true")) && r.summary.function.flags.PublishingCatalog__Enabled === false && r.summary.parameters.flags["CuratedMedia/Enabled"] === false,
+  "a true flag in the function environment fails the check; false flags read as false");
+check(!r.out.includes(SCOPE) && r.summary.parameters.creatorAllowlistEntries === 1, "the creator allowlist is reported as a count, never its scope keys");
+r = await verify("flags-outputs", fixture({ outputs: stage1, params: [["PublishingCatalog/Enabled", "true"]] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.includes("parameter PublishingCatalog/Enabled is true")), "a true flag in SSM fails the check");
+
+const CIPHER = "AQICAHciphertextNeverPrinted";
+r = await verify("preflight", fixture({ params: [["CreatorLibrary/Enabled", CIPHER, "SecureString"], ["CuratedMedia/Enabled", "false"]] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.parameters.unreadableFlags["CreatorLibrary/Enabled"] === "SecureString" && r.summary.failures.some((f) => f.includes("CreatorLibrary/Enabled is a SecureString")) && !("CreatorLibrary/Enabled" in r.summary.parameters.flags) && !r.out.includes(CIPHER),
+  "a flag stored as a SecureString (unreadable without kms:Decrypt) fails closed with its type reported, never read as false, and its ciphertext is never printed");
+
+// 3. Outputs: after stage 1 every new output must be there.
+r = await verify("flags-outputs", fixture({ outputs: stage1 }));
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.stage1Outputs.missing.length === 0, `flags-outputs passes with all ${STAGE1_OUTPUTS.length} stage 1 outputs and every flag off`);
+const { MediaBucketName, ...withoutMedia } = stage1;
+r = await verify("flags-outputs", fixture({ outputs: withoutMedia }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.stage1Outputs.missing.join() === "MediaBucketName", "a missing stage 1 output fails flags-outputs and is named");
+
+// 4. IAM: every expected allow and deny, and one wrong decision fails by name.
+r = await verify("iam", fixture({ outputs: stage1 }));
+allCalls.push(...r.calls);
+const cases = simulationCases(stage1, stackId);
+check(r.code === 0 && r.summary.iam.cases === cases.length && r.summary.iam.allowedExpected === 35 + 3 && r.summary.iam.deniedExpected === cases.length - 38,
+  `iam simulates the operator's 35 runner calls and the release role's 3 as allowed, and ${cases.length - 38} deletes, media, prod and out-of-prefix cases as denied`);
+const flipped = cases.find((c) => c.role === "operator" && c.action === "s3:GetObject" && c.resource.includes("media-b"));
+r = await verify("iam", fixture({ outputs: stage1, flip: `${flipped.roleArn} ${flipped.action} ${flipped.resource}` }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.iam.wrong.length === 1 && r.summary.iam.wrong[0].includes("operator s3:GetObject") && r.summary.iam.wrong[0].includes("allowed, expected denied"), "an operator allowed into the media bucket fails iam, named");
+r = await verify("iam", fixture());
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.iam.ran === false, "iam before stage 1 reports that the roles aren't deployed (no simulation)");
+
+// 5. Postflight: everything together.
+r = await verify("postflight", fixture({ outputs: stage1, env: { PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: "false", CreatorLibrary__Enabled: "false" } }));
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.result === "PASS" && r.summary.iam.ran && r.summary.stage1Outputs.missing.length === 0 && r.summary.smoke.worlds === 200, "postflight passes: outputs, flags off, IAM, smoke");
+site.devSession = 200;
+r = await verify("postflight", fixture({ outputs: stage1 }));
+site.devSession = 404;
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("GET /api/auth/dev-session answered 200") && !r.out.includes(SECRET), "a dev-session answering 200 fails, and its body is never printed");
+
+// 6. Wrong account or a denied read: fails closed, the error code only, no further calls.
+r = await verify("postflight", fixture({ account: "911167899811", outputs: stage1 }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.calls.length === 1 && r.summary.failures[0].includes("not 897154406373"), "a session in another account fails before any stack call");
+r = await verify("baseline", fixture({ deny: ["lambda get-function-configuration"] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("API function configuration: AccessDenied") && !r.out.includes("111111111111"), "a denied read fails with its error code only (the message, with its ARNs, is dropped)");
+
+// 7. Identity and safeguards (#153 8150747671): only the lookup role, its boundary and the deploy role's simulated
+// before anything else is judged, and any check that can't be made fails closed.
+r = await verify("preflight", fixture({ role: TARGET.deployRole }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.calls.length === 1 && r.summary.failures[0].includes(`not the read-only ${TARGET.lookupRole}`), "a session as the deploy role (or anything but the lookup role) fails before any stack call");
+r = await verify("preflight", fixture());
+allCalls.push(...r.calls);
+const guards = safeguardCases(fnArn, stackId);
+check(r.code === 0 && r.summary.safeguards.ran && r.summary.safeguards.cases === guards.length && r.summary.safeguards.wrong.length === 0,
+  `preflight simulates ${guards.length} safeguards: the lookup role allowed its ${guards.filter((g) => g.role === "lookup" && g.expect === "allowed").length} reads and denied ${guards.filter((g) => g.role === "lookup" && g.expect === "denied").length} writes, decrypt and role changes; the deploy role allowed only to reach the lookup role`);
+const writable = guards.find((g) => g.role === "lookup" && g.action === "ssm:PutParameter");
+r = await verify("preflight", fixture({ flip: `${writable.roleArn} ${writable.action} ${writable.resource}` }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.safeguards.wrong.length === 1 && r.summary.safeguards.wrong[0].includes("lookup ssm:PutParameter"), "a lookup role that could write a flag fails the preflight, named");
+r = await verify("preflight", fixture({ deny: ["iam simulate-principal-policy"] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.safeguards.wrong.length === guards.length && r.summary.safeguards.wrong.every((w) => w.includes("error AccessDenied")), "safeguards that can't be simulated (no iam:SimulatePrincipalPolicy) fail the preflight closed");
+r = await verify("preflight", fixture({ deny: ["lambda get-function-concurrency"] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("API function concurrency: AccessDenied"), "an unreadable reserved concurrency fails the preflight");
+r = await verify("preflight", fixture({ fn: { Environment: { Error: { ErrorCode: "KMSAccessDeniedException", Message: SECRET } } } }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("API function environment unreadable: KMSAccessDeniedException") && !r.out.includes(SECRET), "an environment the role can't decrypt fails closed (never read as no flags), its message dropped");
+r = await verify("preflight", fixture({ fn: { LastUpdateStatus: "InProgress" } }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.includes("Active/InProgress")), "a function mid-update fails the preflight");
+
+// 8. After a deploy step that didn't succeed, the postflight is a report, never a pass.
+for (const outcome of ["failure", "cancelled", "skipped", ""]) {
+  r = await verify("postflight", fixture({ outputs: stage1 }), { KS_VERIFY_DEPLOY_OUTCOME: outcome });
+  allCalls.push(...r.calls);
+  check(r.code === 1 && r.summary.deployOutcome === (outcome || "unknown") && r.summary.failures[0].includes("not a success") && r.summary.iam.ran && r.summary.stage1Outputs,
+    `postflight after a deploy step "${outcome || "(empty)"}" still reports the full state but fails as a report`);
+}
+r = await verify("postflight", fixture({ outputs: stage1 }), { KS_VERIFY_DEPLOY_OUTCOME: "success" });
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.deployOutcome === "success", "postflight after a successful deploy step passes");
+
+// 9. Usage: only the allowlisted check names, nothing else.
+for (const bad of [["deploy"], ["baseline", "--stack-name", "KingdomStackApiProd"], []]) {
+  const u = spawnSync(process.execPath, [script, ...bad], { env: { ...process.env, KS_VERIFY_AWS_SHIM: shim }, encoding: "utf8" });
+  check(u.status === 2 && u.stdout === "", `usage refused (${JSON.stringify(bad)}): exit 2, no call`);
+}
+
+// 10. Every call any check made was a read on the fixed target.
+const ops = [...new Set(allCalls.map((a) => `${a[0]} ${a[1]}`))].sort();
+check(ops.every((o) => READ_ONLY.test(o)) && fixedTarget(allCalls), `every AWS call is read-only on the fixed target (${allCalls.length} calls: ${ops.join(", ")})`);
+server.close();
+console.log(`DEV VERIFY ALL PASS (${passed})`);

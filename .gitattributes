@@ -1,0 +1,4 @@
+# The curated catalog's exact bytes are pinned by SHA-256 (CuratedMedia:CatalogSha256): never convert line endings.
+tools/PlacementHttp/curated/curated-media-v1.json -text
+# The reviewable deployment patch must apply byte for byte.
+docs/proposals/*.patch -text

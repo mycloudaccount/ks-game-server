@@ -28,3 +28,5 @@ node_modules/
 cdk.out/
 # Nakama module build output (built by deploy-nakama.ps1)
 nakama/modules/build/
+# #155 offline creator-media deployment plan output (synthesized locally for review)
+infra/aws/cdk/cdk.out.creator-plan/

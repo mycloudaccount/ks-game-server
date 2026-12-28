@@ -1,0 +1,6 @@
+# Reviewed start-up differences from the baseline (#155). One per line: <part> <=|=> <entry>.
+# Batch 5: the atomic move/copy route (catalog mode only; the legacy composition answers 501 without storage calls).
+routes => POST api/games/{fromId}/move
+# Batch 7: version-addressed published assets, verified against the version's assetsHash (isolated registry only; 404 otherwise).
+routes => GET /assets/{version}/manifest.json
+routes => GET /assets/{version}/{bytesHash}

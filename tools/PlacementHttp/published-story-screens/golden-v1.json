@@ -1,0 +1,2591 @@
+{
+  "schema": 1,
+  "note": "Published Story Screens v1 (#166/#155). Every implementation turns each case's `world` (as Studio's cutawayWorldOf reads the save) plus `payload` (the revision's canonical assets payload, here the published-assets golden's) into exactly these values. storyScreensText is the canonical text of the world-level `storyScreens` field; milestonesText is each scene's `milestones` field. `absent` cases publish no storyScreens field. Refusals list every problem, in order, and publish nothing. Text: UTF-8, no whitespace, keys as written, optional keys left out, only \\\" \\\\ and \\n escaped (other control characters and lone surrogates are refused). An image's variant is variantKey(contentHash, canonicalFraming(fit, focus), 1600x900) and must be in the payload; library \"cutaways\" publishes as \"curated\".",
+  "payload": {
+    "schema": 1,
+    "worldId": "world-1234",
+    "images": [
+      {
+        "library": "creator",
+        "id": "img-7f3a",
+        "contentHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "variants": [
+          {
+            "key": "v1:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:cover:0.50,0.50:1600x900",
+            "fit": "cover",
+            "focus": {
+              "x": 50,
+              "y": 50
+            },
+            "w": 1600,
+            "h": 900,
+            "type": "image/webp",
+            "bytes": 120000,
+            "bytesHash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        ]
+      },
+      {
+        "library": "curated",
+        "id": "voxel-env-03-autumn-woodland-bridge",
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "variants": [
+          {
+            "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:centred:1600x900",
+            "fit": "contain",
+            "w": 1600,
+            "h": 900,
+            "type": "image/webp",
+            "bytes": 280000,
+            "bytesHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          {
+            "key": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900",
+            "fit": "cover",
+            "focus": {
+              "x": 50,
+              "y": 40
+            },
+            "w": 1600,
+            "h": 900,
+            "type": "image/webp",
+            "bytes": 301234,
+            "bytesHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ]
+      }
+    ],
+    "sounds": [
+      {
+        "id": "sounds_editor_startup_soft",
+        "contentHash": "3333333333333333333333333333333333333333333333333333333333333333",
+        "type": "audio/mpeg",
+        "bytes": 247431,
+        "bytesHash": "4444444444444444444444444444444444444444444444444444444444444444",
+        "decodedBytes": 2709504,
+        "durationMs": 15360,
+        "roles": [
+          "story-screen-music"
+        ]
+      },
+      {
+        "id": "sounds_ui_click_pop",
+        "contentHash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "type": "audio/mpeg",
+        "bytes": 3343,
+        "bytesHash": "2222222222222222222222222222222222222222222222222222222222222222",
+        "decodedBytes": 40120,
+        "durationMs": 114,
+        "roles": [
+          "effect-cue",
+          "story-screen-cue"
+        ]
+      }
+    ]
+  },
+  "payloadSource": {
+    "file": "schemas/published-assets/golden-v1.json",
+    "sha256": "c5aebd855e02ec8894d9a533f687dfa6cc7c88b850a670afc9961dc0c47c76d9"
+  },
+  "canonical": [
+    {
+      "name": "every trigger kind, the opening, framing by use, a creator image, music and cue, unused screen dropped",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-unused",
+            "name": "Draft",
+            "title": "Never attached"
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "storyScreensText": "{\"screens\":[{\"id\":\"cutaway-intro\",\"title\":\"The \\\"long\\\" road \\\\ Ünïcødé 🌲 </script>\",\"blurb\":\"Line one.\\nLine two, with a tab-free text and an em dash — fine.\",\"image\":{\"library\":\"curated\",\"id\":\"voxel-env-03-autumn-woodland-bridge\",\"variant\":\"v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.50,0.40:1600x900\"},\"music\":\"sounds_editor_startup_soft\",\"cue\":\"sounds_ui_click_pop\",\"transition\":\"fade\"},{\"id\":\"cutaway-mine\",\"blurb\":\"Text only.\",\"image\":{\"library\":\"creator\",\"id\":\"img-7f3a\",\"variant\":\"v1:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:cover:0.50,0.50:1600x900\"},\"transition\":\"fade\"},{\"id\":\"cutaway-road\",\"title\":\"The road\",\"image\":{\"library\":\"curated\",\"id\":\"voxel-env-03-autumn-woodland-bridge\",\"variant\":\"v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:centred:1600x900\"},\"transition\":\"fade\"}],\"opening\":{\"screen\":\"cutaway-intro\",\"play\":\"once\"},\"attachments\":[{\"trigger\":{\"kind\":\"arrival\",\"scene\":\"valley\",\"id\":\"arrival-ford\"},\"screen\":\"cutaway-mine\",\"play\":\"once\"},{\"trigger\":{\"kind\":\"exit\",\"scene\":\"valley\",\"id\":\"exit-east\"},\"screen\":\"cutaway-road\",\"play\":\"once\"},{\"trigger\":{\"kind\":\"milestone\",\"scene\":\"valley\",\"id\":\"flag-end\"},\"screen\":\"cutaway-intro\",\"play\":\"once\"},{\"trigger\":{\"kind\":\"start\",\"scene\":\"river\"},\"screen\":\"cutaway-road\",\"play\":\"once\"},{\"trigger\":{\"kind\":\"start\",\"scene\":\"valley\"},\"screen\":\"cutaway-road\",\"play\":\"every\"}]}",
+      "storyScreensSha256": "a42e825aba06c35c3b09dd034a52d9e58424bd1f8428fb3f9d8ba8563fc25088",
+      "milestonesText": {
+        "valley": "[{\"id\":\"flag-mid\",\"x\":40},{\"id\":\"flag-end\",\"x\":90,\"completes\":true}]"
+      }
+    },
+    {
+      "name": "attachments only, no opening",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          }
+        ],
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "storyScreensText": "{\"screens\":[{\"id\":\"cutaway-road\",\"title\":\"The road\",\"image\":{\"library\":\"curated\",\"id\":\"voxel-env-03-autumn-woodland-bridge\",\"variant\":\"v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:contain:centred:1600x900\"},\"transition\":\"fade\"}],\"attachments\":[{\"trigger\":{\"kind\":\"start\",\"scene\":\"valley\"},\"screen\":\"cutaway-road\",\"play\":\"once\"}]}",
+      "storyScreensSha256": "c4dec69b9f4de564bac89fd14b74ec07d511750329d2a624bc1245eb07531ffa",
+      "milestonesText": {}
+    },
+    {
+      "name": "a screen with text and no image",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-text",
+            "name": "Text",
+            "title": "Words only"
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-text",
+          "play": "every"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley"
+          }
+        ]
+      },
+      "storyScreensText": "{\"screens\":[{\"id\":\"cutaway-text\",\"title\":\"Words only\",\"transition\":\"fade\"}],\"opening\":{\"screen\":\"cutaway-text\",\"play\":\"every\"},\"attachments\":[]}",
+      "storyScreensSha256": "b65121a4f6d49f582f3d1e820bd1765bf7a1eaaf331264929711ddea4d9d1a9a",
+      "milestonesText": {}
+    }
+  ],
+  "absent": [
+    {
+      "name": "no Story Screens at all",
+      "world": {
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley"
+          }
+        ]
+      },
+      "milestonesText": {}
+    },
+    {
+      "name": "screens exist but none is attached or the opening",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          }
+        ],
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "milestones": [
+              {
+                "x": 3
+              }
+            ]
+          }
+        ]
+      },
+      "milestonesText": {}
+    }
+  ],
+  "refusals": [
+    {
+      "name": "an attachment to a screen that doesn't exist",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare",
+                "cutaway": {
+                  "cutaway": "cutaway-gone"
+                }
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "arrival valley/arrival-bare: screen cutaway-gone doesn't exist"
+      ]
+    },
+    {
+      "name": "a screen on an exit that leads nowhere",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": false,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "exit valley/exit-west: the exit leads nowhere, so its screen can never show"
+      ]
+    },
+    {
+      "name": "a flag with a screen but no id",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "milestone valley@10: has a screen or completes but no id"
+      ]
+    },
+    {
+      "name": "a final flag with no screen",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40,
+                "completes": true
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "milestone valley/flag-mid: completes but shows no screen",
+        "more than one final milestone (2)"
+      ]
+    },
+    {
+      "name": "two final flags",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            },
+            "milestones": [
+              {
+                "id": "flag-end2",
+                "x": 5,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "problems": [
+        "more than one final milestone (2)"
+      ]
+    },
+    {
+      "name": "a flag id used twice in one scene",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-end",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "milestone valley/flag-end: id used twice"
+      ]
+    },
+    {
+      "name": "a used screen with nothing to show",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road"
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-road: has no title, text or image"
+      ]
+    },
+    {
+      "name": "an image that isn't in the revision's assets",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-99-missing"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-road: image curated:voxel-env-99-missing isn't in this revision's assets"
+      ]
+    },
+    {
+      "name": "a framing with no rendition in the payload",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.1,
+                "y": 0.1
+              }
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-road: image curated:voxel-env-03-autumn-woodland-bridge has no rendition v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cover:0.10,0.10:1600x900"
+      ]
+    },
+    {
+      "name": "a creator image framed differently from its only rendition",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a",
+              "fit": "contain"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-mine: image creator:img-7f3a has no rendition v1:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:contain:centred:1600x900"
+      ]
+    },
+    {
+      "name": "music that isn't a story-screen-music sound",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_ui_click_pop"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-intro: music sounds_ui_click_pop isn't listed as story-screen-music"
+      ]
+    },
+    {
+      "name": "a cue that isn't in the revision's assets",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_missing"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-intro: cue sounds_missing isn't in this revision's assets"
+      ]
+    },
+    {
+      "name": "a title with a control character",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "Tab\there",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-road: title has a control character"
+      ]
+    },
+    {
+      "name": "a title with a line break",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "Two\nlines",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-road: title has a control character"
+      ]
+    },
+    {
+      "name": "text with a broken character",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Broken \ud83c here",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-mine: text has a broken character"
+      ]
+    },
+    {
+      "name": "a title longer than 80",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-road: title longer than 80"
+      ]
+    },
+    {
+      "name": "a screen listed twice",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-road: listed twice"
+      ]
+    },
+    {
+      "name": "a transition other than fade",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            },
+            "transition": "wipe"
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "screen cutaway-road: transition must be fade"
+      ]
+    },
+    {
+      "name": "play that is neither once nor every",
+      "world": {
+        "cutaways": [
+          {
+            "id": "cutaway-intro",
+            "name": "Intro (creator-only name, never published)",
+            "title": "The \"long\" road \\ Ünïcødé 🌲 </script>",
+            "blurb": "Line one.\nLine two, with a tab-free text and an em dash — fine.",
+            "image": {
+              "library": "cutaways",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "cover",
+              "focus": {
+                "x": 0.5,
+                "y": 0.4
+              }
+            },
+            "music": {
+              "id": "sounds_editor_startup_soft"
+            },
+            "cue": {
+              "id": "sounds_ui_click_pop"
+            },
+            "transition": "fade"
+          },
+          {
+            "id": "cutaway-road",
+            "name": "Road",
+            "title": "The road",
+            "image": {
+              "library": "curated",
+              "id": "voxel-env-03-autumn-woodland-bridge",
+              "fit": "contain"
+            }
+          },
+          {
+            "id": "cutaway-mine",
+            "name": "Mine",
+            "blurb": "Text only.",
+            "image": {
+              "library": "creator",
+              "id": "img-7f3a"
+            }
+          }
+        ],
+        "opening": {
+          "cutaway": "cutaway-intro",
+          "play": "twice"
+        },
+        "scenes": [
+          {
+            "id": "valley",
+            "name": "Valley",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road",
+                "play": "every"
+              }
+            },
+            "arrivals": [
+              {
+                "id": "arrival-ford",
+                "name": "Ford",
+                "cutaway": {
+                  "cutaway": "cutaway-mine"
+                }
+              },
+              {
+                "id": "arrival-bare",
+                "name": "Bare"
+              }
+            ],
+            "exits": [
+              {
+                "id": "exit-east",
+                "hasDestination": true,
+                "cutaway": {
+                  "cutaway": "cutaway-road"
+                }
+              },
+              {
+                "id": "exit-west",
+                "hasDestination": true
+              }
+            ],
+            "milestones": [
+              {
+                "x": 10
+              },
+              {
+                "id": "flag-end",
+                "x": 90,
+                "completes": true,
+                "cutaway": {
+                  "cutaway": "cutaway-intro"
+                }
+              },
+              {
+                "id": "flag-mid",
+                "x": 40
+              }
+            ]
+          },
+          {
+            "id": "river",
+            "name": "River",
+            "start": {
+              "cutaway": {
+                "cutaway": "cutaway-road"
+              }
+            }
+          }
+        ]
+      },
+      "problems": [
+        "the opening: play must be once or every"
+      ]
+    }
+  ]
+}

@@ -118,7 +118,13 @@ public static class GameWorldBuilder
         StudioGame game,
         List<string>? warnings,
         IReadOnlyDictionary<string, StackStampSource>? stackStamps = null,
-        IReadOnlyDictionary<string, WorldCharacter>? characters = null)
+        IReadOnlyDictionary<string, WorldCharacter>? characters = null) =>
+        BuildCore(worldId, game, warnings, stackStamps, characters, false);
+
+    internal static WorldDefinition BuildCore(
+        string worldId, StudioGame game, List<string>? warnings,
+        IReadOnlyDictionary<string, StackStampSource>? stackStamps,
+        IReadOnlyDictionary<string, WorldCharacter>? characters, bool preparing)
     {
         if (game.Scenes.Count == 0)
         {
@@ -135,7 +141,7 @@ public static class GameWorldBuilder
             {
                 startingScene = id;
             }
-            scenes.Add(BuildScene(game.Id, scene, id, string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim(), warnings, stackStamps, characters));
+            scenes.Add(BuildSceneCore(game.Id, scene, id, string.IsNullOrWhiteSpace(scene.Name) ? $"Scene {index + 1}" : scene.Name.Trim(), warnings, stackStamps, characters, preparing));
 
         }
         ResolveSceneLinks(game, scenes, scenes.Select(scene => scene.Id).ToList(), warnings);
@@ -176,11 +182,19 @@ public static class GameWorldBuilder
         string name,
         List<string>? warnings = null,
         IReadOnlyDictionary<string, StackStampSource>? stackStamps = null,
-        IReadOnlyDictionary<string, WorldCharacter>? characters = null)
+        IReadOnlyDictionary<string, WorldCharacter>? characters = null) =>
+        BuildSceneCore(gameId, scene, id, name, warnings, stackStamps, characters, false);
+
+    private static SceneDefinition BuildSceneCore(
+        string gameId, StudioScene scene, string id, string name, List<string>? warnings,
+        IReadOnlyDictionary<string, StackStampSource>? stackStamps,
+        IReadOnlyDictionary<string, WorldCharacter>? characters, bool preparing)
     {
         var settings = scene.Generation is { } generation
             ? SceneGenerationSettings.Parse(generation, name, stackStamps)
             : new SceneGenerationSettings(DefaultSeed(gameId, scene.Id), "forest", null, [TestStamps.BridgeRule, TestStamps.TreeRule]);
+        if (settings.PlacementVersion != null && !preparing)
+            throw new PublishException($"Scene \"{name}\" needs full placement preparation before preview or publication.");
         var edits = new SceneEdits(PlacedTiles(scene, name, warnings), settings.Erased, settings.Suppressed);
         // The Scene Editor's preview passes no characters: NPCs don't change the terrain.
         var npcs = characters is null ? [] : Npcs.FromStudio(scene.Characters, characters, name, warnings);
@@ -202,7 +216,8 @@ public static class GameWorldBuilder
             Enemies: enemies.Count > 0 ? enemies : null,
             Checkpoints: settings.Checkpoints,
             Arrivals: settings.Arrivals,
-            Exits: settings.Exits);
+            Exits: settings.Exits,
+            PlacementVersion: settings.PlacementVersion);
     }
 
     /// <summary>

@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace KingdomStackServer.Api;
 
-public class AzureBlobProxyService
+public partial class AzureBlobProxyService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private const string StoredFormatCanonical = "canonical";
@@ -27,12 +27,26 @@ public class AzureBlobProxyService
     private readonly IBlobStore _stackStampsStore;
     private readonly IBlobStore _particleEffectsStore;
 
+    private readonly Publishing.WorldRegistry? registry;
+    // #155: set only by an explicit test-host composition. Null in ordinary start-up, so every game path below is legacy.
+    private readonly Publishing.CatalogSources? catalogSources;
+
+    // Fail closed in the isolated registry. A legacy write would bypass its source fences.
+    private void RequireLegacyWriter()
+    {
+        if (registry?.Verified != null) throw new Publishing.PublicationConflict();
+    }
+
     public AzureBlobProxyService(
         IOptions<AzureBlobProxyOptions> options,
         ILogger<AzureBlobProxyService> logger,
         BlobStoreFactory blobStoreFactory,
-        IUserContextProvider userContextProvider)
+        IUserContextProvider userContextProvider,
+        Publishing.WorldRegistry? registry = null,
+        Publishing.CatalogSources? catalogSources = null)
     {
+        this.registry = registry;
+        this.catalogSources = catalogSources;
         _options = options.Value;
         _logger = logger;
         _userContextProvider = userContextProvider;
@@ -102,11 +116,25 @@ public class AzureBlobProxyService
         string scopeKey,
         string blobPath,
         CancellationToken cancellationToken)
-        => await GetAssetAsync(
+    {
+        if (catalogSources is { } catalog)
+        {
+            if (await catalog.ReadAsync(scopeKey, blobPath, cancellationToken) is not { } found) return null;
+            return new AzureBlobContent
+            {
+                Content = new MemoryStream(found.Data, writable: false),
+                ContentType = found.Entry.ContentType,
+                ContentLength = found.Data.Length,
+                ETag = $"\"{found.Entry.Revision}\"",
+                LastModified = found.Entry.Modified
+            };
+        }
+        return await GetAssetAsync(
             _userGamesStore,
             BuildUserGamesRootPrefix(scopeKey),
             blobPath,
             cancellationToken);
+    }
 
     public async Task<AzureBlobContent?> GetAssetAsync(
         string prefix,
@@ -198,15 +226,23 @@ public class AzureBlobProxyService
         string blobPath,
         Stream content,
         string contentType,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? studioFields = null)
     {
+        if (catalogSources is { } catalog)
+            return await UploadUserGameToCatalogAsync(catalog, scopeKey, blobPath, content, contentType, cancellationToken);
+        RequireLegacyWriter();
         var normalizedBlobPath = NormalizeBlobPath(blobPath);
         var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), normalizedBlobPath);
-        var properties = await _userGamesStore.UploadAsync(
-            blobName,
-            content,
-            new BlobWriteOptions(string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType),
-            cancellationToken);
+        var options = new BlobWriteOptions(string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType);
+        StoredBlobProperties properties;
+        if (Publishing.CatalogSources.IsSavePath(normalizedBlobPath) && !Publishing.StudioFields.DeclaresAll(studioFields))
+        {
+            // A raw upload over a save is a world write too: the same field guard, bounded like a save.
+            var next = await Publishing.CatalogSources.ReadBoundedAsync(content, cancellationToken);
+            properties = await Publishing.StudioFields.GuardedUploadAsync(_userGamesStore, blobName, next, options, studioFields, cancellationToken);
+        }
+        else properties = await _userGamesStore.UploadAsync(blobName, content, options, cancellationToken);
 
         return new BlobUploadResult(
             normalizedBlobPath,
@@ -221,6 +257,30 @@ public class AzureBlobProxyService
         string? prefix,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog)
+        {
+            // Same fields and defaults the legacy listing derives from object metadata.
+            return (await catalog.ListAsync(scopeKey, prefix, cancellationToken))
+                .Select(entry =>
+                {
+                    var defaultGameId = Path.GetFileNameWithoutExtension(Path.GetFileName(entry.Path));
+                    return new UserGameMetadataResponse(
+                        string.IsNullOrWhiteSpace(entry.GameId) ? defaultGameId : entry.GameId,
+                        string.IsNullOrWhiteSpace(entry.Name) ? defaultGameId : entry.Name,
+                        entry.Path,
+                        string.Empty,
+                        string.Empty,
+                        entry.Created,
+                        entry.Modified,
+                        entry.Length,
+                        entry.Format,
+                        entry.Schema,
+                        entry.SchemaVersion);
+                })
+                .OrderByDescending(item => item.LastModified)
+                .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
         var userRootPrefix = BuildUserGamesRootPrefix(scopeKey);
         var requestedPrefix = BuildBlobName(userRootPrefix, prefix);
         var items = new List<UserGameMetadataResponse>();
@@ -262,16 +322,55 @@ public class AzureBlobProxyService
             .ToArray();
     }
 
-    public async Task<UserGameSaveResult> SaveUserGameJsonAsync(
+    /// <summary>Whether this composition can move a game atomically (catalog mode only).</summary>
+    public bool SupportsAtomicMove => catalogSources is not null;
+
+    /// <summary>
+    /// Moves or copies a save to another game id in one catalog transaction (see CatalogSources.MoveAsync). Catalog mode
+    /// only; the legacy store has no atomic move.
+    /// </summary>
+    public async Task<UserGameSaveResult> MoveUserGameJsonAsync(
         string scopeKey,
+        string fromGameId,
+        string toGameId,
+        string name,
+        string jsonContent,
+        string storedFormat,
+        string? storedSchema,
+        int? storedVersion,
+        bool keepSource,
+        CancellationToken cancellationToken)
+    {
+        if (catalogSources is not { } catalog) throw new NotSupportedException("Moving a game needs the catalog store.");
+        var from = NormalizeGameId(fromGameId);
+        var id = NormalizeGameId(toGameId);
+        var moved = await catalog.MoveAsync(scopeKey, $"{from}.json", new Publishing.GameWrite(
+            $"{id}.json", System.Text.Encoding.UTF8.GetBytes(jsonContent), "application/json",
+            id, name, storedFormat, storedSchema, storedVersion), keepSource, cancellationToken);
+        return new UserGameSaveResult(id, name, moved.Path, _userGamesStore.GetUri(BuildBlobName(BuildUserGamesRootPrefix(scopeKey), moved.Path)),
+            moved.Created, moved.Modified, moved.Length);
+    }
+
+    public async Task<UserGameSaveResult> SaveUserGameJsonAsync(        string scopeKey,
         string gameId,
         string name,
         string jsonContent,
         string storedFormat,
         string? storedSchema,
         int? storedVersion,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? studioFields = null)
     {
+        if (catalogSources is { } catalog)
+        {
+            var id = NormalizeGameId(gameId);
+            var saved = await catalog.WriteAsync(scopeKey, new Publishing.GameWrite(
+                $"{id}.json", System.Text.Encoding.UTF8.GetBytes(jsonContent), "application/json",
+                id, name, storedFormat, storedSchema, storedVersion), cancellationToken);
+            return new UserGameSaveResult(id, name, saved.Path, _userGamesStore.GetUri(BuildBlobName(BuildUserGamesRootPrefix(scopeKey), saved.Path)),
+                saved.Created, saved.Modified, saved.Length);
+        }
+        RequireLegacyWriter();
         var normalizedGameId = NormalizeGameId(gameId);
         var relativeBlobPath = $"{normalizedGameId}.json";
         var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), relativeBlobPath);
@@ -294,10 +393,13 @@ public class AzureBlobProxyService
                 storedSchema,
                 storedVersion);
 
-            var properties = await _userGamesStore.UploadAsync(
+            // Old Studios can't drop Effects or Story Screens (StudioFields); a current Studio writes as before.
+            var properties = await Publishing.StudioFields.GuardedUploadAsync(
+                _userGamesStore,
                 blobName,
-                jsonContent,
+                System.Text.Encoding.UTF8.GetBytes(jsonContent),
                 new BlobWriteOptions("application/json", metadata),
+                studioFields,
                 cancellationToken);
 
             return new UserGameSaveResult(
@@ -309,7 +411,7 @@ public class AzureBlobProxyService
                 properties.LastModified,
                 properties.ContentLength);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not Publishing.CatalogRefused)
         {
             _logger.LogError(
                 ex,
@@ -460,21 +562,49 @@ public class AzureBlobProxyService
     {
         var normalizedGameId = NormalizeGameId(gameId);
         var relativeBlobPath = $"{normalizedGameId}.json";
-        var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), relativeBlobPath);
-        var blob = await _userGamesStore.DownloadAsync(blobName, cancellationToken);
-        if (blob is null)
+        string text;
+        long contentLength;
+        DateTimeOffset? createdOn;
+        DateTimeOffset lastModified;
+        string? name, storedFormatRaw, storedSchemaRaw, storedVersionRaw;
+        if (catalogSources is { } catalog)
         {
-            return null;
+            if (await catalog.ReadAsync(scopeKey, relativeBlobPath, cancellationToken) is not { } found)
+            {
+                return null;
+            }
+
+            text = System.Text.Encoding.UTF8.GetString(found.Data);
+            contentLength = found.Data.Length;
+            createdOn = found.Entry.Created;
+            lastModified = found.Entry.Modified;
+            name = found.Entry.Name;
+            storedFormatRaw = found.Entry.Format;
+            storedSchemaRaw = found.Entry.Schema;
+            storedVersionRaw = found.Entry.SchemaVersion?.ToString();
+        }
+        else
+        {
+            var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), relativeBlobPath);
+            var blob = await _userGamesStore.DownloadAsync(blobName, cancellationToken);
+            if (blob is null)
+            {
+                return null;
+            }
+
+            text = blob.Content.ToString();
+            contentLength = blob.Properties.ContentLength;
+            createdOn = blob.Properties.CreatedOn;
+            lastModified = blob.Properties.LastModified;
+            blob.Properties.Metadata.TryGetValue("name", out name);
+            blob.Properties.Metadata.TryGetValue("format", out storedFormatRaw);
+            blob.Properties.Metadata.TryGetValue("schema", out storedSchemaRaw);
+            blob.Properties.Metadata.TryGetValue("schemaversion", out storedVersionRaw);
         }
 
-        var properties = blob.Properties;
-        using var document = JsonDocument.Parse(blob.Content.ToString());
+        using var document = JsonDocument.Parse(text);
         var payload = document.RootElement.Clone();
 
-        properties.Metadata.TryGetValue("name", out var name);
-        properties.Metadata.TryGetValue("format", out var storedFormatRaw);
-        properties.Metadata.TryGetValue("schema", out var storedSchemaRaw);
-        properties.Metadata.TryGetValue("schemaversion", out var storedVersionRaw);
         var resolvedFormat = ResolveStoredGameFormat(storedFormatRaw, payload);
         var resolvedSchema = string.IsNullOrWhiteSpace(storedSchemaRaw)
             ? (resolvedFormat == StoredFormatCanonical ? StoredSchemaKsGame : null)
@@ -487,11 +617,11 @@ public class AzureBlobProxyService
             normalizedGameId,
             string.IsNullOrWhiteSpace(name) ? normalizedGameId : name,
             relativeBlobPath,
-            properties.ContentLength,
-            properties.CreatedOn,
+            contentLength,
+            createdOn,
             string.Empty,
             string.Empty,
-            properties.LastModified,
+            lastModified,
             resolvedFormat,
             resolvedSchema,
             resolvedVersion,
@@ -504,10 +634,78 @@ public class AzureBlobProxyService
         string gameId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog)
+        {
+            return await catalog.DeleteAsync(scopeKey, $"{NormalizeGameId(gameId)}.json", cancellationToken);
+        }
+
+        RequireLegacyWriter();
         var normalizedGameId = NormalizeGameId(gameId);
         var relativeBlobPath = $"{normalizedGameId}.json";
         var blobName = BuildBlobName(BuildUserGamesRootPrefix(scopeKey), relativeBlobPath);
         return await _userGamesStore.DeleteIfExistsAsync(blobName, cancellationToken);
+    }
+
+    // #155: a raw upload in catalog mode. A top-level "{id}.json" is the save slot, so it must be a readable save whose
+    // embedded id (if any) matches; anything else there is refused rather than stored as an unclassified placement input.
+    private async Task<BlobUploadResult> UploadUserGameToCatalogAsync(
+        Publishing.CatalogSources catalog,
+        string scopeKey,
+        string blobPath,
+        Stream content,
+        string contentType,
+        CancellationToken cancellationToken)
+    {
+        var path = Publishing.CatalogSources.NormalizePath(blobPath);
+        var data = await Publishing.CatalogSources.ReadBoundedAsync(content, cancellationToken);
+        string? gameId = null;
+        if (Publishing.CatalogSources.IsSavePath(path))
+        {
+            gameId = path[..^5];
+            if (NormalizeGameId(gameId) != gameId)
+            {
+                throw new Publishing.SourceRejected("A save upload must use a normalized game id as its file name.");
+            }
+
+            JsonElement payload;
+            try
+            {
+                using var parsed = JsonDocument.Parse(data);
+                payload = parsed.RootElement.Clone();
+            }
+            catch (JsonException)
+            {
+                throw new Publishing.SourceRejected("A top-level .json upload must be a readable save.");
+            }
+
+            if (payload.ValueKind != JsonValueKind.Object)
+            {
+                throw new Publishing.SourceRejected("A top-level .json upload must be a readable save.");
+            }
+
+            var canonical = ResolveStoredGameFormat(null, payload) == StoredFormatCanonical;
+            var embedded = canonical
+                ? Controllers.CanonicalSave.TryGetNestedString(payload, "document", "id")
+                : payload.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null;
+            if (canonical && Controllers.CanonicalSave.Validate(payload, gameId, null) is { } issue)
+            {
+                throw new Publishing.SourceRejected("The uploaded save is not valid: " + issue.Message);
+            }
+
+            if (embedded != null && embedded != gameId)
+            {
+                throw new Publishing.SourceRejected("The uploaded save's embedded id does not match its file name.");
+            }
+        }
+
+        var written = await catalog.WriteAsync(scopeKey, new Publishing.GameWrite(
+            path, data, string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType, gameId), cancellationToken);
+        return new BlobUploadResult(
+            written.Path,
+            string.Empty, // no storage URL: the committed bytes are private catalog bodies the legacy store URL would not resolve
+            $"\"{written.Revision}\"",
+            written.Length,
+            written.Modified);
     }
 
     public async Task<UserStackStampListResult> ListUserStackStampsAsync(
@@ -519,6 +717,7 @@ public class AzureBlobProxyService
         string? continuationToken,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogListStampsAsync(catalog, scopeKey, prefix, search, tag, limit, continuationToken, cancellationToken);
         var normalizedPrefix = prefix?.Trim();
         var normalizedSearch = search?.Trim();
         var normalizedTag = tag?.Trim();
@@ -568,6 +767,7 @@ public class AzureBlobProxyService
         string? excludeStackStampId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogStampNameExistsAsync(catalog, scopeKey, name, excludeStackStampId, cancellationToken);
         var rootPrefix = BuildUserStackStampsRootPrefix(scopeKey);
         var normalizedName = name.Trim();
         var normalizedExcludedId = string.IsNullOrWhiteSpace(excludeStackStampId)
@@ -607,6 +807,7 @@ public class AzureBlobProxyService
         string stackStampId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogGetStampAsync(catalog, scopeKey, stackStampId, cancellationToken);
         var normalizedStackStampId = NormalizeStackStampId(stackStampId);
         var relativeBlobPath = BuildStackStampDefinitionRelativePath(normalizedStackStampId);
         var blobName = BuildBlobName(BuildUserStackStampsRootPrefix(scopeKey), relativeBlobPath);
@@ -648,6 +849,8 @@ public class AzureBlobProxyService
         bool createOnly,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogSaveStampAsync(catalog, scopeKey, stackStampId, name, description, tags, definition, previewBytes, previewContentType, ifMatchEtag, clearPreview, createOnly, cancellationToken);
+        RequireLegacyWriter();
         var normalizedStackStampId = NormalizeStackStampId(stackStampId);
         var relativeBlobPath = BuildStackStampDefinitionRelativePath(normalizedStackStampId);
         var rootPrefix = BuildUserStackStampsRootPrefix(scopeKey);
@@ -718,6 +921,7 @@ public class AzureBlobProxyService
         string stackStampId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogBundleFileAsync(catalog, scopeKey, StampKind, NormalizeStackStampId(stackStampId), "preview.png", cancellationToken);
         var normalizedStackStampId = NormalizeStackStampId(stackStampId);
         return await GetAssetAsync(
             _stackStampsStore,
@@ -731,6 +935,8 @@ public class AzureBlobProxyService
         string stackStampId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await catalog.DeleteBundleAsync(scopeKey, StampKind, NormalizeStackStampId(stackStampId), cancellationToken);
+        RequireLegacyWriter();
         var normalizedStackStampId = NormalizeStackStampId(stackStampId);
         var rootPrefix = BuildUserStackStampsRootPrefix(scopeKey);
 
@@ -751,6 +957,7 @@ public class AzureBlobProxyService
         string? continuationToken,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogListCharactersAsync(catalog, scopeKey, prefix, limit, continuationToken, cancellationToken);
         var normalizedPrefix = prefix?.Trim();
         var pageSize = Math.Clamp(limit ?? 50, 1, 200);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
@@ -798,6 +1005,7 @@ public class AzureBlobProxyService
         string? excludeCharacterId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogCharacterNameExistsAsync(catalog, scopeKey, name, excludeCharacterId, cancellationToken);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
         var normalizedName = name.Trim();
         var normalizedExcludedId = string.IsNullOrWhiteSpace(excludeCharacterId)
@@ -837,6 +1045,7 @@ public class AzureBlobProxyService
         string characterId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogGetCharacterAsync(catalog, scopeKey, characterId, cancellationToken);
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var relativeBlobPath = BuildEditorCharacterDefinitionRelativePath(normalizedCharacterId);
         var blobName = BuildBlobName(BuildUserEditorCharactersRootPrefix(scopeKey), relativeBlobPath);
@@ -875,6 +1084,8 @@ public class AzureBlobProxyService
         bool createOnly,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogSaveCharacterAsync(catalog, scopeKey, characterId, name, definition, thumbnailBytes, thumbnailContentType, ifMatchEtag, clearThumbnail, createOnly, cancellationToken);
+        RequireLegacyWriter();
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var relativeBlobPath = BuildEditorCharacterDefinitionRelativePath(normalizedCharacterId);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
@@ -942,6 +1153,7 @@ public class AzureBlobProxyService
         string characterId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogBundleFileAsync(catalog, scopeKey, CharacterKind, NormalizeCharacterId(characterId), "thumbnail.png", cancellationToken);
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         return await GetAssetAsync(
             _assetsStore,
@@ -955,6 +1167,8 @@ public class AzureBlobProxyService
         string characterId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await catalog.DeleteBundleAsync(scopeKey, CharacterKind, NormalizeCharacterId(characterId), cancellationToken);
+        RequireLegacyWriter();
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
 
@@ -988,6 +1202,8 @@ public class AzureBlobProxyService
         string manifestJson,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogSaveSpritesAsync(catalog, scopeKey, characterId, sheetBytes, manifestJson, cancellationToken);
+        RequireLegacyWriter();
         var normalizedCharacterId = NormalizeCharacterId(characterId);
         var rootPrefix = BuildUserEditorCharactersRootPrefix(scopeKey);
         var definitionBlobName = BuildBlobName(rootPrefix, BuildEditorCharacterDefinitionRelativePath(normalizedCharacterId));
@@ -1016,6 +1232,7 @@ public class AzureBlobProxyService
         string fileName,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog && EditorCharacterSpriteFileNames.Contains(fileName)) return await CatalogBundleFileAsync(catalog, scopeKey, CharacterKind, NormalizeCharacterId(characterId), fileName, cancellationToken);
         if (!EditorCharacterSpriteFileNames.Contains(fileName))
         {
             throw new ArgumentException($"Unknown sprite file '{fileName}'.", nameof(fileName));
@@ -1065,6 +1282,7 @@ public class AzureBlobProxyService
         string? continuationToken,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogListEffectsAsync(catalog, scopeKey, effectType, prefix, limit, continuationToken, cancellationToken);
         var normalizedPrefix = prefix?.Trim();
         var pageSize = Math.Clamp(limit ?? 50, 1, 200);
         var rootPrefix = BuildUserParticleEffectsRootPrefix(scopeKey, effectType);
@@ -1132,6 +1350,7 @@ public class AzureBlobProxyService
         string particleEffectId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogGetEffectAsync(catalog, scopeKey, effectType, particleEffectId, cancellationToken);
         var normalizedParticleEffectId = NormalizeParticleEffectId(particleEffectId);
         var relativeBlobPath = BuildParticleEffectRelativePath(normalizedParticleEffectId);
         var blobName = BuildBlobName(BuildUserParticleEffectsRootPrefix(scopeKey, effectType), relativeBlobPath);
@@ -1203,6 +1422,8 @@ public class AzureBlobProxyService
         bool createOnly,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await CatalogSaveEffectAsync(catalog, scopeKey, effectType, particleEffectId, name, effect, ifMatchEtag, createOnly, cancellationToken);
+        RequireLegacyWriter();
         var normalizedParticleEffectId = NormalizeParticleEffectId(particleEffectId);
         var relativeBlobPath = BuildParticleEffectRelativePath(normalizedParticleEffectId);
         var blobName = BuildBlobName(BuildUserParticleEffectsRootPrefix(scopeKey, effectType), relativeBlobPath);
@@ -1269,6 +1490,8 @@ public class AzureBlobProxyService
         string particleEffectId,
         CancellationToken cancellationToken)
     {
+        if (catalogSources is { } catalog) return await catalog.DeleteBundleAsync(scopeKey, EffectKind(effectType), NormalizeParticleEffectId(particleEffectId), cancellationToken);
+        RequireLegacyWriter();
         var normalizedParticleEffectId = NormalizeParticleEffectId(particleEffectId);
         var blobName = BuildBlobName(
             BuildUserParticleEffectsRootPrefix(scopeKey, effectType),
@@ -1912,7 +2135,7 @@ public class AzureBlobProxyService
     private static string BuildParticleEffectRelativePath(string particleEffectId)
         => $"{particleEffectId}.json";
 
-    private static string NormalizeGameId(string gameId)
+    internal static string NormalizeGameId(string gameId)
     {
         var normalized = InvalidGameIdCharacters.Replace(gameId.Trim(), "-").Trim('-');
         if (string.IsNullOrWhiteSpace(normalized))

@@ -10,8 +10,15 @@ on:
     branches: [dev, main]
   push:
     branches: [dev, main]
+  # #153 8140272787: a manual run deploys as before, or runs one allowlisted read-only dev verification (the verify
+  # job below; dev branch only, fixed target, redacted summary). There is no free-form input.
   workflow_dispatch:
-
+    inputs:
+      action:
+        description: "deploy (as before), or a read-only dev verification (dev branch only)"
+        type: choice
+        options: [deploy, verify-baseline, verify-flags-outputs, verify-iam, verify-postflight]
+        default: deploy
 concurrency:
   group: api-${{ github.ref }}
   cancel-in-progress: false
@@ -21,6 +28,7 @@ permissions:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,6 +52,11 @@ jobs:
         shell: pwsh
         run: ./infra/aws/publish-api.ps1
 
+      # #155: the creator media worker (dev stack only uses it; both stacks synthesize from bin/app.ts, so it is built
+      # on every run). Its own package: the API package never carries Skia.
+      - name: Publish the creator media worker (linux-arm64)
+        run: dotnet publish KingdomStackServer.CreatorWorker -c Release -r linux-arm64 --self-contained false -o artifacts/lambda-creator-worker
+
       - name: Install CDK dependencies
         working-directory: infra/aws/cdk
         run: npm ci
@@ -54,6 +67,17 @@ jobs:
           npx tsc -p .
           npx cdk synth --quiet
 
+      # #155 gates: the dev plan's reviewed properties, and the prod stack byte-identical to main's.
+      - name: Check the creator media plan and that prod is unchanged
+        working-directory: infra/aws/cdk
+        run: |
+          npx tsx bin/creator-media-plan.ts
+          node scripts/check-creator-plan.mjs
+          git fetch --no-tags --depth=1 origin main
+          npx tsx scripts/check-prod-unchanged.ts FETCH_HEAD
+      - name: Dev verification offline test (fake AWS CLI, no AWS)
+        run: node infra/aws/verify/dev-verify.test.mjs
+
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:
@@ -61,9 +85,16 @@ jobs:
           path: artifacts/lambda-api
           retention-days: 7
 
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: lambda-creator-worker
+          path: artifacts/lambda-creator-worker
+          retention-days: 7
+
   deploy:
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.action == 'deploy')
     runs-on: ubuntu-latest
     environment: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}
     permissions:
@@ -79,12 +110,37 @@ jobs:
           name: lambda-api
           path: artifacts/lambda-api
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: lambda-creator-worker
+          path: artifacts/lambda-creator-worker
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: infra/aws/cdk/package-lock.json
 
+      # Dev only: a read-only preflight before the deploy (any failure stops it) and a postflight after, each in the
+      # CDK bootstrap lookup role's read-only session, chained from the deploy role (no new role or permission).
+      - name: Deploy role session for the dev preflight
+        if: github.ref_name == 'dev'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Chain to the CDK lookup role (read-only)
+        if: github.ref_name == 'dev'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::897154406373:role/cdk-hnb659fds-lookup-role-897154406373-us-east-1
+          aws-region: us-east-1
+          role-chaining: true
+          role-skip-session-tagging: true
+      - name: Dev preflight (read-only; stops the deploy on any failure)
+        id: preflight
+        if: github.ref_name == 'dev'
+        run: node infra/aws/verify/dev-verify.mjs preflight
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
@@ -95,5 +151,63 @@ jobs:
         run: npm ci
 
       - name: Deploy ${{ env.STACK }}
+        id: deploy
         working-directory: infra/aws/cdk
         run: npx cdk deploy "$STACK" --require-approval never
+      # The postflight runs whenever the preflight passed, including after a failed, partial or cancelled deploy, so
+      # the state is always reported (#153 8140715504 b). It gets a fresh deploy-role session and the lookup role
+      # chained from it, and runs only if both were obtained (never with a missing or other identity; the script also
+      # refuses any session but the lookup role). It is passed the deploy step's outcome, and anything but "success"
+      # fails it as a report, never a pass (#153 8150747671). If the preflight failed, nothing was deployed and the
+      # preflight's own report stands.
+      - name: Deploy role session for the dev postflight
+        id: post-session
+        if: always() && github.ref_name == 'dev' && steps.preflight.outcome == 'success'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Chain to the CDK lookup role for the postflight (read-only)
+        id: post-chain
+        if: always() && github.ref_name == 'dev' && steps.post-session.outcome == 'success'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::897154406373:role/cdk-hnb659fds-lookup-role-897154406373-us-east-1
+          aws-region: us-east-1
+          role-chaining: true
+          role-skip-session-tagging: true
+      - name: Dev postflight (read-only; fails unless the deploy succeeded and every check passes)
+        if: always() && github.ref_name == 'dev' && steps.post-chain.outcome == 'success'
+        env:
+          KS_VERIFY_DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+        run: node infra/aws/verify/dev-verify.mjs postflight
+  # #153 8140272787: one allowlisted read-only check against the fixed dev target, run by hand from the dev branch.
+  # The dev environment only accepts the dev branch and the deploy role only trusts that environment, so this job can't
+  # run from any other branch or a pull request. Its AWS calls run in the CDK lookup role's read-only session.
+  verify:
+    if: github.event_name == 'workflow_dispatch' && startsWith(inputs.action, 'verify-') && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Chain to the CDK lookup role (read-only)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::897154406373:role/cdk-hnb659fds-lookup-role-897154406373-us-east-1
+          aws-region: us-east-1
+          role-chaining: true
+          role-skip-session-tagging: true
+      - name: Verify (${{ inputs.action }})
+        env:
+          CHECK: ${{ inputs.action }}
+        run: node infra/aws/verify/dev-verify.mjs "${CHECK#verify-}"

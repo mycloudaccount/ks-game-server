@@ -41,7 +41,11 @@ public sealed record StampRule(
     double EdgeMin = 0,
     double EdgeMax = 1,
     bool Required = false,
-    int RepeatPastEdge = 0);
+    int RepeatPastEdge = 0,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    int? GuaranteedRepeatsPerSide = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    bool ContinueNaturally = false);
 
 /// <summary>A stamp at a global position. Y is the anchor row (the stamp's bottom row).</summary>
 public sealed record PlacedStamp(string Stamp, string Layer, int X, int Y, int Width, int Height);

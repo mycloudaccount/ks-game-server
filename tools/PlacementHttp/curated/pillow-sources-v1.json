@@ -1,0 +1,60 @@
+{
+ "schema": 1,
+ "note": "Pillow 12.1.0 decode of each #156 source (Image.open(f).convert('RGB').tobytes()), SHA-256 of the RGB bytes. The server PNG decoder must produce exactly these pixels.",
+ "sources": [
+  {
+   "file": "01-sunlit-green-forest.png",
+   "w": 1672,
+   "h": 941,
+   "rgbSha256": "a4b5b4709fadab9dd34abd2796e0181f43bc24f3fb96591c329556a4ac43e6ff"
+  },
+  {
+   "file": "02-deep-emerald-forest.png",
+   "w": 1672,
+   "h": 941,
+   "rgbSha256": "b590aae39f2e778667831e1ac8de1c91b4214535a52a1626a1fef7ced4462e3e"
+  },
+  {
+   "file": "03-autumn-woodland-bridge.png",
+   "w": 1672,
+   "h": 941,
+   "rgbSha256": "604d34a1d371d92ff0b1ea7ed4cebebeae7e3d3ae624d685aecb105fc4893e71"
+  },
+  {
+   "file": "04-snowy-evergreen-day.png",
+   "w": 1672,
+   "h": 941,
+   "rgbSha256": "811c8968257b510a888d8513ea474cdca5e7f48a551aaa1ae01008e8b60817c2"
+  },
+  {
+   "file": "05-moonlit-winter-forest.png",
+   "w": 1672,
+   "h": 941,
+   "rgbSha256": "cb40403f937222f504b125cd07e6c2665e8e2c61ddee48ea5900cadb025081a7"
+  },
+  {
+   "file": "06-purple-enchanted-forest.png",
+   "w": 1672,
+   "h": 941,
+   "rgbSha256": "3f6c3ab11ffde22376244b218922d7fdbdabe02ce9a1d6420533be271891e295"
+  },
+  {
+   "file": "07-lavender-lantern-forest.png",
+   "w": 1672,
+   "h": 941,
+   "rgbSha256": "0d220f28b2870d726c22a58ae419c6606c16a60114f475b1aa668a784cab28b9"
+  },
+  {
+   "file": "08-infernal-portal.png",
+   "w": 1672,
+   "h": 941,
+   "rgbSha256": "8142a98bb33ae142687246fe3d8d4008c76c24ae4a54fdfe7fcb9065625e2a09"
+  },
+  {
+   "file": "09-teal-arch-waterfall.png",
+   "w": 1672,
+   "h": 941,
+   "rgbSha256": "7a07dc6302228814e1db30f6666a8fe290cd6f93800e940d8452d416f27543d3"
+  }
+ ]
+}

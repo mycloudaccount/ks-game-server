@@ -48,7 +48,8 @@ public sealed class WorldRegistry(IAmazonS3 s3, IOptions<WorldRegistryOptions> o
     private readonly ConcurrentDictionary<string, WorldDefinition> _versions = new(StringComparer.Ordinal);
     private (DateTimeOffset At, IReadOnlyList<PublishedWorld> Worlds)? _listCache;
 
-    public bool IsConfigured => !string.IsNullOrWhiteSpace(options.Value.BucketName);
+    internal ConditionalRegistry? Verified { get; init; }
+    public bool IsConfigured => Verified != null || !string.IsNullOrWhiteSpace(options.Value.BucketName);
 
     private string Bucket => options.Value.BucketName;
     private string Key(string path) => $"{options.Value.Prefix.TrimEnd('/')}/{path}";
@@ -56,6 +57,7 @@ public sealed class WorldRegistry(IAmazonS3 s3, IOptions<WorldRegistryOptions> o
     /// <summary>Every published world, newest first. Cached for 30 seconds per Lambda instance.</summary>
     public async Task<IReadOnlyList<PublishedWorld>> ListAsync(CancellationToken cancellationToken)
     {
+        if (Verified != null) return Verified.ListPublished();
         if (!IsConfigured)
         {
             return [];
@@ -92,6 +94,7 @@ public sealed class WorldRegistry(IAmazonS3 s3, IOptions<WorldRegistryOptions> o
     }
 
     public Task<PublishedWorld?> GetPublishedAsync(string worldId, CancellationToken cancellationToken) =>
+        Verified != null ? Task.FromResult(Verified.Index().Get<HeadRow>("head/" + worldId)?.Active) :
         IsConfigured && IsWorldId(worldId)
             ? ReadAsync<PublishedWorld>(Key($"published/{worldId}.json"), cancellationToken)
             : Task.FromResult<PublishedWorld?>(null);
@@ -118,6 +121,7 @@ public sealed class WorldRegistry(IAmazonS3 s3, IOptions<WorldRegistryOptions> o
         {
             return null;
         }
+        if (Verified != null) return Verified.Resolve(version)?.Describe((world, _) => world);
         if (_versions.TryGetValue(version, out var cached))
         {
             return cached;
@@ -143,6 +147,8 @@ public sealed class WorldRegistry(IAmazonS3 s3, IOptions<WorldRegistryOptions> o
         {
             return null;
         }
+        if (Verified != null)
+            return Verified.Index().Get<WorldLink>("game/" + PublicationIndex.Id(ownerKey, "game", gameId))?.World;
         var mapping = await ReadAsync<GameWorldLink>(Key($"games/{ownerKey}/{gameId}.json"), cancellationToken);
         return mapping?.WorldId;
     }
@@ -159,6 +165,7 @@ public sealed class WorldRegistry(IAmazonS3 s3, IOptions<WorldRegistryOptions> o
         {
             throw new InvalidOperationException("Publishing isn't configured (Worlds:BucketName).");
         }
+        if (Verified != null) throw new InvalidOperationException("A verified preview is required.");
         var version = definition.VersionHash;
         var versionKey = Key($"versions/{version}.json");
         if (await ReadAsync<WorldDefinition>(versionKey, cancellationToken) is null)
@@ -186,6 +193,7 @@ public sealed class WorldRegistry(IAmazonS3 s3, IOptions<WorldRegistryOptions> o
     /// <summary>Removes a world from the browser. Its versions stay, so nothing already cached breaks.</summary>
     public async Task<UnpublishResult> UnpublishAsync(string ownerKey, string worldId, CancellationToken cancellationToken)
     {
+        if (Verified != null) return Verified.Unpublish(ownerKey, worldId, cancellationToken);
         var published = await GetPublishedAsync(worldId, cancellationToken);
         if (published is null)
         {

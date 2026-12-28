@@ -23,7 +23,8 @@ const stage1 = {
   FunctionName: "api-fn", WorkerQueueUrl: `https://sqs.us-east-1.amazonaws.com/${TARGET.account}/worker-q`, MediaBucketName: "media-b",
 };
 const fnArn = `arn:aws:lambda:us-east-1:${TARGET.account}:function:api-fn`;
-const fixture = ({ account = TARGET.account, role = TARGET.lookupRole, outputs = { WebBucketName: "web", DistributionId: "D1" }, env = {}, params = [], deny = [], flip, fn = {} } = {}) => {
+const OFF = { PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: "false", CreatorLibrary__Enabled: "false" };
+const fixture = ({ account = TARGET.account, role = TARGET.lookupRole, outputs = { WebBucketName: "web", DistributionId: "D1" }, env = {}, params = [], deny = [], flip, fn = {}, template, resourceUpdated = "2026-12-23T16:01:30.000Z" } = {}) => {
   const simulate = {};
   for (const c of safeguardCases(fnArn, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
   if (outputs.CutoverOperatorRoleArn) for (const c of simulationCases(outputs, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
@@ -33,8 +34,9 @@ const fixture = ({ account = TARGET.account, role = TARGET.lookupRole, outputs =
     answers: {
       "sts get-caller-identity": { Account: account, Arn: `arn:aws:sts::${account}:assumed-role/${role}/GitHubActions`, UserId: "AROA:x" },
       "cloudformation describe-stacks": { Stacks: [{ StackName: TARGET.stack, StackId: stackId, StackStatus: "UPDATE_COMPLETE", LastUpdatedTime: "2026-12-23T16:00:00Z", Outputs: Object.entries(outputs).map(([OutputKey, OutputValue]) => ({ OutputKey, OutputValue })) }] },
-      "cloudformation describe-stack-resources": { StackResources: [{ LogicalResourceId: "Api1A2B3C4D", ResourceType: "AWS::Lambda::Function", PhysicalResourceId: "api-fn" }] },
-      "lambda get-function-configuration": { State: "Active", LastUpdateStatus: "Successful", LastModified: "2026-12-23T16:00:00Z", CodeSha256: "abc=", Runtime: "dotnet10", Architectures: ["arm64"],
+      "cloudformation describe-stack-resources": { StackResources: [{ LogicalResourceId: "Api1A2B3C4D", ResourceType: "AWS::Lambda::Function", PhysicalResourceId: "api-fn", LastUpdatedTimestamp: resourceUpdated }] },
+      ...(template === undefined ? {} : { "cloudformation get-template": { TemplateBody: template } }),
+      "lambda get-function-configuration": { State: "Active", LastUpdateStatus: "Successful", LastModified: "2026-12-23T16:00:00.000+0000", CodeSha256: "abc=", Runtime: "dotnet10", Architectures: ["arm64"],
         Environment: { Variables: { Cognito__ClientSecret: SECRET, Identity__Mode: "Cognito", ...env } }, ...fn },
       "lambda get-function-concurrency": {},
       "ssm get-parameters-by-path": { Parameters: params.map(([n, v, Type = "String"]) => ({ Name: `${TARGET.configPath}/${n}`, Value: v, Type })) },
@@ -66,7 +68,7 @@ async function verify(checkName, fx, extraEnv = {}) {
   return { ...r, calls, summary };
 }
 
-const READ_ONLY = /^(sts get-caller-identity|cloudformation describe-stacks|cloudformation describe-stack-resources|lambda get-function-configuration|lambda get-function-concurrency|ssm get-parameters-by-path|iam simulate-principal-policy)$/;
+const READ_ONLY = /^(sts get-caller-identity|cloudformation describe-stacks|cloudformation describe-stack-resources|cloudformation get-template|lambda get-function-configuration|lambda get-function-concurrency|ssm get-parameters-by-path|iam simulate-principal-policy)$/;
 const allCalls = [];
 const fixedTarget = (calls) => calls.every((a) => {
   const v = (flag) => a[a.indexOf(flag) + 1];
@@ -97,7 +99,7 @@ check(r.code === 1 && r.summary.parameters.unreadableFlags["CreatorLibrary/Enabl
   "a flag stored as a SecureString (unreadable without kms:Decrypt) fails closed with its type reported, never read as false, and its ciphertext is never printed");
 
 // 3. Outputs: after stage 1 every new output must be there.
-r = await verify("flags-outputs", fixture({ outputs: stage1 }));
+r = await verify("flags-outputs", fixture({ outputs: stage1, env: OFF }));
 allCalls.push(...r.calls);
 check(r.code === 0 && r.summary.stage1Outputs.missing.length === 0, `flags-outputs passes with all ${STAGE1_OUTPUTS.length} stage 1 outputs and every flag off`);
 const { MediaBucketName, ...withoutMedia } = stage1;
@@ -157,13 +159,84 @@ check(r.code === 1 && r.summary.safeguards.wrong.length === guards.length && r.s
 r = await verify("preflight", fixture({ deny: ["lambda get-function-concurrency"] }));
 allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.failures.includes("API function concurrency: AccessDenied"), "an unreadable reserved concurrency fails the preflight");
-r = await verify("preflight", fixture({ fn: { Environment: { Error: { ErrorCode: "KMSAccessDeniedException", Message: SECRET } } } }));
+// The lookup role is denied kms:Decrypt, so Lambda returns the live environment as an error (run 52324857263). Only a
+// function unchanged since CloudFormation updated it is read from the deployed template; everything else fails closed.
+const encrypted = { Environment: { Error: { ErrorCode: "AccessDeniedException", Message: SECRET } } };
+const tpl = (vars) => ({ Resources: { Api1A2B3C4D: { Type: "AWS::Lambda::Function", Properties: { Environment: { Variables: { Cognito__ClientSecret: { Ref: "Secret" }, Identity__Mode: "Cognito", ...vars } } } } } });
+r = await verify("preflight", fixture({ fn: encrypted }));
 allCalls.push(...r.calls);
-check(r.code === 1 && r.summary.failures.includes("API function environment unreadable: KMSAccessDeniedException") && !r.out.includes(SECRET), "an environment the role can't decrypt fails closed (never read as no flags), its message dropped");
+check(r.code === 1 && r.summary.failures.includes("stack template: ResourceNotFoundException") && r.summary.failures.includes("API function environment unreadable: AccessDeniedException") && !r.out.includes(SECRET),
+  "an encrypted environment whose template can't be read fails closed (never read as no flags), the error's message dropped");
+r = await verify("preflight", fixture({ fn: encrypted, template: tpl({ PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: "false", CreatorLibrary__Enabled: "false" }) }));
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.function.deployedTemplateFlags.PublishingCatalog__Enabled === false && r.summary.function.flags === undefined && r.summary.function.liveFlags === "unread (encrypted)"
+  && r.summary.function.flagSource.startsWith("deployed CloudFormation template, not the live environment") && r.summary.function.otherVariables.includes("Cognito__ClientSecret") && r.summary.safeguards.ran && !r.out.includes(SECRET),
+  "an encrypted environment of a function unchanged since its last stack update is read from the deployed template and reported as template evidence, never as live values; safeguards run");
+r = await verify("preflight", fixture({ fn: encrypted, template: JSON.stringify(tpl({})) }));
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.function.flagSource.startsWith("deployed CloudFormation template"), "a template returned as a JSON string reads the same (today's stack has no new flags: none reported)");
+r = await verify("preflight", fixture({ fn: encrypted, template: tpl({ CreatorLibrary__Enabled: "true" }) }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("function environment CreatorLibrary__Enabled is true"), "a true flag in the deployed template fails");
+r = await verify("preflight", fixture({ fn: encrypted, template: tpl({ PublishingCatalog__Enabled: { Ref: "Flag" } }) }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("template environment PublishingCatalog__Enabled isn't a literal value"), "a flag that isn't a literal in the template fails closed");
+r = await verify("preflight", fixture({ fn: { ...encrypted, LastModified: "2026-12-23T17:00:00.000+0000" }, template: tpl({}) }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("safe hold: the API function's LastModified is later")) && !r.calls.some((a) => a[1] === "get-template"),
+  "a function changed after CloudFormation last updated it (an out-of-band edit) fails closed without trusting the template");
+// No blanket allowance: one millisecond after CloudFormation's completion is a safe hold (#153 8155371166);
+// CloudFormation's microsecond timestamps compare at millisecond precision.
+r = await verify("preflight", fixture({ fn: { ...encrypted, LastModified: "2026-12-23T16:01:30.001+0000" }, template: tpl({}) }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("safe hold: the API function's LastModified is later")), "a function modified even 1 ms after CloudFormation completed its update is a safe hold (no grace period)");
+r = await verify("preflight", fixture({ fn: { ...encrypted, LastModified: "2026-12-23T16:01:30.471+0000" }, template: tpl({}), resourceUpdated: "2026-12-23T16:01:30.471000+00:00" }));
+allCalls.push(...r.calls);
+check(r.code === 0, "equal times at CloudFormation's microsecond precision (truncated to milliseconds) are accepted");
+r = await verify("preflight", fixture({ fn: { ...encrypted, LastModified: "2026-12-23T16:01:30.472+0000" }, template: tpl({}), resourceUpdated: "2026-12-23T16:01:30.471999+00:00" }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("safe hold")), "a function modified after CloudFormation's completion within the same second is a safe hold");
+
+// Postflight: the three new flags must be present and explicitly false, live or (if encrypted) in the deployed
+// template; SSM overrides are still judged.
+r = await verify("postflight", fixture({ outputs: stage1, env: { PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: "false" } }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("function environment CreatorLibrary__Enabled is absent, not explicitly false"), "postflight fails when a new flag is absent from the function (not explicitly false)");
+r = await verify("postflight", fixture({ outputs: stage1, fn: encrypted, template: tpl(OFF) }));
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.function.deployedTemplateFlags.CreatorLibrary__Enabled === false && r.summary.iam.ran, "postflight with an encrypted environment passes on the deployed template's explicit false flags, reported as template evidence");
+r = await verify("postflight", fixture({ outputs: stage1, fn: encrypted, template: tpl({ PublishingCatalog__Enabled: "false" }) }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("deployed template CuratedMedia__Enabled is absent, not explicitly false"), "postflight fails when the deployed template lacks an explicit false flag");
+r = await verify("postflight", fixture({ outputs: stage1, env: OFF, params: [["CuratedMedia/Enabled", "true"]] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("parameter CuratedMedia/Enabled is true"), "postflight still fails on an SSM override set to true");
+
+r = await verify("preflight", fixture({ fn: { Environment: { Error: { ErrorCode: "KMSInvalidStateException", Message: SECRET } } }, template: tpl({}) }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("API function environment unreadable: KMSInvalidStateException") && r.summary.function.flagSource === "unread", "an environment error other than a denial fails closed (no template fallback)");
+r = await verify("preflight", fixture({ fn: encrypted, template: "Resources: {}\n" }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("the stack template isn't JSON, so the environment can't be read from it"), "a template that isn't JSON fails closed");
 r = await verify("preflight", fixture({ fn: { LastUpdateStatus: "InProgress" } }));
 allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.failures.some((f) => f.includes("Active/InProgress")), "a function mid-update fails the preflight");
 
+// Explicitly false means the literal "false" (#153 8156170229): a malformed value is never judged off.
+for (const bad of ["False", "FALSE", "0", "", "no", " false"]) {
+  r = await verify("postflight", fixture({ outputs: stage1, env: { ...OFF, CreatorLibrary__Enabled: bad } }));
+  allCalls.push(...r.calls);
+  check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("function environment CreatorLibrary__Enabled is neither")), `postflight fails a live flag set to ${JSON.stringify(bad)} (not the literal "false")`);
+}
+r = await verify("postflight", fixture({ outputs: stage1, fn: encrypted, template: tpl({ ...OFF, CuratedMedia__Enabled: "0" }) }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("template environment CuratedMedia__Enabled is neither")), 'postflight fails a deployed-template flag that isn\'t the literal "false"');
+r = await verify("preflight", fixture({ params: [["PublishingCatalog/Enabled", "yes"]] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("parameter PublishingCatalog/Enabled is neither")), "a malformed SSM flag override fails closed");
+r = await verify("preflight", fixture({ env: { Other__Enabled: "maybe" } }));
+allCalls.push(...r.calls);
+check(r.code === 0, "an unrelated *Enabled value is still reported, not judged");
 // 8. After a deploy step that didn't succeed, the postflight is a report, never a pass.
 for (const outcome of ["failure", "cancelled", "skipped", ""]) {
   r = await verify("postflight", fixture({ outputs: stage1 }), { KS_VERIFY_DEPLOY_OUTCOME: outcome });
@@ -171,7 +244,7 @@ for (const outcome of ["failure", "cancelled", "skipped", ""]) {
   check(r.code === 1 && r.summary.deployOutcome === (outcome || "unknown") && r.summary.failures[0].includes("not a success") && r.summary.iam.ran && r.summary.stage1Outputs,
     `postflight after a deploy step "${outcome || "(empty)"}" still reports the full state but fails as a report`);
 }
-r = await verify("postflight", fixture({ outputs: stage1 }), { KS_VERIFY_DEPLOY_OUTCOME: "success" });
+r = await verify("postflight", fixture({ outputs: stage1, env: OFF }), { KS_VERIFY_DEPLOY_OUTCOME: "success" });
 allCalls.push(...r.calls);
 check(r.code === 0 && r.summary.deployOutcome === "success", "postflight after a successful deploy step passes");
 

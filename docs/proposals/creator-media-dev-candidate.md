@@ -43,13 +43,19 @@ This adds no new role, permission, secret or environment.
   - It also makes two public GETs on the dev site: `/api/worlds` and `/api/auth/dev-session`.
   - The summary is redacted JSON, written to the log and the step summary. `*Enabled` flags appear as booleans (a flag parameter that isn't a plain `String`, such as a `SecureString` the read-only role can't decrypt, fails the check with its type reported, so it is never read as off), other variables and parameters by name only, and the creator allowlist as a count. AWS errors are reduced to their code.
   - **Identity:** it runs only as the lookup role. Any other session, including the deploy role or a person's, fails before any stack call.
-  - **Safeguards** (`preflight`, `postflight`): it simulates 21 decisions.
-    - The lookup role is allowed its 6 reads and denied 10 actions: stack update and delete, function changes, flag writes, data writes, `kms:Decrypt`, and role changes.
+  - **Safeguards** (`preflight`, `postflight`): it simulates 22 decisions.
+    - The lookup role is allowed its 7 reads and denied 10 actions: stack update and delete, function changes, flag writes, data writes, `kms:Decrypt`, and role changes.
     - The deploy role may only assume the lookup role and is denied direct writes.
     - A simulation that can't be made fails the check.
+  - **Encrypted function environment** (first stage 1 run, [52324857263](https://github.com/mycloudaccount/ks-game-server/actions/runs/52324857263)):
+    - The lookup role is denied `kms:Decrypt`, so Lambda returns the live environment as `AccessDeniedException`.
+    - The flags are then read from the deployed template (`cloudformation get-template`), but only if the function's `LastModified` is no later than CloudFormation's completion of its last update of that resource. They are compared at millisecond precision with no allowance. Anything later is a safe hold: a possible out-of-band edit, so the check fails closed.
+    - A flag that isn't a literal, a template that can't be read or isn't JSON, and any other environment error also fail closed.
+    - The summary reports these as `deployedTemplateFlags`, with `liveFlags: "unread (encrypted)"` and a `flagSource` that says so. They are never reported as live values.
+  - **Postflight flags:** each of the three new flags must be present and explicitly `false`, in the live environment or, if that is encrypted, in the deployed template. Absent fails. SSM overrides are still judged: any that is `true` fails. In the preflight, an absent flag is fine, because old code defaults to off.
   - **Required reads:** an unreadable function environment, reserved concurrency or flag fails the check, and so does a function that isn't Active/Successful.
   - A check also fails if the session is in another account, the stack isn't `*_COMPLETE`, a #155 flag is true, a stage 1 output is missing (`flags-outputs`, `postflight`), a simulation gives the wrong decision (`iam`, `postflight`: 51 cases), `/api/worlds` doesn't answer 200, or `/api/auth/dev-session` answers 200.
-  - `dev-verify.test.mjs` proves it offline with a fake AWS CLI (31/31), and the build job runs that test.
+  - `dev-verify.test.mjs` proves it offline with a fake AWS CLI (45/45), and the build job runs that test.
 - **Stage 1 run:** on a push to `dev`, the deploy job runs `preflight` before `cdk deploy`, and any failure stops the deploy. Once the preflight has passed, it runs `postflight` after the deploy, whatever the deploy's outcome, so the state is always reported.
   - The postflight gets a fresh deploy-role session and the lookup chain, and runs only if both were obtained.
   - It is given the deploy step's outcome. Anything but `success` fails it as a state report, never a pass.

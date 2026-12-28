@@ -56,6 +56,11 @@ const flagName = (name) => /(^|__|\/)Enabled$/.test(name);
 export const FEATURE_FLAGS = ["PublishingCatalog", "CuratedMedia", "CreatorLibrary"];
 const feature = (name) => FEATURE_FLAGS.some((f) => name === `${f}__Enabled` || name === `${f}/Enabled`);
 const isTrue = (v) => String(v).trim().toLowerCase() === "true";
+// A #155 feature flag must be exactly "false" (the pinned CDK plan's literal) or read as true (which fails); anything
+// else ("False", "0", "", "no", ...) is malformed and fails closed, so a flag judged off is always the literal "false".
+const malformedFeature = (k, v, where, failures) => {
+  if (feature(k) && v !== "false" && !isTrue(v)) failures.push(`${where} ${k} is neither "true" nor "false" (malformed), so it can't be judged off`);
+};
 
 function identity(summary, failures) {
   const r = tryAws(["sts", "get-caller-identity"]);
@@ -85,20 +90,71 @@ function functionName(outputs) {
   return api.length === 1 ? api[0].PhysicalResourceId : null;
 }
 
+// Both timestamps carry milliseconds (Lambda "â€¦T16:00:00.000+0000", CloudFormation "â€¦T15:56:28.471000+00:00"), so they
+// are compared at millisecond precision with no allowance (#153 8155371166).
+const time = (s) => Date.parse(String(s ?? "").replace(/(\.\d{3})\d+/, "$1").replace(/([+-]\d\d)(\d\d)$/, "$1:$2"));
+
+/**
+ * The function's environment as CloudFormation deployed it (#153 run 52324857263: the lookup role is denied
+ * kms:Decrypt, so Lambda returns the live environment as an error). Used only when the function provably hasn't been
+ * changed since CloudFormation last updated it: its LastModified is no later than the resource's last update. A flag
+ * that isn't a literal string, a template that can't be read or parsed, or a later change fails closed.
+ */
+function templateEnvironment(name, lastModified, failures) {
+  const res = tryAws(["cloudformation", "describe-stack-resources", "--stack-name", TARGET.stack]);
+  if (!res.ok) { failures.push(`stack resources: ${res.error}`); return null; }
+  const api = res.value.StackResources.filter((x) => x.ResourceType === "AWS::Lambda::Function" && x.PhysicalResourceId === name);
+  if (api.length !== 1) { failures.push("the API function isn't exactly one resource of the stack, so its deployed environment can't be confirmed"); return null; }
+  const deployed = time(api[0].LastUpdatedTimestamp), modified = time(lastModified);
+  if (!Number.isFinite(deployed) || !Number.isFinite(modified)) { failures.push("the function's or its resource's update time can't be read, so its environment can't be confirmed"); return null; }
+  // CloudFormation's update call sets LastModified before the resource completes, so a deployed function's is earlier.
+  if (!(modified <= deployed)) { failures.push("safe hold: the API function's LastModified is later than CloudFormation's completion of its last update (a possible out-of-band change), so its live environment can't be confirmed from the template"); return null; }
+  const t = tryAws(["cloudformation", "get-template", "--stack-name", TARGET.stack, "--template-stage", "Processed"]);
+  if (!t.ok) { failures.push(`stack template: ${t.error}`); return null; }
+  let body = t.value?.TemplateBody;
+  if (typeof body === "string") { try { body = JSON.parse(body); } catch { failures.push("the stack template isn't JSON, so the environment can't be read from it"); return null; } }
+  const vars = body?.Resources?.[api[0].LogicalResourceId]?.Properties?.Environment?.Variables;
+  if (!vars || typeof vars !== "object") { failures.push("the stack template has no environment for the API function"); return null; }
+  const flags = {};
+  for (const [k, v] of Object.entries(vars).filter(([k]) => flagName(k))) {
+    if (typeof v !== "string") failures.push(`template environment ${k} isn't a literal value`);
+    else { malformedFeature(k, v, "template environment", failures); flags[k] = isTrue(v); }
+  }
+  return { flags, names: Object.keys(vars) };
+}
+
 function lambdaFlags(summary, failures, outputs) {
   const name = functionName(outputs);
   if (!name) { failures.push("the API function was not found in the stack"); return; }
   const r = tryAws(["lambda", "get-function-configuration", "--function-name", name]);
   if (!r.ok) { failures.push(`API function configuration: ${r.error}`); return null; }
-  // An environment Lambda can't decrypt for this role comes back as an error instead of variables: fail closed.
-  if (r.value.Environment?.Error) { failures.push(`API function environment unreadable: ${r.value.Environment.Error.ErrorCode ?? "Error"}`); return null; }
-  const env = r.value.Environment?.Variables ?? {};
-  const flags = Object.fromEntries(Object.entries(env).filter(([k]) => flagName(k)).map(([k, v]) => [k, isTrue(v)]).sort());
+  let flags, otherVariables, flagSource = "live function environment";
+  const envError = r.value.Environment?.Error;
+  if (envError) {
+    // The live environment can't be decrypted by this role. Only a denial falls back to the deployed template, and
+    // only for a function unchanged since CloudFormation updated it; anything else fails closed.
+    const code = envError.ErrorCode ?? "Error";
+    const fromTemplate = /AccessDenied/.test(code) ? templateEnvironment(name, r.value.LastModified, failures) : null;
+    if (!fromTemplate) failures.push(`API function environment unreadable: ${code}`);
+    flags = fromTemplate?.flags ?? {};
+    otherVariables = (fromTemplate?.names ?? []).filter((k) => !flagName(k)).sort();
+    flagSource = fromTemplate
+      ? `deployed CloudFormation template, not the live environment (the live environment is encrypted and this role is denied it: ${code}; the function's LastModified is no later than CloudFormation's completion of its last update)`
+      : "unread";
+  } else {
+    const env = r.value.Environment?.Variables ?? {};
+    for (const [k, v] of Object.entries(env)) if (flagName(k)) malformedFeature(k, v, "function environment", failures);
+    flags = Object.fromEntries(Object.entries(env).filter(([k]) => flagName(k)).map(([k, v]) => [k, isTrue(v)]));
+    otherVariables = Object.keys(env).filter((k) => !flagName(k)).sort();
+  }
+  flags = Object.fromEntries(Object.entries(flags).sort());
   const c = tryAws(["lambda", "get-function-concurrency", "--function-name", name]);
   summary.function = {
     state: r.value.State, lastUpdateStatus: r.value.LastUpdateStatus, lastModified: r.value.LastModified, codeSha256: r.value.CodeSha256,
-    runtime: r.value.Runtime, architectures: r.value.Architectures, flags,
-    otherVariables: Object.keys(env).filter((k) => !flagName(k)).sort(),
+    runtime: r.value.Runtime, architectures: r.value.Architectures,
+    // Template-based evidence is reported as such, never as live values.
+    ...(flagSource === "live function environment" ? { flags } : { liveFlags: "unread (encrypted)", deployedTemplateFlags: flags }),
+    flagSource, otherVariables,
     reservedConcurrency: c.ok ? (c.value?.ReservedConcurrentExecutions ?? "unreserved") : `unread (${c.error})`,
   };
   for (const [k, v] of Object.entries(flags)) if (v && feature(k)) failures.push(`function environment ${k} is true`);
@@ -118,6 +174,7 @@ function parameters(summary, failures) {
     others: list.filter((p) => !flagName(p.Name) && !/AllowedOwners/.test(p.Name)).map((p) => short(p.Name)).sort(),
   };
   for (const [k, v] of Object.entries(summary.parameters.flags)) if (v && feature(k)) failures.push(`parameter ${k} is true`);
+  for (const p of list) if (flagName(p.Name) && (p.Type ?? "String") === "String") malformedFeature(short(p.Name), p.Value, "parameter", failures);
   // A SecureString (or StringList) flag reads back as ciphertext or a list without decryption (the lookup role denies
   // kms:Decrypt), so its value can't be judged: report the type and fail closed (#153 8140715504 a).
   const unreadable = list.filter((p) => flagName(p.Name) && (p.Type ?? "String") !== "String");
@@ -138,6 +195,14 @@ async function smoke(summary, failures) {
   summary.smoke = { worlds: worlds.status, worldCount: count, devSessionSignedOut: devSession.status };
   if (worlds.status !== 200) failures.push(`GET /api/worlds answered ${worlds.status}`);
   if (devSession.status === 200) failures.push("GET /api/auth/dev-session answered 200");
+}
+
+/** After stage 1 each new flag must be present and explicitly false in the function's configuration (#153 8155371166). */
+function explicitFlagsOff(summary, failures) {
+  const flags = summary.function?.flags ?? summary.function?.deployedTemplateFlags;
+  if (!flags) return; // the function's configuration wasn't read: already a failure
+  const where = summary.function.flags ? "function environment" : "deployed template";
+  for (const f of FEATURE_FLAGS) if (flags[`${f}__Enabled`] !== false) failures.push(`${where} ${f}__Enabled is ${flags[`${f}__Enabled`] === true ? "true" : "absent"}, not explicitly false`);
 }
 
 function outputsCheck(summary, failures, outputs) {
@@ -193,7 +258,7 @@ export function safeguardCases(fnArn, stackId) {
   const deny = (roleArn, role, action, resource) => ({ roleArn, role, action, resource, expect: "denied" });
   return [
     // Every read the checks make.
-    allow(lookup, "lookup", "cloudformation:DescribeStacks", stackId), allow(lookup, "lookup", "cloudformation:DescribeStackResources", stackId),
+    allow(lookup, "lookup", "cloudformation:DescribeStacks", stackId), allow(lookup, "lookup", "cloudformation:DescribeStackResources", stackId), allow(lookup, "lookup", "cloudformation:GetTemplate", stackId),
     allow(lookup, "lookup", "lambda:GetFunctionConfiguration", fnArn), allow(lookup, "lookup", "lambda:GetFunctionConcurrency", fnArn),
     allow(lookup, "lookup", "ssm:GetParametersByPath", `arn:aws:ssm:${region}:${a}:parameter${TARGET.configPath}`),
     allow(lookup, "lookup", "iam:SimulatePrincipalPolicy", lookup),
@@ -256,7 +321,7 @@ export async function run(check) {
       if (["baseline", "flags-outputs", "preflight", "postflight"].includes(check)) { fnArn = lambdaFlags(summary, failures, s.outputs); parameters(summary, failures); }
       if (["preflight", "postflight"].includes(check)) safeguards(summary, failures, fnArn, s.id);
       if (["baseline", "preflight", "postflight"].includes(check)) await smoke(summary, failures);
-      if (["flags-outputs", "postflight"].includes(check)) outputsCheck(summary, failures, s.outputs);
+      if (["flags-outputs", "postflight"].includes(check)) { outputsCheck(summary, failures, s.outputs); explicitFlagsOff(summary, failures); }
       if (["iam", "postflight"].includes(check)) iam(summary, failures, s.outputs, s.id);
     }
   }

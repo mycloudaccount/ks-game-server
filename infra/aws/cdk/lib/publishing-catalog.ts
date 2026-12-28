@@ -56,7 +56,8 @@ export class PublishingCatalog extends Construct {
     props.api.addEnvironment("PublishingCatalog__Enabled", "false");
     props.api.addEnvironment("PublishingCatalog__Table", this.table.tableName);
     props.api.addEnvironment("PublishingCatalog__PrivateBucket", this.bodies.bucketName);
-    new cdk.CfnOutput(this, "CatalogTableName", { value: this.table.tableName });
-    new cdk.CfnOutput(this, "CatalogBodiesBucketName", { value: this.bodies.bucketName });
+    // Stack-level outputs, so their keys are exactly these names (the cutover runner reads them).
+    new cdk.CfnOutput(cdk.Stack.of(this), "CatalogTableName", { value: this.table.tableName });
+    new cdk.CfnOutput(cdk.Stack.of(this), "CatalogBodiesBucketName", { value: this.bodies.bucketName });
   }
 }

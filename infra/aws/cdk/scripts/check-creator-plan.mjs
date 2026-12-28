@@ -107,6 +107,36 @@ const bodyGrants = catalogGrants.filter((s) => resourcesOf(s).some((r) => r.incl
 check(bodyGrants.length === 1 && json(actionsOf(bodyGrants[0]).sort()) === json(["s3:GetObject", "s3:PutObject"]) && resourcesOf(bodyGrants[0]).every((r) => r.includes("private/revisions/*")),
   "on the bodies the API may read and create under private/revisions/* only (no delete, no list)");
 check(env.PublishingCatalog__Enabled === "false" && json(env.PublishingCatalog__Table).includes(tableId) && json(env.PublishingCatalog__PrivateBucket).includes(bodiesId), "the API knows the catalog storage but keeps the catalog OFF");
+// The cutover's operational boundary.
+const outputs = template.Outputs;
+check(["ChunksBucketName", "CatalogTableName", "CatalogBodiesBucketName", "CutoverBackupBucketName", "CutoverOperatorRoleArn", "FunctionName", "WorkerQueueUrl"].every((k) => outputs[k]),
+  "the stack outputs, under their exact names, every resource the cutover runner binds to");
+const [backupId, backupResource] = resources.find(([id, r]) => id.startsWith("CutoverOpsBackup") && r.Type === "AWS::S3::Bucket") ?? [];
+const backupBucket = backupResource?.Properties;
+check(backupBucket && backupBucket.VersioningConfiguration?.Status === "Enabled" && backupResource.DeletionPolicy === "Retain" && !backupBucket.LifecycleConfiguration
+  && backupBucket.PublicAccessBlockConfiguration.RestrictPublicBuckets && backupBucket.OwnershipControls?.Rules?.[0]?.ObjectOwnership === "BucketOwnerEnforced",
+  "the cutover backup bucket is private, versioned, retained and never expires anything");
+const backupPolicy = byType("AWS::S3::BucketPolicy").map(([, r]) => r.Properties).find((p) => json(p.Bucket).includes(backupId));
+check(backupPolicy && backupPolicy.PolicyDocument.Statement.some((s) => s.Effect === "Deny" && actionsOf(s).includes("s3:DeleteObjectVersion") && json(s.Principal).includes("*")),
+  "nobody may permanently delete a backup version");
+const [roleId, roleResource] = resources.find(([id, r]) => id.startsWith("CutoverOpsOperatorRole") && r.Type === "AWS::IAM::Role") ?? [];
+const trust = roleResource?.Properties.AssumeRolePolicyDocument.Statement;
+check(trust && trust.length === 1 && json(trust[0].Principal).includes(":iam::897154406373:root") && trust[0].Condition?.Bool?.["aws:MultiFactorAuthPresent"] === "true" && roleResource.Properties.MaxSessionDuration === 3600,
+  "the operator role is assumable only from this account with MFA, for at most an hour");
+const operator = statementsOf("CutoverOpsOperatorRoleDefaultPolicy");
+const allowed = operator.filter((s) => s.Effect === "Allow");
+check(allowed.every((s) => resourcesOf(s).every((r) => r !== '"*"')) && allowed.flatMap(actionsOf).every((a) => !/Delete|\*|Scan$/.test(a) || a === "dynamodb:Scan" || a === "lambda:DeleteFunctionConcurrency"),
+  "every operator Allow names exact resources; its only delete-named action is removing the function's reserved concurrency");
+check(operator.some((s) => s.Effect === "Deny" && json(s.Resource) === '"*"' && ["s3:DeleteObject", "s3:DeleteObjectVersion", "dynamodb:DeleteItem", "dynamodb:DeleteTable", "dynamodb:UpdateItem", "lambda:DeleteFunction", "ssm:DeleteParameter"].every((a) => actionsOf(s).includes(a))),
+  "the operator role is explicitly denied every delete");
+const lambdaGrant = allowed.find((s) => actionsOf(s).includes("lambda:PutFunctionConcurrency"));
+check(lambdaGrant && resourcesOf(lambdaGrant).length === 1 && /"Fn::GetAtt":\["Api[0-9A-F]{8}","Arn"\]/.test(resourcesOf(lambdaGrant)[0]), "the fence covers the one API function only");
+const ssmGrant = allowed.find((s) => actionsOf(s).includes("ssm:PutParameter"));
+check(ssmGrant && resourcesOf(ssmGrant).length === 1 && json(ssmGrant.Resource).includes("/kingdom-stack/dev/config/PublishingCatalog/Enabled") && !json(ssmGrant.Resource).includes("*"),
+  "the operator may write exactly one parameter: the dev PublishingCatalog flag");
+check(allowed.filter((s) => actionsOf(s).includes("s3:PutObject")).every((s) => resourcesOf(s).every((r) => r.includes("cutover/*") || r.includes("private/revisions/*"))),
+  "the operator writes only its backups and journal (cutover/*) and catalog bodies (private/revisions/*); the legacy data is read only");
+check(!json(operator).includes("prod"), "nothing in the operator role names prod");
 const alarms = byType("AWS::CloudWatch::Alarm").map(([, r]) => r.Properties);
 check(alarms.some((a) => a.MetricName === "ApproximateNumberOfMessagesVisible") && alarms.some((a) => a.MetricName === "ApproximateAgeOfOldestMessage"), "alarms on dead letters and on a backlog older than 5 minutes");
 console.log(`PLAN CHECKS PASS (${passed})`);

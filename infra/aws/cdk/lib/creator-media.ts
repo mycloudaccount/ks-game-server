@@ -163,7 +163,7 @@ export class CreatorMedia extends Construct {
       threshold: 300, comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD, evaluationPeriods: 2,
       alarmDescription: `Creator media ${props.stage}: the worker backlog is older than 5 minutes`,
     });
-    new cdk.CfnOutput(this, "MediaBucketName", { value: this.bucket.bucketName });
-    new cdk.CfnOutput(this, "WorkerQueueUrl", { value: this.queue.queueUrl });
+    new cdk.CfnOutput(cdk.Stack.of(this), "MediaBucketName", { value: this.bucket.bucketName });
+    new cdk.CfnOutput(cdk.Stack.of(this), "WorkerQueueUrl", { value: this.queue.queueUrl });
   }
 }

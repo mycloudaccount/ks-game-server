@@ -1,3 +1,5 @@
+using Amazon.CloudFormation;
+using Amazon.CloudFormation.Model;
 using Amazon.DynamoDBv2;
 using Amazon.DynamoDBv2.Model;
 using Amazon.Lambda;
@@ -7,15 +9,17 @@ using Amazon.SecurityToken;
 using Amazon.SecurityToken.Model;
 using Amazon.SimpleSystemsManagement;
 using Amazon.SimpleSystemsManagement.Model;
+using Amazon.SQS;
+using Amazon.SQS.Model;
 using KingdomStackServer.Api.Publishing;
 using KingdomStackServer.Api.Storage;
 // #155 (#71 review): the cutover runner's AWS side. OFFLINE ARTIFACT: never run by the suites or by me. Reached only by
-//   dotnet run -c Release --project tools/PlacementHttp -- --cutover <plan|apply|rollback-check|rollback|release>
-//     --chunks-bucket <b> --table <t> --bodies-bucket <b> --backup-bucket <b> --function <f> [--confirm "<phrase>"]
-// with an operator role's credentials, after a CLAIM dev. The data bucket, account and region are fixed to dev.
+//   dotnet run -c Release --project tools/PlacementHttp -- --cutover <plan|apply|recover|rollback-check|rollback>
+//     [--confirm "<phrase>"] [--table <t> --function <f> ...]   (optional names must equal the stack's outputs)
+// as a session of the dev stack's CutoverOperatorRole, after a CLAIM dev. Every resource comes from the
+// KingdomStackApiDev stack's CloudFormation outputs; the data bucket, account and region are fixed to dev.
 internal static class CutoverAws
 {
-    /// <summary>The caller, from STS.</summary>
     private sealed class StsIdentity(IAmazonSecurityTokenService sts) : ICutoverIdentity
     {
         public async Task<(string Account, string Arn)> WhoAsync(CancellationToken ct)
@@ -26,48 +30,34 @@ internal static class CutoverAws
     }
 
     /// <summary>
-    /// The fence: the API function's reserved concurrency set to 0, so Lambda runs no invocation at all (warm instances
-    /// included), then a wait longer than its 30 s timeout for anything in flight. Recycle changes only the function's
-    /// description, which makes every later invocation start a new instance (reading SSM again). Release restores the
-    /// reserved concurrency the function had (none, for this stack).
+    /// Reserved concurrency 0 makes Lambda run no invocation at all, warm instances included. The drain waits past the
+    /// API's 30 s timeout. A description-only configuration update makes every later invocation a new instance, which
+    /// reads SSM again; it returns only once Lambda reports the update Successful.
     /// </summary>
     private sealed class LambdaFence(IAmazonLambda lambda, string function) : IWriterFence
     {
-        private static readonly TimeSpan Drain = TimeSpan.FromSeconds(35);
-        private int? original;
-        private bool engaged;
+        public async Task<int?> ReadConcurrencyAsync(CancellationToken ct) =>
+            (await lambda.GetFunctionConcurrencyAsync(new GetFunctionConcurrencyRequest { FunctionName = function }, ct)).ReservedConcurrentExecutions;
 
-        public async Task EngageAsync(CancellationToken ct)
-        {
-            original ??= (await lambda.GetFunctionConcurrencyAsync(new GetFunctionConcurrencyRequest { FunctionName = function }, ct)).ReservedConcurrentExecutions;
-            if (original == 0) original = null;
-            await lambda.PutFunctionConcurrencyAsync(new PutFunctionConcurrencyRequest { FunctionName = function, ReservedConcurrentExecutions = 0 }, ct);
-            engaged = true;
-            await Task.Delay(Drain, ct);
-        }
+        public Task SetConcurrencyAsync(int? value, CancellationToken ct) => value is { } v
+            ? lambda.PutFunctionConcurrencyAsync(new PutFunctionConcurrencyRequest { FunctionName = function, ReservedConcurrentExecutions = v }, ct)
+            : lambda.DeleteFunctionConcurrencyAsync(new DeleteFunctionConcurrencyRequest { FunctionName = function }, ct);
+
+        public Task DrainAsync(CancellationToken ct) => Task.Delay(TimeSpan.FromSeconds(35), ct);
 
         public async Task RecycleAsync(string reason, CancellationToken ct)
         {
-            await lambda.UpdateFunctionConfigurationAsync(new UpdateFunctionConfigurationRequest { FunctionName = function, Description = $"{reason} {DateTimeOffset.UtcNow:O}" }, ct);
-            for (var i = 0; i < 60; i++)
+            var description = $"{reason} {DateTimeOffset.UtcNow:O}";
+            await lambda.UpdateFunctionConfigurationAsync(new UpdateFunctionConfigurationRequest { FunctionName = function, Description = description }, ct);
+            for (var i = 0; i < 90; i++)
             {
                 var state = await lambda.GetFunctionConfigurationAsync(new GetFunctionConfigurationRequest { FunctionName = function }, ct);
-                if (state.LastUpdateStatus == LastUpdateStatus.Successful) return;
-                if (state.LastUpdateStatus == LastUpdateStatus.Failed) throw new InvalidOperationException("the function's configuration update failed");
+                if (state.Description == description && state.LastUpdateStatus == LastUpdateStatus.Successful) return;
+                if (state.LastUpdateStatus == LastUpdateStatus.Failed) throw new System.InvalidOperationException("the configuration update failed");
                 await Task.Delay(TimeSpan.FromSeconds(2), ct);
             }
-            throw new InvalidOperationException("the function's configuration update didn't finish");
+            throw new TimeoutException("the configuration update didn't report Successful");
         }
-
-        public async Task ReleaseAsync(CancellationToken ct)
-        {
-            if (original is { } value) await lambda.PutFunctionConcurrencyAsync(new PutFunctionConcurrencyRequest { FunctionName = function, ReservedConcurrentExecutions = value }, ct);
-            else await lambda.DeleteFunctionConcurrencyAsync(new DeleteFunctionConcurrencyRequest { FunctionName = function }, ct);
-            engaged = false;
-        }
-
-        public async Task<bool> EngagedAsync(CancellationToken ct) =>
-            engaged || (await lambda.GetFunctionConcurrencyAsync(new GetFunctionConcurrencyRequest { FunctionName = function }, ct)).ReservedConcurrentExecutions == 0;
     }
 
     private sealed class SsmFlags(IAmazonSimpleSystemsManagement ssm) : IFlagStore
@@ -82,18 +72,38 @@ internal static class CutoverAws
             ssm.PutParameterAsync(new PutParameterRequest { Name = name, Value = value, Type = ParameterType.String, Overwrite = true }, ct);
     }
 
+    /// <summary>The media flags must be off, and the creator worker's queue (when the stack has one) empty.</summary>
+    private sealed class Quiet(IFlagStore flags, IAmazonSQS sqs, string? queueUrl) : IQuiesceCheck
+    {
+        public async Task<IReadOnlyList<string>> ProblemsAsync(CancellationToken ct)
+        {
+            var problems = new List<string>();
+            foreach (var name in CutoverTarget.MediaFlags)
+                if (await flags.GetAsync(name, ct) == "true") problems.Add($"{name} is true");
+            if (queueUrl is not null)
+            {
+                var a = (await sqs.GetQueueAttributesAsync(new GetQueueAttributesRequest { QueueUrl = queueUrl, AttributeNames = ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible", "ApproximateNumberOfMessagesDelayed"] }, ct)).Attributes;
+                var depth = a.Values.Sum(v => int.TryParse(v, out var n) ? n : 0);
+                if (depth > 0) problems.Add($"the creator worker queue holds {depth} messages");
+            }
+            return problems;
+        }
+    }
+
     internal static async Task<int> RunAsync(string[] args)
     {
-        string Arg(string name) => args.SkipWhile(a => a != name).Skip(1).FirstOrDefault() ?? throw new ArgumentException($"{name} is required");
         string? Optional(string name) => args.SkipWhile(a => a != name).Skip(1).FirstOrDefault();
         var command = args[1];
         var region = Amazon.RegionEndpoint.USEast1;
-        var target = new CutoverTarget(CutoverTarget.DevAccount, region.SystemName, CutoverTarget.DevBucket, Arg("--chunks-bucket"), Arg("--table"), Arg("--bodies-bucket"), Arg("--backup-bucket"), Arg("--function"));
-        // Refuse a non-dev target before any client exists.
-        if (target.ScopeProblems() is { Count: > 0 } problems) { foreach (var p in problems) Console.WriteLine("REFUSED: " + p); return 2; }
+        var cloudFormation = new AmazonCloudFormationClient(region);
+        var stack = (await cloudFormation.DescribeStacksAsync(new DescribeStacksRequest { StackName = CutoverTarget.DevStack })).Stacks.Single();
+        var outputs = stack.Outputs.ToDictionary(o => o.OutputKey, o => o.OutputValue);
+        var account = stack.StackId.Split(':')[4];
+        var given = new[] { "--chunks-bucket", "--table", "--bodies-bucket", "--backup-bucket", "--function" }.ToDictionary(o => o, Optional);
+        var (target, problems) = CutoverTarget.FromOutputs(outputs, account, region.SystemName, given);
+        if (target is null) { foreach (var p in problems) Console.WriteLine("REFUSED: " + p); return 2; }
         var s3 = new AmazonS3Client(region);
         var dynamo = new AmazonDynamoDBClient(region);
-        var options = new CatalogOptions { Table = target.Table };
         IBlobStore Store(string bucket, string? root) => new S3BlobStore(s3, bucket, root);
         // The layout the dev API uses (AzureBlobProxy__*StorageBaseUrl and the default prefixes), read only.
         var legacy = new List<LegacyStore>
@@ -118,20 +128,21 @@ internal static class CutoverAws
             } while (start is not null);
             return keys;
         }
+        var flags = new SsmFlags(new AmazonSimpleSystemsManagementClient(region));
         var runner = new CutoverRunner(target, new StsIdentity(new AmazonSecurityTokenServiceClient(region)), new LambdaFence(new AmazonLambdaClient(region), target.FunctionName),
-            new SsmFlags(new AmazonSimpleSystemsManagementClient(region)), legacy, Store(target.BackupBucket, null),
-            new DynamoCatalogTransport(dynamo, options), new S3PrivateBodies(s3, target.BodiesBucket), RowKeys);
+            flags, new Quiet(flags, new AmazonSQSClient(region), target.WorkerQueueUrl), legacy, Store(target.BackupBucket, null),
+            new DynamoCatalogTransport(dynamo, new CatalogOptions { Table = target.Table }), new S3PrivateBodies(s3, target.BodiesBucket), RowKeys);
         var report = command switch
         {
             "plan" => await runner.PlanAsync(default),
             "apply" => await runner.ApplyAsync(Optional("--confirm"), default),
+            "recover" => await runner.RecoverAsync(Optional("--confirm"), default),
             "rollback-check" => await runner.RollbackCheckAsync(default),
             "rollback" => await runner.RollbackAsync(Optional("--confirm"), default),
-            "release" => await runner.ReleaseAsync(default),
-            _ => throw new ArgumentException("command: plan, apply, rollback-check, rollback or release"),
+            _ => throw new ArgumentException("command: plan, apply, recover, rollback-check or rollback"),
         };
         foreach (var line in report.Lines) Console.WriteLine(line);
-        Console.WriteLine($"{report.Command}: {(report.Ok ? "OK" : "NOT DONE")}");
-        return report.Ok ? 0 : 1;
+        Console.WriteLine($"{report.Command}: {report.Outcome.ToString().ToUpperInvariant()}");
+        return report.Outcome switch { CutoverOutcome.Done => 0, CutoverOutcome.Stopped => 1, CutoverOutcome.Refused => 2, _ => 3 };
     }
 }

@@ -36,6 +36,7 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
     curated: { prefix: "curated/v1/", catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f" },
   },
   publishingCatalog: true,
+  cutoverOps: true,
 });
 app.synth();
 console.log(`plan written to ${outdir}`);

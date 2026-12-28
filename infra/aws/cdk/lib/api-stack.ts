@@ -10,6 +10,7 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import { Construct } from "constructs";
 import { CreatorMedia } from "./creator-media.js";
 import { PublishingCatalog } from "./publishing-catalog.js";
+import { CutoverOps } from "./cutover-ops.js";
 
 export interface KingdomStackApiStackProps extends cdk.StackProps {
   /** "dev" or "prod"; used in SSM parameter paths. */
@@ -47,6 +48,11 @@ export interface KingdomStackApiStackProps extends cdk.StackProps {
    * the private bodies bucket, with the API's least-privilege grants. PublishingCatalog__Enabled stays "false".
    */
   publishingCatalog?: boolean;
+  /**
+   * #155 the catalog cutover's operational boundary (prepared offline; dev patch only): the versioned RETAIN backup
+   * bucket and the MFA-only operator role scoped to this stack's resources. Needs `publishingCatalog`.
+   */
+  cutoverOps?: boolean;
 }
 
 /**
@@ -194,7 +200,20 @@ function handler(event) {
     const creatorMedia = props.creatorMedia
       ? new CreatorMedia(this, "CreatorMedia", { stage: props.stage, api: fn, ...props.creatorMedia })
       : undefined;
-    if (props.publishingCatalog) new PublishingCatalog(this, "PublishingCatalog", { stage: props.stage, api: fn });
+    const catalog = props.publishingCatalog ? new PublishingCatalog(this, "PublishingCatalog", { stage: props.stage, api: fn }) : undefined;
+    if (props.cutoverOps) {
+      if (!catalog) throw new Error("cutoverOps needs publishingCatalog");
+      new CutoverOps(this, "CutoverOps", {
+        stage: props.stage,
+        api: fn,
+        dataBucket: bucket,
+        chunksBucket,
+        catalog,
+        flagParameterArn: parameterArn(`${configPath}/PublishingCatalog/Enabled`),
+        mediaFlagParameterArns: ["CuratedMedia", "CreatorLibrary"].map((s) => parameterArn(`${configPath}/${s}/Enabled`)),
+        workerQueue: creatorMedia?.queue,
+      });
+    }
 
     const distribution = new cloudfront.Distribution(this, "Site", {
       comment: `Kingdom Stack ${props.stage}`,

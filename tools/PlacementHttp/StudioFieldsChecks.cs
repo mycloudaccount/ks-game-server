@@ -73,6 +73,7 @@ internal static class StudioFieldsChecks
             {
                 using var owner = host.Client("owner");
                 await Saves(mode, owner);
+                await Partial(mode, owner);
                 await Uploads(mode, owner);
                 if (mode == "catalog") await Moves(owner);
             }
@@ -133,13 +134,79 @@ internal static class StudioFieldsChecks
         Pass($"{mode} saves: an old Studio's save that would drop Effects, Story Screens, or only the opening is refused 409 studio-fields and the stored world is unchanged; declaring one field doesn't cover the other; a save that keeps the fields, any save of a world without them, and a current Studio's deliberate removal are accepted; rollback and forward lose nothing");
     }
 
+    private static JsonObject Rich(string id)
+    {
+        // Two screens, so one can be dropped or swapped while the other stays.
+        var doc = Full(id);
+        var outro = doc["game"]!["cutaways"]![0]!.DeepClone().AsObject();
+        outro["id"] = "cutaway-outro"; outro["name"] = "Outro"; outro["title"] = "The end";
+        doc["game"]!["cutaways"]!.AsArray().Add(outro);
+        return doc;
+    }
+
+    private static JsonObject Edit(JsonObject doc, Action<JsonObject> change) { var copy = doc.DeepClone().AsObject(); change(copy); return copy; }
+
+    private static async Task Partial(string mode, HttpClient owner)
+    {
+        // #153 8138260466: an old Studio must keep every stored value of a field it doesn't declare, not just some.
+        Require((await Save(owner, "part", Rich("part"), Both)).Status == 200, $"{mode}: the world with two screens");
+        var generation = (JsonObject d) => d["scenes"]![0]!["scene"]!["generation"]!;
+        var cases = new (string Name, JsonObject Doc, string What)[]
+        {
+            ("drops only the opening, keeping the screens and marker screens", Edit(Rich("part"), d => d["game"]!.AsObject().Remove("opening")), "Story Screens"),
+            ("drops one of two screens", Edit(Rich("part"), d => d["game"]!["cutaways"]!.AsArray().RemoveAt(1)), "Story Screens"),
+            ("drops one marker's screen", Edit(Rich("part"), d => generation(d)["exits"]![0]!.AsObject().Remove("cutaway")), "Story Screens"),
+            ("drops the start's screen", Edit(Rich("part"), d => generation(d)["start"]!.AsObject().Remove("cutaway")), "Story Screens"),
+            ("swaps a screen for a different one, same count", Edit(Rich("part"), d => d["game"]!["cutaways"]![1]!["id"] = "cutaway-other"), "Story Screens"),
+            ("changes a screen under the same id", Edit(Rich("part"), d => d["game"]!["cutaways"]![1]!["title"] = "Changed"), "Story Screens"),
+            ("changes the opening", Edit(Rich("part"), d => d["game"]!["opening"]!["play"] = "every"), "Story Screens"),
+            ("changes a marker's screen", Edit(Rich("part"), d => generation(d)["exits"]![0]!["cutaway"]!["play"] = "once"), "Story Screens"),
+            ("moves a marker's screen to another marker", Edit(Rich("part"), d => { generation(d)["arrivals"]![0]!.AsObject().Remove("cutaway"); generation(d)["checkpoints"]![0]!["cutaway"] = new JsonObject { ["cutaway"] = "cutaway-intro", ["play"] = "every" }; }), "Story Screens"),
+            ("changes the Effects object, keeping the property", Edit(Rich("part"), d => d["game"]!["effects"]!["cues"]![0]!["sound"]!["volume"] = 0.2), "Effects"),
+            ("replaces Effects with an empty object", Edit(Rich("part"), d => d["game"]!["effects"] = new JsonObject()), "Effects"),
+            ("changes Story Screens' shape (cutaways not a list)", Edit(Rich("part"), d => d["game"]!["cutaways"] = new JsonObject()), "Story Screens"),
+        };
+        foreach (var (name, doc, what) in cases)
+        {
+            var r = await Save(owner, "part", doc, null);
+            var other = what == "Effects" ? "Story Screens" : "Effects";
+            Require(r.Status == 409 && r.Outcome == StudioFields.Outcome && r.Body.Contains(what) && !r.Body.Contains(other), $"{mode}: an old Studio's save that {name} is refused for {what} only: {r.Status} {r.Outcome} {r.Body}");
+            // The other field's token doesn't cover it.
+            var half = await Save(owner, "part", doc, what == "Effects" ? "story-screens-v1" : "effects-v1");
+            Require(half.Status == 409 && half.Outcome == StudioFields.Outcome, $"{mode}: declaring only the other field doesn't cover a save that {name}");
+        }
+        var stored = await Stored(owner, "part");
+        Require(JsonNode.DeepEquals(stored?["game"], Rich("part")["game"]) && JsonNode.DeepEquals(stored?["scenes"], Rich("part")["scenes"]), $"{mode}: the stored world is unchanged after every refusal");
+        // The same values resent, with properties in another order, save.
+        var reordered = Edit(Rich("part"), d =>
+        {
+            var game = d["game"]!.AsObject();
+            var props = game.Reverse().Select(p => (p.Key, p.Value?.DeepClone())).ToList();
+            game.Clear(); foreach (var (k, v) in props) game[k] = v;
+        });
+        Require((await Save(owner, "part", reordered, null)).Status == 200, $"{mode}: an old Studio's save with the same values in another property order is accepted");
+        // An old Studio's edits elsewhere (the scene name, a checkpoint moved) keep the protected values and save.
+        var unrelated = await Save(owner, "part", Edit(Rich("part"), d => { d["scenes"]![0]!["document"]!["name"] = "Renamed"; generation(d)["checkpoints"]![0]!["x"] = 44; }), null);
+        Require(unrelated.Status == 200, $"{mode}: an old Studio's unrelated edit that keeps the protected values is accepted: {unrelated.Status} {unrelated.Body}");
+        // A current Studio changes them on purpose.
+        Require((await Save(owner, "part", Edit(Rich("part"), d => { d["game"]!.AsObject().Remove("opening"); d["game"]!["cutaways"]!.AsArray().RemoveAt(1); d["game"]!["effects"]!["cues"]![0]!["sound"]!["volume"] = 0.2; }), Both)).Status == 200,
+            $"{mode}: a current Studio's deliberate partial removal and change is accepted");
+        // Ambiguous identity (two screens with the same id): an unchanged resend saves, any reorder is refused.
+        var twins = Edit(Rich("twins"), d => d["game"]!["cutaways"]![1]!["id"] = "cutaway-intro");
+        Require((await Save(owner, "twins", twins, Both)).Status == 200 && (await Save(owner, "twins", twins, null)).Status == 200, $"{mode}: duplicate screen ids, resent unchanged, are accepted");
+        var swapped = Edit(twins, d => { var list = d["game"]!["cutaways"]!.AsArray(); var first = list[0]!.DeepClone(); list.RemoveAt(0); list.Add(first); });
+        Require((await Save(owner, "twins", swapped, null)).Status == 409, $"{mode}: duplicate screen ids, reordered, are refused (ambiguous identity)");
+        Pass($"{mode} partial loss and substitution: an old Studio's save that drops or changes any single protected value while keeping others (the opening, one of two screens, the start's or a marker's screen, a screen swapped at the same count or changed under its id, a screen moved between markers, a changed or emptied Effects object, an unexpected cutaways shape) is refused 409 studio-fields for that field only, the other field's token doesn't cover it, and the stored world is unchanged; the same values in another order, unrelated edits (a scene renamed, a checkpoint moved) and a current Studio's deliberate change are accepted; duplicate ids are compared by position");
+    }
+
     private static async Task Uploads(string mode, HttpClient owner)
     {
         Require((await Save(owner, "raw", Full("raw"), Both)).Status == 200, $"{mode}: the world to overwrite");
-        async Task<int> Upload(string path, JsonObject doc, string? fields)
+        Task<int> Upload(string path, JsonObject doc, string? fields) => UploadBytes(path, Encoding.UTF8.GetBytes(doc.ToJsonString()), fields);
+        async Task<int> UploadBytes(string path, byte[] bytes, string? fields)
         {
             using var form = new MultipartFormDataContent();
-            form.Add(new ByteArrayContent(Encoding.UTF8.GetBytes(doc.ToJsonString())) { Headers = { ContentType = new("application/json") } }, "file", path);
+            form.Add(new ByteArrayContent(bytes) { Headers = { ContentType = new("application/json") } }, "file", path);
             form.Add(new StringContent(path), "blobPath");
             using var request = new HttpRequestMessage(HttpMethod.Post, "/api/assets/games") { Content = form };
             if (fields is not null) request.Headers.Add(StudioFields.Header, fields);
@@ -147,9 +214,12 @@ internal static class StudioFieldsChecks
             return (int)response.StatusCode;
         }
         Require(await Upload("raw.json", Old(Full("raw")), null) == 409 && HasEffects(await Stored(owner, "raw")), $"{mode}: a raw upload over the save that drops the fields is refused");
+        Require(await Upload("raw.json", Edit(Full("raw"), d => d["game"]!["cutaways"]![0]!["title"] = "Changed"), null) == 409 && HasEffects(await Stored(owner, "raw")), $"{mode}: a raw upload over the save that changes one screen is refused");
+        var broken = await UploadBytes("raw.json", Encoding.UTF8.GetBytes("{ not json"), null);
+        Require(broken is 400 or 409 && HasEffects(await Stored(owner, "raw")), $"{mode}: a raw upload over the save that isn't JSON is refused ({broken}: catalog rejects it as a world, legacy as keeping nothing) and the world stays");
         Require(await Upload("raw.json", Old(Full("raw")), Both) == 200, $"{mode}: and accepted from a current Studio");
         Require(await Upload("notes/readme.json", Old(Full("raw")), null) == 200, $"{mode}: an upload that isn't a save path is untouched");
-        Pass($"{mode} raw uploads (/api/assets/games): an upload over a save path that would drop the fields is refused like a save; from a current Studio it is accepted; other upload paths are untouched");
+        Pass($"{mode} raw uploads (/api/assets/games): an upload over a save path that would drop or change the fields (one screen changed), or isn't JSON, is refused like a save; from a current Studio it is accepted; other upload paths are untouched");
     }
 
     private static async Task Moves(HttpClient owner)
@@ -168,9 +238,11 @@ internal static class StudioFieldsChecks
         var Renamed = (string id) => { var d = Old(Full("mover")); d["document"]!["id"] = id; d["document"]!["name"] = id; return d; };
         var refused = await Move("moved", Renamed("moved"), keepSource: false, null);
         Require(refused.Status == 409 && refused.Body.Contains("Effects") && HasEffects(await Stored(owner, "mover")), $"an old Studio's move that would drop the fields is refused and the source stays: {refused.Status} {refused.Body}");
+        var partial = Edit(Full("mover"), d => { d["document"]!["id"] = "moved"; d["document"]!["name"] = "moved"; d["game"]!.AsObject().Remove("opening"); });
+        Require((await Move("moved", partial, keepSource: false, null)).Status == 409 && (await Stored(owner, "mover"))?["game"]?["opening"] is not null, "an old Studio's move that keeps the screens but drops the opening is refused and the source stays");
         Require((await Move("copied", Renamed("copied"), keepSource: true, null)).Status == 200 && HasEffects(await Stored(owner, "mover")), "a copy (the source kept whole) is accepted");
         Require((await Move("moved", Renamed("moved"), keepSource: false, Both)).Status == 200, "a current Studio's move is accepted");
-        Pass("catalog moves: an old Studio's move that removes the source and would drop its fields is refused with the source unchanged; a copy keeps the source and is accepted; a current Studio's move is accepted");
+        Pass("catalog moves: an old Studio's move that removes the source and would drop its fields, or only the opening, is refused with the source unchanged; a copy keeps the source and is accepted; a current Studio's move is accepted");
     }
 
     /// <summary>A store that lets a second writer in between the guard's read and its write.</summary>

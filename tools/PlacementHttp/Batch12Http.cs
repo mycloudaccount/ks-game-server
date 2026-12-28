@@ -231,7 +231,11 @@ internal static partial class Batch12Checks
 
     private static async Task<int> Save(HttpClient client, string gameId, JsonObject doc)
     {
-        using var response = await client.PostAsJsonAsync("/api/games", new { gameId, name = gameId, document = doc });
+        // This client edits Story Screens (it re-frames a screen's picture), so it declares them like a current Studio
+        // (#153 8138260466: an undeclared save that changes a stored screen is refused).
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/games") { Content = JsonContent.Create(new { gameId, name = gameId, document = doc }) };
+        request.Headers.Add(KingdomStackServer.Api.Publishing.StudioFields.Header, "effects-v1, story-screens-v1");
+        using var response = await client.SendAsync(request);
         return (int)response.StatusCode;
     }
 

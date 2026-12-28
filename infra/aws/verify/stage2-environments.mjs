@@ -7,10 +7,14 @@ import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 export const REPO = "mycloudaccount/ks-game-server";
+// #153 8162422589: Morgan's human identity is the release's only approver; the agents act as the machine account
+// `kingdomstack`, so the account that starts a release run is never the one that can approve it.
+export const RELEASE_REVIEWER = "mycloudaccount";
 export const ENVIRONMENTS = { "dev-stage2-plan": { reviewers: false }, "dev-stage2-release": { reviewers: true } };
 
 /** The problems with one environment, from its REST representation and its branch policies. */
-export function judge(name, environment, policies) {
+/** @param triggeringActor the run's github.triggering_actor, when known: it must not be able to approve the release. */
+export function judge(name, environment, policies, triggeringActor) {
   const want = ENVIRONMENTS[name], problems = [];
   if (!environment || environment.name !== name) return [`${name} doesn't exist`];
   const rules = environment.protection_rules ?? [];
@@ -23,6 +27,11 @@ export function judge(name, environment, policies) {
     const reviewers = rules.find((r) => r.type === "required_reviewers");
     if (!reviewers || !(reviewers.reviewers ?? []).length) problems.push(`${name}: no required reviewer`);
     else if (reviewers.prevent_self_review !== true) problems.push(`${name}: whoever starts the run could approve it (prevent self-review is off)`);
+    else {
+      const logins = reviewers.reviewers.map((r) => (r.type === "User" ? r.reviewer?.login : `team:${r.reviewer?.slug ?? r.reviewer?.name}`));
+      if (logins.length !== 1 || logins[0] !== RELEASE_REVIEWER) problems.push(`${name}: its reviewer isn't exactly ${RELEASE_REVIEWER} (${logins.join(", ")})`);
+      if (triggeringActor !== undefined && logins.includes(triggeringActor)) problems.push(`${name}: this run was started by ${triggeringActor}, who is a reviewer: the actors aren't separate`);
+    }
   }
   return problems;
 }
@@ -36,12 +45,12 @@ async function get(path) {
 }
 
 export async function check() {
-  const summary = { environments: {} };
+  const summary = { environments: {}, triggeringActor: process.env.KS_TRIGGERING_ACTOR || "(not given)" };
   const problems = [];
   for (const name of Object.keys(ENVIRONMENTS)) {
     const environment = await get(`environments/${name}`);
     const policies = environment ? await get(`environments/${name}/deployment-branch-policies`) : null;
-    const p = judge(name, environment, policies);
+    const p = judge(name, environment, policies, process.env.KS_TRIGGERING_ACTOR || undefined);
     summary.environments[name] = p.length ? "NOT PROTECTED" : "protected";
     problems.push(...p);
   }

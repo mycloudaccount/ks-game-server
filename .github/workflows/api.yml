@@ -205,9 +205,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: The stage 2 environments are protected (before any AWS session)
+      - name: The stage 2 environments are protected and the actors separate (before any AWS session)
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          KS_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: node infra/aws/verify/stage2-environments.mjs
       - uses: actions/setup-dotnet@v4
         if: inputs.action != 'stage2-probe'
@@ -225,13 +226,13 @@ jobs:
           path: stage2-inputs/ks-content
           sparse-checkout: sounds
           persist-credentials: false
-      - name: Curated pictures (ks-game-editor 51af7f9, private; read-only token of this environment)
+      - name: Curated pictures (ks-game-editor 51af7f9, private; this environment's read-only deploy key)
         if: inputs.action == 'stage2-release'
         uses: actions/checkout@v4
         with:
           repository: mycloudaccount/ks-game-editor
           ref: 51af7f9d60233d4edb891b07dd6f6bbaf74d51cf
-          token: ${{ secrets.KS_EDITOR_READ_TOKEN }}
+          ssh-key: ${{ secrets.KS_EDITOR_DEPLOY_KEY }}
           path: stage2-inputs/ks-game-editor
           sparse-checkout: docs/concept-art/scene-environments
           persist-credentials: false
@@ -274,9 +275,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: The stage 2 environments are protected (before any AWS session)
+      - name: The stage 2 environments are protected and the actors separate (before any AWS session)
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          KS_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: node infra/aws/verify/stage2-environments.mjs
       - uses: actions/setup-dotnet@v4
         with:
@@ -291,12 +293,12 @@ jobs:
           path: stage2-inputs/ks-content
           sparse-checkout: sounds
           persist-credentials: false
-      - name: Curated pictures (ks-game-editor 51af7f9, private)
+      - name: Curated pictures (ks-game-editor 51af7f9, private; this environment's read-only deploy key)
         uses: actions/checkout@v4
         with:
           repository: mycloudaccount/ks-game-editor
           ref: 51af7f9d60233d4edb891b07dd6f6bbaf74d51cf
-          token: ${{ secrets.KS_EDITOR_READ_TOKEN }}
+          ssh-key: ${{ secrets.KS_EDITOR_DEPLOY_KEY }}
           path: stage2-inputs/ks-game-editor
           sparse-checkout: docs/concept-art/scene-environments
           persist-credentials: false

@@ -95,6 +95,7 @@ Outputs `Stage2PlanRoleArn` and `Stage2ReleaseRoleArn`. The roles have fixed nam
 - `dev-verify.test.mjs` **57/57**, with 82 simulations.
 
 ## Decisions for Morgan
+> **Superseded (#153 8162276431, 8162422589):** the reviewer is `mycloudaccount`, Morgan's human identity, while the agents move to the machine account `kingdomstack`. The pictures come in through a read-only **deploy key** (`KS_EDITOR_DEPLOY_KEY`) instead of a token. See [`agent-identity-handoff.md`](agent-identity-handoff.md). The text below is kept for the record.
 1. **The reviewer.** Add a GitHub account that only Morgan uses as a collaborator, and make it the sole required reviewer of `dev-stage2-release`, with self-review prevented. Approving is then one tap in GitHub (web or mobile) after reading the dry run. The alternative is `mycloudaccount` without self-review prevented, but then the gate is procedural only and an agent could approve. I don't recommend it.
 2. **The private pictures.** The 9 PNGs live in the private ks-game-editor repository. Choose one:
    - **(a), recommended:** a fine-grained token, `contents: read` on ks-game-editor only, with a short expiry, stored as the secret `KS_EDITOR_READ_TOKEN` in both stage 2 environments only;

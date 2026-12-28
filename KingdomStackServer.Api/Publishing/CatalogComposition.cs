@@ -49,6 +49,7 @@ internal static class CatalogComposition
                     if (http.HttpContext?.Response is { HasStarted: false } response) response.Headers.ETag = $"\"{revision}\"";
                 },
                 RequestPin = () => http.HttpContext?.Request.Query["rev"].ToString(),
+                RequestStudioFields = () => http.HttpContext?.Request.Headers[StudioFields.Header].ToString(),
                 RequireRevision = requireRevision,
             };
         });

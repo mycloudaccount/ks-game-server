@@ -107,6 +107,20 @@ Roll back: set `CreatorLibrary/Enabled=false` (and `CuratedMedia/Enabled=false` 
 
 The candidate is the same. StartupProof `--flags` probes the packaged API in Production at every stage, and the route answers 404 at each. Broad upload activation needs its own approval after D2–D9, with the libexpat mitigation reviewed against the D4 runtime evidence.
 
+## Editor rollback protection (server side, in the candidate)
+An older Studio has no model for Effects or Story Screens, so its save would drop them. The API now refuses such a save with **409** and outcome `studio-fields`. It does so when the stored world uses `game.effects`, `game.cutaways`, `game.opening` or a marker's `cutaway`, and the client doesn't list the field in `X-Ks-Studio-Fields` (`effects-v1`, `story-screens-v1`).
+- **Accepted:**
+  - a current Studio removing a field on purpose;
+  - any save that keeps the fields;
+  - every world without them.
+- **Where it applies:**
+  - `POST /api/games`;
+  - `POST /api/games/{id}/move`, unless it is a copy that keeps the source;
+  - a raw `POST /api/assets/games` over a save path.
+- **Modes:** catalog and legacy.
+- **Concurrency:** the check reads the exact stored revision the write replaces (the catalog's compare-and-swap, or the legacy object's ETag), so a racing save can't slip between them.
+- **Evidence:** `--studio-fields` 7/7.
+- **For the editor rollback (Specter's S7):** worlds saved by the new Studio stay protected while an old Studio is live. Its users see the 409 message ("reload Studio") instead of losing fields.
 ## 5. Clean up and release
 1. Delete the disposable worlds and pictures through the API as the test identity: unpublish, then delete.
 2. Confirm the DLQ is empty and note the run's cost (D10).

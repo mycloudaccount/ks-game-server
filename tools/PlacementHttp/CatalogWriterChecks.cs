@@ -553,6 +553,7 @@ internal static class CatalogWriterChecks
                                 response.Headers.ETag = $"\"{revision}\"";
                         },
                         RequestPin = () => sp.GetRequiredService<IHttpContextAccessor>().HttpContext?.Request.Query["rev"].ToString(),
+                        RequestStudioFields = () => sp.GetRequiredService<IHttpContextAccessor>().HttpContext?.Request.Headers[StudioFields.Header].ToString(),
                         RequireRevision = requireRevision,
                     });
                 // The registry's own request gate and error mapping, as the separately reviewed composition would add it.

@@ -84,6 +84,22 @@ public sealed partial class CatalogSources
 
     /// <summary>A bundle revision the caller pins a sidecar read to (for example ?rev=), so files of two revisions are never mixed.</summary>
     internal Func<string?>? RequestPin { get; init; }
+    /// <summary>The fields the calling Studio declares it knows (X-Ks-Studio-Fields). Unset: none (the protective default).</summary>
+    internal Func<string?>? RequestStudioFields { get; init; }
+
+    /// <summary>
+    /// Refuses a save that would remove a field the stored world uses and the client doesn't declare (StudioFields).
+    /// <paramref name="replaced"/> is the source row the write replaces, read in the same snapshot the commit is
+    /// conditioned on, so the check and the write see the same revision.
+    /// </summary>
+    private async Task GuardStudioFieldsAsync(PublicationIndex state, string replacedSourceKey, byte[] next, CancellationToken ct)
+    {
+        var header = RequestStudioFields?.Invoke();
+        if (StudioFields.DeclaresAll(header)) return;
+        if (state.Get<SourceRef>(replacedSourceKey) is not { Blob: { } blob }) return;
+        var prior = await GetBody(blob.Digest, ct) ?? throw new InvalidDataException("The stored world's body is missing.");
+        if (StudioFields.Refusal(prior, next, header) is { } why) throw new CatalogRefused(StudioFields.Outcome, why);
+    }
 
     private (string? IfMatch, bool CreateOnly) ExpectedRevision()
     {
@@ -250,6 +266,8 @@ public sealed partial class CatalogSources
         if (old.Revision != sourceRevision) throw new CatalogRefused(CatalogOutcomes.Stale, "The game changed since this revision was loaded.");
         if (state.Get<GameListing>(ListingKey(owner, path)) is { Deleted: false })
             throw new CatalogRefused(CatalogOutcomes.Stale, "A game with the destination id already exists.");
+        // A move removes the source: it may not drop a field the source uses. A copy leaves the source whole.
+        if (!keepSource) await GuardStudioFieldsAsync(state, SourceKey(owner, source), write.Data, ct);
         var now = time.GetUtcNow();
         var revision = NewRevision();
         var entry = new GameListing(path, "save", write.GameId, write.Name, write.Format, write.Schema, write.SchemaVersion,
@@ -302,6 +320,12 @@ public sealed partial class CatalogSources
 
         var prior = state.Get<GameListing>(listing);
         CheckExpected(prior is { Deleted: false } ? prior.Revision : null, ifMatch, createOnly, RequireRevision);
+        if (import is null && IsSavePath(path))
+        {
+            // The content being replaced: the moved-from save for a rename, otherwise the save at this path.
+            if (removed is not null) { if (IsSavePath(removed)) await GuardStudioFieldsAsync(state, SourceKey(owner, removed), write.Data, ct); }
+            else if (prior is { Deleted: false }) await GuardStudioFieldsAsync(state, source, write.Data, ct);
+        }
         var now = time.GetUtcNow();
         var revision = NewRevision();
         var entry = new GameListing(path, IsSavePath(path) ? "save" : "upload", write.GameId, write.Name, write.Format, write.Schema,

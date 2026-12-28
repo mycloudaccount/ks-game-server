@@ -152,8 +152,9 @@ jobs:
       - name: Deploy ${{ env.STACK }}
         working-directory: infra/aws/cdk
         run: npx cdk deploy "$STACK" --require-approval never
+      # Runs after a failed or partial deploy too, so the state is always reported (#153 8140715504 b).
       - name: Chain to the CDK lookup role for the postflight (read-only)
-        if: github.ref_name == 'dev'
+        if: always() && github.ref_name == 'dev'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::897154406373:role/cdk-hnb659fds-lookup-role-897154406373-us-east-1
@@ -161,7 +162,7 @@ jobs:
           role-chaining: true
           role-skip-session-tagging: true
       - name: Dev postflight (read-only)
-        if: github.ref_name == 'dev'
+        if: always() && github.ref_name == 'dev'
         run: node infra/aws/verify/dev-verify.mjs postflight
   # #153 8140272787: one allowlisted read-only check against the fixed dev target, run by hand from the dev branch.
   # The dev environment only accepts the dev branch and the deploy role only trusts that environment, so this job can't

@@ -9,7 +9,7 @@ import { judge } from "./stage2-environments.mjs";
 let passed = 0;
 const check = (ok, text) => { if (!ok) { console.error(`FAIL stage2-environments: ${text}`); process.exit(1); } console.log(`PASS stage2-environments ${++passed}: ${text}`); };
 const env = (name, extra = {}) => ({ name, can_admins_bypass: false, deployment_branch_policy: { protected_branches: false, custom_branch_policies: true }, protection_rules: [{ type: "branch_policy" }], ...extra });
-const reviewed = (name, prevent = true) => env(name, { protection_rules: [{ type: "branch_policy" }, { type: "required_reviewers", prevent_self_review: prevent, reviewers: [{ type: "User", reviewer: { login: "morgan" } }] }] });
+const reviewed = (name, prevent = true, login = "mycloudaccount") => env(name, { protection_rules: [{ type: "branch_policy" }, { type: "required_reviewers", prevent_self_review: prevent, reviewers: [{ type: "User", reviewer: { login } }] }] });
 const dev = { branch_policies: [{ name: "dev", type: "branch" }] };
 
 check(judge("dev-stage2-plan", env("dev-stage2-plan"), dev).length === 0, "the plan environment: dev branch only, no admin bypass: protected");
@@ -23,6 +23,12 @@ check(judge("dev-stage2-plan", env("dev-stage2-plan", { deployment_branch_policy
 check(judge("dev-stage2-release", env("dev-stage2-release"), dev).includes("dev-stage2-release: no required reviewer"), "a release environment without a reviewer stops");
 check(judge("dev-stage2-release", reviewed("dev-stage2-release", false), dev).some((p) => p.includes("prevent self-review is off")), "a release environment that allows self-approval stops");
 
+// Actor separation (#153 8162422589): the release's only reviewer is Morgan's human account, and the run's starter isn't it.
+check(judge("dev-stage2-release", reviewed("dev-stage2-release", true, "kingdomstack"), dev).some((p) => p.includes("isn't exactly mycloudaccount")), "a release reviewer other than mycloudaccount (e.g. the machine account) stops");
+check(judge("dev-stage2-release", reviewed("dev-stage2-release"), dev, "kingdomstack").length === 0, "started by kingdomstack, approvable only by mycloudaccount: separate actors, protected");
+check(judge("dev-stage2-release", reviewed("dev-stage2-release"), dev, "mycloudaccount").some((p) => p.includes("started by mycloudaccount, who is a reviewer")), "a run started by the reviewer itself stops (the agents still on the human account)");
+check(judge("dev-stage2-plan", env("dev-stage2-plan"), dev, "mycloudaccount").length === 0, "the plan environment has no reviewer, so its starter isn't judged");
+
 // The script end to end against a fake API.
 const state = { "dev-stage2-plan": env("dev-stage2-plan"), "dev-stage2-release": reviewed("dev-stage2-release") };
 const server = createServer((req, res) => {
@@ -33,12 +39,17 @@ const server = createServer((req, res) => {
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const script = join(dirname(fileURLToPath(import.meta.url)), "stage2-environments.mjs");
+let actor = "kingdomstack";
 const run = () => new Promise((resolve) => {
-  const p = spawn(process.execPath, [script], { env: { ...process.env, KS_STAGE2_GITHUB_API: `http://127.0.0.1:${server.address().port}`, GITHUB_TOKEN: "", GITHUB_STEP_SUMMARY: "" } });
+  const p = spawn(process.execPath, [script], { env: { ...process.env, KS_STAGE2_GITHUB_API: `http://127.0.0.1:${server.address().port}`, GITHUB_TOKEN: "", GITHUB_STEP_SUMMARY: "", KS_TRIGGERING_ACTOR: actor } });
   let out = ""; p.stdout.on("data", (d) => (out += d)); p.on("close", (code) => resolve({ code, summary: JSON.parse(out) }));
 });
 let r = await run();
-check(r.code === 0 && r.summary.result === "PASS", "both environments protected: PASS");
+check(r.code === 0 && r.summary.result === "PASS" && r.summary.triggeringActor === "kingdomstack", "both environments protected, run started by kingdomstack: PASS");
+actor = "mycloudaccount";
+r = await run();
+check(r.code === 1 && r.summary.problems.some((p) => p.includes("started by mycloudaccount")), "the same check, run started by the reviewer: STOP");
+actor = "kingdomstack";
 delete state["dev-stage2-release"];
 r = await run();
 check(r.code === 1 && r.summary.environments["dev-stage2-release"] === "NOT PROTECTED", "a missing release environment: STOP");

@@ -4,6 +4,9 @@
 // written. Values are never printed except *Enabled flags (true/false; only the #155 feature flags being true fails) and output names; the creator allowlist is
 // reported as a count, other environment variables and parameters by name only.
 //
+// It runs only as the CDK lookup role (any other session fails before a stack call); preflight and postflight also
+// simulate that role's and the deploy role's boundaries, and a simulation that can't be made fails the check. With
+// KS_VERIFY_DEPLOY_OUTCOME set (the workflow's postflight), anything but "success" fails: a report, never a pass.
 // Run (in the API workflow's verify job, with the CDK lookup role's read-only session):
 //   node infra/aws/verify/dev-verify.mjs <baseline|flags-outputs|iam|preflight|postflight>
 // Exit 0 when every assertion of the check holds, 1 otherwise, 2 on a usage error. The summary is JSON on stdout and,
@@ -20,6 +23,9 @@ export const TARGET = Object.freeze({
   prodDataBucket: "kingdom-stack-prod-897154406373",
   configPath: "/kingdom-stack/dev/config",
   site: "https://dn2b9xiqserj6.cloudfront.net",
+  // The only identity a check runs as: the CDK bootstrap lookup role (read-only), chained from the deploy role.
+  lookupRole: "cdk-hnb659fds-lookup-role-897154406373-us-east-1",
+  deployRole: "ks-github-api-deploy",
 });
 export const CHECKS = ["baseline", "flags-outputs", "iam", "preflight", "postflight"];
 // The outputs stage 1 adds, and the ones the stack has today.
@@ -57,6 +63,8 @@ function identity(summary, failures) {
   const role = /:assumed-role\/([^/]+)\//.exec(r.value.Arn ?? "")?.[1] ?? "(not an assumed role)";
   summary.caller = { account: r.value.Account, role };
   if (r.value.Account !== TARGET.account) failures.push(`the session is in account ${r.value.Account}, not ${TARGET.account}`);
+  // Never run as anything else (the deploy role, a person's session): the checks' safety rests on this role.
+  else if (role !== TARGET.lookupRole) failures.push(`the session is ${role}, not the read-only ${TARGET.lookupRole}`);
 }
 
 function stack(summary, failures) {
@@ -81,7 +89,9 @@ function lambdaFlags(summary, failures, outputs) {
   const name = functionName(outputs);
   if (!name) { failures.push("the API function was not found in the stack"); return; }
   const r = tryAws(["lambda", "get-function-configuration", "--function-name", name]);
-  if (!r.ok) { failures.push(`API function configuration: ${r.error}`); return; }
+  if (!r.ok) { failures.push(`API function configuration: ${r.error}`); return null; }
+  // An environment Lambda can't decrypt for this role comes back as an error instead of variables: fail closed.
+  if (r.value.Environment?.Error) { failures.push(`API function environment unreadable: ${r.value.Environment.Error.ErrorCode ?? "Error"}`); return null; }
   const env = r.value.Environment?.Variables ?? {};
   const flags = Object.fromEntries(Object.entries(env).filter(([k]) => flagName(k)).map(([k, v]) => [k, isTrue(v)]).sort());
   const c = tryAws(["lambda", "get-function-concurrency", "--function-name", name]);
@@ -92,6 +102,9 @@ function lambdaFlags(summary, failures, outputs) {
     reservedConcurrency: c.ok ? (c.value?.ReservedConcurrentExecutions ?? "unreserved") : `unread (${c.error})`,
   };
   for (const [k, v] of Object.entries(flags)) if (v && feature(k)) failures.push(`function environment ${k} is true`);
+  if (!c.ok) failures.push(`API function concurrency: ${c.error}`);
+  if (r.value.State !== "Active" || r.value.LastUpdateStatus !== "Successful") failures.push(`API function is ${r.value.State}/${r.value.LastUpdateStatus}, not Active/Successful`);
+  return `arn:aws:lambda:${TARGET.region}:${TARGET.account}:function:${name}`;
 }
 
 function parameters(summary, failures) {
@@ -170,9 +183,35 @@ export function simulationCases(outputs, stackId) {
   ].map((c) => ({ ...c, roleArn: c.role === "operator" ? op : rel }));
 }
 
-function iam(summary, failures, outputs, stackId) {
-  if (!outputs.CutoverOperatorRoleArn || !outputs.CuratedReleaseRoleArn) { failures.push("iam: the operator and release roles are not deployed yet"); summary.iam = { ran: false }; return; }
-  const cases = simulationCases(outputs, stackId);
+/** The trust boundary the checks rely on: the lookup role reads and can't write, the deploy role can't act directly. */
+export function safeguardCases(fnArn, stackId) {
+  const a = TARGET.account, region = TARGET.region;
+  const lookup = `arn:aws:iam::${a}:role/${TARGET.lookupRole}`, deploy = `arn:aws:iam::${a}:role/${TARGET.deployRole}`;
+  const flag = `arn:aws:ssm:${region}:${a}:parameter${TARGET.configPath}/PublishingCatalog/Enabled`;
+  const data = `arn:aws:s3:::${TARGET.dataBucket}/worlds/probe`;
+  const allow = (roleArn, role, action, resource) => ({ roleArn, role, action, resource, expect: "allowed" });
+  const deny = (roleArn, role, action, resource) => ({ roleArn, role, action, resource, expect: "denied" });
+  return [
+    // Every read the checks make.
+    allow(lookup, "lookup", "cloudformation:DescribeStacks", stackId), allow(lookup, "lookup", "cloudformation:DescribeStackResources", stackId),
+    allow(lookup, "lookup", "lambda:GetFunctionConfiguration", fnArn), allow(lookup, "lookup", "lambda:GetFunctionConcurrency", fnArn),
+    allow(lookup, "lookup", "ssm:GetParametersByPath", `arn:aws:ssm:${region}:${a}:parameter${TARGET.configPath}`),
+    allow(lookup, "lookup", "iam:SimulatePrincipalPolicy", lookup),
+    // No write, decrypt or role change.
+    deny(lookup, "lookup", "cloudformation:UpdateStack", stackId), deny(lookup, "lookup", "cloudformation:DeleteStack", stackId),
+    deny(lookup, "lookup", "lambda:UpdateFunctionConfiguration", fnArn), deny(lookup, "lookup", "lambda:PutFunctionConcurrency", fnArn),
+    deny(lookup, "lookup", "ssm:PutParameter", flag), deny(lookup, "lookup", "s3:PutObject", data), deny(lookup, "lookup", "s3:DeleteObject", data),
+    deny(lookup, "lookup", "kms:Decrypt", `arn:aws:kms:${region}:${a}:key/probe`), deny(lookup, "lookup", "iam:PutRolePolicy", deploy),
+    deny(lookup, "lookup", "sts:AssumeRole", deploy),
+    // The deploy role only reaches the CDK roles; it can't write anything itself.
+    allow(deploy, "deploy", "sts:AssumeRole", lookup),
+    deny(deploy, "deploy", "s3:PutObject", data), deny(deploy, "deploy", "ssm:PutParameter", flag), deny(deploy, "deploy", "lambda:UpdateFunctionConfiguration", fnArn),
+    deny(deploy, "deploy", "iam:CreateRole", `arn:aws:iam::${a}:role/probe`),
+  ];
+}
+
+/** Simulates each case; a simulation that can't be made counts as wrong (fail closed). */
+function simulate(cases) {
   const wrong = [];
   for (const c of cases) {
     const input = { PolicySourceArn: c.roleArn, ActionNames: [c.action], ResourceArns: [c.resource] };
@@ -182,17 +221,40 @@ function iam(summary, failures, outputs, stackId) {
     const got = decision === "allowed" ? "allowed" : /Deny$/.test(decision) ? "denied" : decision;
     if (got !== c.expect) wrong.push(`${c.role} ${c.action} on ${c.resource.replace(/^arn:aws:[a-z0-9]+:[a-z0-9-]*:\d*:/, "")}${c.prefix ? ` (${c.prefix})` : ""}: ${got}, expected ${c.expect}`);
   }
+  return wrong;
+}
+
+function safeguards(summary, failures, fnArn, stackId) {
+  if (!fnArn) { failures.push("safeguards: the API function is unknown, so they can't be checked"); summary.safeguards = { ran: false }; return; }
+  const cases = safeguardCases(fnArn, stackId);
+  const wrong = simulate(cases);
+  summary.safeguards = { ran: true, cases: cases.length, wrong };
+  failures.push(...wrong.map((w) => `safeguards: ${w}`));
+}
+
+function iam(summary, failures, outputs, stackId) {
+  if (!outputs.CutoverOperatorRoleArn || !outputs.CuratedReleaseRoleArn) { failures.push("iam: the operator and release roles are not deployed yet"); summary.iam = { ran: false }; return; }
+  const cases = simulationCases(outputs, stackId);
+  const wrong = simulate(cases);
   summary.iam = { ran: true, cases: cases.length, allowedExpected: cases.filter((c) => c.expect === "allowed").length, deniedExpected: cases.filter((c) => c.expect === "denied").length, wrong };
   failures.push(...wrong.map((w) => `iam: ${w}`));
 }
 
 export async function run(check) {
   const summary = { check, target: { account: TARGET.account, region: TARGET.region, stack: TARGET.stack } }, failures = [];
+  // A postflight after a deploy step that didn't succeed is a state report, never a success (#153 8150747671).
+  const deployOutcome = process.env.KS_VERIFY_DEPLOY_OUTCOME;
+  if (deployOutcome !== undefined) {
+    summary.deployOutcome = deployOutcome || "unknown";
+    if (deployOutcome !== "success") failures.push(`the deploy step's outcome is ${summary.deployOutcome}: this is a state report after a failed or partial deploy, not a success`);
+  }
   identity(summary, failures);
-  if (summary.caller?.account === TARGET.account) {
+  if (summary.caller?.account === TARGET.account && summary.caller.role === TARGET.lookupRole) {
     const s = stack(summary, failures);
     if (s) {
-      if (["baseline", "flags-outputs", "preflight", "postflight"].includes(check)) { lambdaFlags(summary, failures, s.outputs); parameters(summary, failures); }
+      let fnArn = null;
+      if (["baseline", "flags-outputs", "preflight", "postflight"].includes(check)) { fnArn = lambdaFlags(summary, failures, s.outputs); parameters(summary, failures); }
+      if (["preflight", "postflight"].includes(check)) safeguards(summary, failures, fnArn, s.id);
       if (["baseline", "preflight", "postflight"].includes(check)) await smoke(summary, failures);
       if (["flags-outputs", "postflight"].includes(check)) outputsCheck(summary, failures, s.outputs);
       if (["iam", "postflight"].includes(check)) iam(summary, failures, s.outputs, s.id);
@@ -204,7 +266,8 @@ export async function run(check) {
 }
 
 function markdown(s) {
-  const lines = [`### Dev verification: ${s.check}: ${s.result}`, "", "```json", JSON.stringify(s, null, 2), "```"];
+  const deploy = s.deployOutcome === undefined ? "" : ` (deploy step: ${s.deployOutcome})`;
+  const lines = [`### Dev verification: ${s.check}: ${s.result}${deploy}`, "", "```json", JSON.stringify(s, null, 2), "```"];
   return lines.join("\n") + "\n";
 }
 

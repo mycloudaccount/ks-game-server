@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { simulationCases, TARGET, STAGE1_OUTPUTS } from "./dev-verify.mjs";
+import { safeguardCases, simulationCases, TARGET, STAGE1_OUTPUTS } from "./dev-verify.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, "dev-verify.mjs"), shim = join(here, "dev-verify-shim.mjs");
@@ -22,18 +22,20 @@ const stage1 = {
   CutoverOperatorRoleArn: `arn:aws:iam::${TARGET.account}:role/operator`, CuratedReleaseRoleArn: `arn:aws:iam::${TARGET.account}:role/release`,
   FunctionName: "api-fn", WorkerQueueUrl: `https://sqs.us-east-1.amazonaws.com/${TARGET.account}/worker-q`, MediaBucketName: "media-b",
 };
-const fixture = ({ account = TARGET.account, outputs = { WebBucketName: "web", DistributionId: "D1" }, env = {}, params = [], deny = [], flip } = {}) => {
+const fnArn = `arn:aws:lambda:us-east-1:${TARGET.account}:function:api-fn`;
+const fixture = ({ account = TARGET.account, role = TARGET.lookupRole, outputs = { WebBucketName: "web", DistributionId: "D1" }, env = {}, params = [], deny = [], flip, fn = {} } = {}) => {
   const simulate = {};
+  for (const c of safeguardCases(fnArn, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
   if (outputs.CutoverOperatorRoleArn) for (const c of simulationCases(outputs, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
   if (flip) simulate[flip] = simulate[flip] === "allowed" ? "explicitDeny" : "allowed";
   return {
     deny, simulate,
     answers: {
-      "sts get-caller-identity": { Account: account, Arn: `arn:aws:sts::${account}:assumed-role/cdk-hnb659fds-lookup-role-${account}-us-east-1/GitHubActions`, UserId: "AROA:x" },
+      "sts get-caller-identity": { Account: account, Arn: `arn:aws:sts::${account}:assumed-role/${role}/GitHubActions`, UserId: "AROA:x" },
       "cloudformation describe-stacks": { Stacks: [{ StackName: TARGET.stack, StackId: stackId, StackStatus: "UPDATE_COMPLETE", LastUpdatedTime: "2026-12-23T16:00:00Z", Outputs: Object.entries(outputs).map(([OutputKey, OutputValue]) => ({ OutputKey, OutputValue })) }] },
       "cloudformation describe-stack-resources": { StackResources: [{ LogicalResourceId: "Api1A2B3C4D", ResourceType: "AWS::Lambda::Function", PhysicalResourceId: "api-fn" }] },
       "lambda get-function-configuration": { State: "Active", LastUpdateStatus: "Successful", LastModified: "2026-12-23T16:00:00Z", CodeSha256: "abc=", Runtime: "dotnet10", Architectures: ["arm64"],
-        Environment: { Variables: { Cognito__ClientSecret: SECRET, Identity__Mode: "Cognito", ...env } } },
+        Environment: { Variables: { Cognito__ClientSecret: SECRET, Identity__Mode: "Cognito", ...env } }, ...fn },
       "lambda get-function-concurrency": {},
       "ssm get-parameters-by-path": { Parameters: params.map(([n, v, Type = "String"]) => ({ Name: `${TARGET.configPath}/${n}`, Value: v, Type })) },
     },
@@ -50,12 +52,12 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const siteBase = `http://127.0.0.1:${server.address().port}`;
 
 let n = 0;
-async function verify(checkName, fx) {
+async function verify(checkName, fx, extraEnv = {}) {
   const fxPath = join(dir, `fx-${++n}.json`), log = join(dir, `log-${n}.txt`);
   writeFileSync(fxPath, JSON.stringify(fx)); writeFileSync(log, "");
   // Asynchronous, so the local site keeps answering while the check runs.
   const r = await new Promise((resolve) => {
-    const p = spawn(process.execPath, [script, checkName], { env: { ...process.env, KS_VERIFY_AWS_SHIM: shim, KS_VERIFY_FIXTURE: fxPath, KS_VERIFY_LOG: log, KS_VERIFY_SITE: siteBase, GITHUB_STEP_SUMMARY: "" } });
+    const p = spawn(process.execPath, [script, checkName], { env: { ...process.env, KS_VERIFY_AWS_SHIM: shim, KS_VERIFY_FIXTURE: fxPath, KS_VERIFY_LOG: log, KS_VERIFY_SITE: siteBase, GITHUB_STEP_SUMMARY: "", ...extraEnv } });
     let out = "", err = ""; p.stdout.on("data", (d) => (out += d)); p.stderr.on("data", (d) => (err += d));
     p.on("close", (code) => resolve({ code, out, err }));
   });
@@ -135,13 +137,51 @@ r = await verify("baseline", fixture({ deny: ["lambda get-function-configuration
 allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.failures.includes("API function configuration: AccessDenied") && !r.out.includes("111111111111"), "a denied read fails with its error code only (the message, with its ARNs, is dropped)");
 
-// 7. Usage: only the allowlisted check names, nothing else.
+// 7. Identity and safeguards (#153 8150747671): only the lookup role, its boundary and the deploy role's simulated
+// before anything else is judged, and any check that can't be made fails closed.
+r = await verify("preflight", fixture({ role: TARGET.deployRole }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.calls.length === 1 && r.summary.failures[0].includes(`not the read-only ${TARGET.lookupRole}`), "a session as the deploy role (or anything but the lookup role) fails before any stack call");
+r = await verify("preflight", fixture());
+allCalls.push(...r.calls);
+const guards = safeguardCases(fnArn, stackId);
+check(r.code === 0 && r.summary.safeguards.ran && r.summary.safeguards.cases === guards.length && r.summary.safeguards.wrong.length === 0,
+  `preflight simulates ${guards.length} safeguards: the lookup role allowed its ${guards.filter((g) => g.role === "lookup" && g.expect === "allowed").length} reads and denied ${guards.filter((g) => g.role === "lookup" && g.expect === "denied").length} writes, decrypt and role changes; the deploy role allowed only to reach the lookup role`);
+const writable = guards.find((g) => g.role === "lookup" && g.action === "ssm:PutParameter");
+r = await verify("preflight", fixture({ flip: `${writable.roleArn} ${writable.action} ${writable.resource}` }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.safeguards.wrong.length === 1 && r.summary.safeguards.wrong[0].includes("lookup ssm:PutParameter"), "a lookup role that could write a flag fails the preflight, named");
+r = await verify("preflight", fixture({ deny: ["iam simulate-principal-policy"] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.safeguards.wrong.length === guards.length && r.summary.safeguards.wrong.every((w) => w.includes("error AccessDenied")), "safeguards that can't be simulated (no iam:SimulatePrincipalPolicy) fail the preflight closed");
+r = await verify("preflight", fixture({ deny: ["lambda get-function-concurrency"] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("API function concurrency: AccessDenied"), "an unreadable reserved concurrency fails the preflight");
+r = await verify("preflight", fixture({ fn: { Environment: { Error: { ErrorCode: "KMSAccessDeniedException", Message: SECRET } } } }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("API function environment unreadable: KMSAccessDeniedException") && !r.out.includes(SECRET), "an environment the role can't decrypt fails closed (never read as no flags), its message dropped");
+r = await verify("preflight", fixture({ fn: { LastUpdateStatus: "InProgress" } }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.includes("Active/InProgress")), "a function mid-update fails the preflight");
+
+// 8. After a deploy step that didn't succeed, the postflight is a report, never a pass.
+for (const outcome of ["failure", "cancelled", "skipped", ""]) {
+  r = await verify("postflight", fixture({ outputs: stage1 }), { KS_VERIFY_DEPLOY_OUTCOME: outcome });
+  allCalls.push(...r.calls);
+  check(r.code === 1 && r.summary.deployOutcome === (outcome || "unknown") && r.summary.failures[0].includes("not a success") && r.summary.iam.ran && r.summary.stage1Outputs,
+    `postflight after a deploy step "${outcome || "(empty)"}" still reports the full state but fails as a report`);
+}
+r = await verify("postflight", fixture({ outputs: stage1 }), { KS_VERIFY_DEPLOY_OUTCOME: "success" });
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.deployOutcome === "success", "postflight after a successful deploy step passes");
+
+// 9. Usage: only the allowlisted check names, nothing else.
 for (const bad of [["deploy"], ["baseline", "--stack-name", "KingdomStackApiProd"], []]) {
   const u = spawnSync(process.execPath, [script, ...bad], { env: { ...process.env, KS_VERIFY_AWS_SHIM: shim }, encoding: "utf8" });
   check(u.status === 2 && u.stdout === "", `usage refused (${JSON.stringify(bad)}): exit 2, no call`);
 }
 
-// 8. Every call any check made was a read on the fixed target.
+// 10. Every call any check made was a read on the fixed target.
 const ops = [...new Set(allCalls.map((a) => `${a[0]} ${a[1]}`))].sort();
 check(ops.every((o) => READ_ONLY.test(o)) && fixedTarget(allCalls), `every AWS call is read-only on the fixed target (${allCalls.length} calls: ${ops.join(", ")})`);
 server.close();

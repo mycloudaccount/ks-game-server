@@ -34,7 +34,7 @@ const fixture = ({ account = TARGET.account, role = TARGET.lookupRole, outputs =
     answers: {
       "sts get-caller-identity": { Account: account, Arn: `arn:aws:sts::${account}:assumed-role/${role}/GitHubActions`, UserId: "AROA:x" },
       "cloudformation describe-stacks": { Stacks: [{ StackName: TARGET.stack, StackId: stackId, StackStatus: "UPDATE_COMPLETE", LastUpdatedTime: "2026-12-23T16:00:00Z", Outputs: Object.entries(outputs).map(([OutputKey, OutputValue]) => ({ OutputKey, OutputValue })) }] },
-      "cloudformation describe-stack-resources": { StackResources: [{ LogicalResourceId: "Api1A2B3C4D", ResourceType: "AWS::Lambda::Function", PhysicalResourceId: "api-fn", LastUpdatedTimestamp: resourceUpdated }] },
+      "cloudformation describe-stack-resources": { StackResources: [{ LogicalResourceId: "Api1A2B3C4D", ResourceType: "AWS::Lambda::Function", PhysicalResourceId: "api-fn", Timestamp: resourceUpdated }] },
       ...(template === undefined ? {} : { "cloudformation get-template": { TemplateBody: template } }),
       "lambda get-function-configuration": { State: "Active", LastUpdateStatus: "Successful", LastModified: "2026-12-23T16:00:00.000+0000", CodeSha256: "abc=", Runtime: "dotnet10", Architectures: ["arm64"],
         Environment: { Variables: { Cognito__ClientSecret: SECRET, Identity__Mode: "Cognito", ...env } }, ...fn },
@@ -193,6 +193,17 @@ check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("safe hold: th
 r = await verify("preflight", fixture({ fn: { ...encrypted, LastModified: "2026-12-23T16:01:30.471+0000" }, template: tpl({}), resourceUpdated: "2026-12-23T16:01:30.471000+00:00" }));
 allCalls.push(...r.calls);
 check(r.code === 0, "equal times at CloudFormation's microsecond precision (truncated to milliseconds) are accepted");
+// Lambda's whole-second LastModified (seen live: "â€¦:34.000+0000") counts as the end of its second.
+r = await verify("preflight", fixture({ fn: { ...encrypted, LastModified: "2026-12-23T16:01:30.000+0000" }, template: tpl({}), resourceUpdated: "2026-12-23T16:01:30.500000+00:00" }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("safe hold")), "a whole-second LastModified in the same second as CloudFormation's completion is a safe hold (its precision can't hide a later change)");
+r = await verify("preflight", fixture({ fn: { ...encrypted, LastModified: "2026-12-23T16:01:30.000+0000" }, template: tpl({}), resourceUpdated: "2026-12-23T16:01:31.000000+00:00" }));
+allCalls.push(...r.calls);
+check(r.code === 0, "a whole-second LastModified in an earlier second than CloudFormation's completion is accepted");
+// The resource's time is DescribeStackResources' Timestamp; without it the check holds (stage 1 run 52345173767).
+r = await verify("preflight", fixture({ fn: encrypted, template: tpl({}), resourceUpdated: null }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("the function's or its resource's update time can't be read, so its environment can't be confirmed"), "a resource without a Timestamp holds (fails closed)");
 r = await verify("preflight", fixture({ fn: { ...encrypted, LastModified: "2026-12-23T16:01:30.472+0000" }, template: tpl({}), resourceUpdated: "2026-12-23T16:01:30.471999+00:00" }));
 allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("safe hold")), "a function modified after CloudFormation's completion within the same second is a safe hold");

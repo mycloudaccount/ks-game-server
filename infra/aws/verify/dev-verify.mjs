@@ -105,7 +105,12 @@ function templateEnvironment(name, lastModified, failures) {
   if (!res.ok) { failures.push(`stack resources: ${res.error}`); return null; }
   const api = res.value.StackResources.filter((x) => x.ResourceType === "AWS::Lambda::Function" && x.PhysicalResourceId === name);
   if (api.length !== 1) { failures.push("the API function isn't exactly one resource of the stack, so its deployed environment can't be confirmed"); return null; }
-  const deployed = time(api[0].LastUpdatedTimestamp), modified = time(lastModified);
+  // DescribeStackResources gives each resource's status time as Timestamp (LastUpdatedTimestamp is only on the
+  // singular DescribeStackResource; stage 1 run 52345173767 read it as missing and held). Lambda's LastModified has been
+  // seen with whole seconds only (".000"): it is then taken as the end of that second, so the precision can't hide a
+  // change made within the same second after CloudFormation's completion.
+  const deployed = time(api[0].Timestamp), reported = time(lastModified);
+  const modified = /\.000([+-]|Z|$)/.test(String(lastModified ?? "")) ? reported + 999 : reported;
   if (!Number.isFinite(deployed) || !Number.isFinite(modified)) { failures.push("the function's or its resource's update time can't be read, so its environment can't be confirmed"); return null; }
   // CloudFormation's update call sets LastModified before the resource completes, so a deployed function's is earlier.
   if (!(modified <= deployed)) { failures.push("safe hold: the API function's LastModified is later than CloudFormation's completion of its last update (a possible out-of-band change), so its live environment can't be confirmed from the template"); return null; }

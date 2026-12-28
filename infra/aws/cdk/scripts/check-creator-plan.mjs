@@ -181,4 +181,39 @@ check(policy.PolicyDocument.Statement.some((s) => s.Effect === "Deny" && actions
 check(!allowed.some((s) => resourcesOf(s).some((r) => r.includes(bucketId))), "the cutover operator has no access to the media bucket (the release is the release role's)");
 const alarms = byType("AWS::CloudWatch::Alarm").map(([, r]) => r.Properties);
 check(alarms.some((a) => a.MetricName === "ApproximateNumberOfMessagesVisible") && alarms.some((a) => a.MetricName === "ApproximateAgeOfOldestMessage"), "alarms on dead letters and on a backlog older than 5 minutes");
+// #155 stage 2 (#153 8160452763): the workflow's GitHub Actions identities. Each is trusted only by GitHub OIDC for
+// exactly one environment of this repository; the human MFA roles keep their trust (checked above).
+const roleOf = (prefix) => resources.find(([id, r]) => id.startsWith(prefix) && r.Type === "AWS::IAM::Role")?.[1];
+for (const [prefix, environment, name] of [["Stage2CiPlanRole", "dev-stage2-plan", "KingdomStackApiDev-Stage2Plan"], ["Stage2CiReleaseRole", "dev-stage2-release", "KingdomStackApiDev-Stage2Release"]]) {
+  const t = roleOf(prefix)?.Properties.AssumeRolePolicyDocument.Statement;
+  const eq = t?.[0]?.Condition?.StringEquals ?? {};
+  check(t && t.length === 1 && t[0].Action === "sts:AssumeRoleWithWebIdentity" && t[0].Effect === "Allow"
+    && json(t[0].Principal) === json({ Federated: "arn:aws:iam::897154406373:oidc-provider/token.actions.githubusercontent.com" })
+    && json(Object.keys(t[0].Condition)) === json(["StringEquals"]) && eq["token.actions.githubusercontent.com:aud"] === "sts.amazonaws.com"
+    && eq["token.actions.githubusercontent.com:sub"] === `repo:mycloudaccount/ks-game-server:environment:${environment}` && roleOf(prefix).Properties.MaxSessionDuration === 3600 && roleOf(prefix).Properties.RoleName === name,
+    `${prefix} (${name}) is assumable only through the account's GitHub OIDC provider by exactly repo:mycloudaccount/ks-game-server:environment:${environment} (no wildcard), for at most an hour`);
+}
+check(["CutoverOpsOperatorRole", "CreatorMediaCuratedReleaseRole"].every((p) => json(roleOf(p)?.Properties.AssumeRolePolicyDocument).includes("aws:MultiFactorAuthPresent")
+  && !json(roleOf(p)?.Properties.AssumeRolePolicyDocument).includes("oidc-provider")), "the human operator and release roles keep their MFA-only trust and trust no workflow");
+const plan = statementsOf("Stage2CiPlanRoleDefaultPolicy");
+const planAllowed = plan.filter((s) => s.Effect === "Allow");
+const READS = /^(s3:(GetObject|ListBucket)|dynamodb:GetItem|lambda:GetFunctionConcurrency|ssm:GetParameter|sqs:GetQueueAttributes|cloudformation:DescribeStacks)$/;
+check(planAllowed.length > 0 && planAllowed.flatMap(actionsOf).every((a) => READS.test(a)) && planAllowed.every((s) => resourcesOf(s).every((r) => r !== '"*"')),
+  "the plan role may only read (object gets and prefix-scoped lists, one catalog item, the fence's value, flags, queue depth, stack outputs), each on exact resources");
+check(planAllowed.filter((s) => actionsOf(s).includes("s3:ListBucket")).every((s) => json(s.Condition ?? {}).includes("s3:prefix")), "every list the plan role makes is prefix-scoped (no unconditioned s3:ListBucket)");
+const planDenied = plan.filter((s) => s.Effect === "Deny" && json(s.Resource) === '"*"').flatMap(actionsOf);
+check(["s3:PutObject", "s3:DeleteObject", "dynamodb:PutItem", "dynamodb:DeleteItem", "ssm:PutParameter", "lambda:PutFunctionConcurrency", "lambda:UpdateFunctionConfiguration", "sts:AssumeRole"].every((a) => planDenied.includes(a)),
+  "the plan role is explicitly denied every write, delete, fence change and role chaining");
+check(planAllowed.filter((s) => resourcesOf(s).some((r) => r.includes(bucketId))).every((s) => resourcesOf(s).every((r) => r.includes(bucketId)) && json(s).includes("curated/v1/")),
+  "in the media bucket the plan role reads only curated/v1/ (never image-library/, quarantine/ or jobs/)");
+const rel = statementsOf("Stage2CiReleaseRoleDefaultPolicy");
+const relAllowed = rel.filter((s) => s.Effect === "Allow");
+check(relAllowed.length === 3
+  && relAllowed.some((s) => json(actionsOf(s).sort()) === json(["s3:GetObject", "s3:PutObject"]) && resourcesOf(s).length === 1 && resourcesOf(s)[0].includes(bucketId) && resourcesOf(s)[0].includes("curated/v1/*"))
+  && relAllowed.some((s) => json(actionsOf(s)) === json(["s3:ListBucket"]) && json(s.Condition).includes("curated/v1/*"))
+  && relAllowed.some((s) => json(actionsOf(s)) === json(["cloudformation:DescribeStacks"])),
+  "the release role may only read and create under curated/v1/ in the media bucket (plus the stack's outputs)");
+check(rel.some((s) => s.Effect === "Deny" && ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutBucketPolicy"].every((a) => actionsOf(s).includes(a))),
+  "the release role is denied every delete and bucket policy change; the bucket still refuses a curated/ PUT without If-None-Match (checked above)");
+check(!json([plan, rel]).includes("prod"), "nothing in the stage 2 roles names prod");
 console.log(`PLAN CHECKS PASS (${passed})`);

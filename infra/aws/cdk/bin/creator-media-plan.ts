@@ -37,6 +37,7 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   },
   publishingCatalog: true,
   cutoverOps: true,
+  stage2Ci: true,
 });
 app.synth();
 console.log(`plan written to ${outdir}`);

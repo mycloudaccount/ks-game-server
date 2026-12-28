@@ -137,6 +137,48 @@ check(ssmGrant && resourcesOf(ssmGrant).length === 1 && json(ssmGrant.Resource).
 check(allowed.filter((s) => actionsOf(s).includes("s3:PutObject")).every((s) => resourcesOf(s).every((r) => r.includes("cutover/*") || r.includes("private/revisions/*"))),
   "the operator writes only its backups and journal (cutover/*) and catalog bodies (private/revisions/*); the legacy data is read only");
 check(!json(operator).includes("prod"), "nothing in the operator role names prod");
+// Every AWS call the runner's adapters make (CutoverAws.cs), on the resource it makes it on, is allowed by the
+// operator role and not denied. GetCallerIdentity needs no permission. HeadObject is s3:GetObject; TransactWriteItems
+// needs PutItem and ConditionCheckItem per item, TransactGetItems GetItem.
+const idOf = (prefix, type) => resources.find(([id, r]) => id.startsWith(prefix) && r.Type === type)?.[0];
+const dataBucketName = "kingdom-stack-dev-897154406373";
+const chunksId = idOf("Chunks", "AWS::S3::Bucket"), apiId = resources.find(([id, r]) => /^Api[0-9A-F]{8}$/.test(id) && r.Type === "AWS::Lambda::Function")[0];
+const required = [
+  ["cloudformation:DescribeStacks", ["AWS::StackId"]],
+  ["s3:ListBucket", [dataBucketName], "user-games/games/users/"], ["s3:ListBucket", [dataBucketName], "game-assets/stacks/users/"],
+  ["s3:ListBucket", [dataBucketName], "game-assets/characters/users/"], ["s3:ListBucket", [dataBucketName], "game-assets/particle-effects/users/"],
+  ["s3:ListBucket", [dataBucketName], "user-preferences/preferences/users/"], ["s3:ListBucket", [dataBucketName], "worlds/"],
+  ["s3:GetObject", [dataBucketName, "user-games/games/users/*"]], ["s3:GetObject", [dataBucketName, "game-assets/stacks/users/*"]],
+  ["s3:GetObject", [dataBucketName, "game-assets/characters/users/*"]], ["s3:GetObject", [dataBucketName, "game-assets/particle-effects/users/*"]],
+  ["s3:GetObject", [dataBucketName, "user-preferences/preferences/users/*"]], ["s3:GetObject", [dataBucketName, "worlds/*"]],
+  ["s3:ListBucket", [chunksId], "chunks/"], ["s3:GetObject", [chunksId, "chunks/*"]],
+  ["dynamodb:GetItem", [tableId]], ["dynamodb:Query", [tableId]], ["dynamodb:Scan", [tableId]], ["dynamodb:PutItem", [tableId]], ["dynamodb:ConditionCheckItem", [tableId]],
+  ["s3:GetObject", [bodiesId, "private/revisions/*"]], ["s3:PutObject", [bodiesId, "private/revisions/*"]],
+  ["s3:ListBucket", [backupId], "cutover/"], ["s3:GetObject", [backupId, "cutover/*"]], ["s3:PutObject", [backupId, "cutover/*"]],
+  ...["GetFunctionConcurrency", "PutFunctionConcurrency", "DeleteFunctionConcurrency", "GetFunctionConfiguration", "UpdateFunctionConfiguration"].map((a) => [`lambda:${a}`, [apiId]]),
+  ["ssm:GetParameter", ["/kingdom-stack/dev/config/PublishingCatalog/Enabled"]], ["ssm:PutParameter", ["/kingdom-stack/dev/config/PublishingCatalog/Enabled"]],
+  ["ssm:GetParameter", ["/kingdom-stack/dev/config/CuratedMedia/Enabled"]], ["ssm:GetParameter", ["/kingdom-stack/dev/config/CreatorLibrary/Enabled"]],
+  ["sqs:GetQueueAttributes", [queueId]],
+];
+const covers = (s, action, parts, prefix) => actionsOf(s).includes(action) && resourcesOf(s).some((r) => parts.every((p) => r.includes(p)))
+  && (prefix === undefined || json(s.Condition ?? {}).includes(`${prefix}*`));
+const missing = required.filter(([action, parts, prefix]) => !allowed.some((s) => covers(s, action, parts, prefix)));
+const denied = required.filter(([action]) => operator.some((s) => s.Effect === "Deny" && actionsOf(s).includes(action)));
+check(missing.length === 0 && denied.length === 0, `the operator role allows every one of the runner's ${required.length} calls on its exact resource and denies none (missing: ${json(missing)}, denied: ${json(denied)})`);
+// The curated release: a separate role that may only read and create under the pinned prefix.
+const releaseRole = resources.find(([id, r]) => id.startsWith("CreatorMediaCuratedReleaseRole") && r.Type === "AWS::IAM::Role")?.[1];
+const release = statementsOf("CreatorMediaCuratedReleaseRoleDefaultPolicy");
+check(releaseRole && json(releaseRole.Properties.AssumeRolePolicyDocument).includes("aws:MultiFactorAuthPresent") && releaseRole.Properties.MaxSessionDuration === 3600 && outputs.CuratedReleaseRoleArn,
+  "the curated release has its own role: MFA-only, one hour, output as CuratedReleaseRoleArn");
+const releaseAllowed = release.filter((s) => s.Effect === "Allow");
+check(releaseAllowed.length === 2 && releaseAllowed.every((s) => resourcesOf(s).every((r) => r.includes(bucketId)))
+  && releaseAllowed.some((s) => json(actionsOf(s).sort()) === json(["s3:GetObject", "s3:PutObject"]) && resourcesOf(s).every((r) => r.includes("curated/v1/*")))
+  && releaseAllowed.some((s) => json(actionsOf(s)) === json(["s3:ListBucket"]) && json(s.Condition).includes("curated/v1/*"))
+  && release.some((s) => s.Effect === "Deny" && actionsOf(s).includes("s3:DeleteObject")),
+  "it may only list, read and create under curated/v1/ in the media bucket, and is denied every delete");
+check(policy.PolicyDocument.Statement.some((s) => s.Effect === "Deny" && actionsOf(s).includes("s3:PutObject") && json(s.Resource).includes("curated/*") && s.Condition?.Null?.["s3:if-none-match"] === "true"),
+  "the media bucket refuses any curated/ write that isn't create-only (no If-None-Match: *)");
+check(!allowed.some((s) => resourcesOf(s).some((r) => r.includes(bucketId))), "the cutover operator has no access to the media bucket (the release is the release role's)");
 const alarms = byType("AWS::CloudWatch::Alarm").map(([, r]) => r.Properties);
 check(alarms.some((a) => a.MetricName === "ApproximateNumberOfMessagesVisible") && alarms.some((a) => a.MetricName === "ApproximateAgeOfOldestMessage"), "alarms on dead letters and on a backlog older than 5 minutes");
 console.log(`PLAN CHECKS PASS (${passed})`);

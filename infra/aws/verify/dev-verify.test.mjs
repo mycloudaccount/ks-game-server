@@ -222,6 +222,21 @@ r = await verify("preflight", fixture({ fn: { LastUpdateStatus: "InProgress" } }
 allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.failures.some((f) => f.includes("Active/InProgress")), "a function mid-update fails the preflight");
 
+// Explicitly false means the literal "false" (#153 8156170229): a malformed value is never judged off.
+for (const bad of ["False", "FALSE", "0", "", "no", " false"]) {
+  r = await verify("postflight", fixture({ outputs: stage1, env: { ...OFF, CreatorLibrary__Enabled: bad } }));
+  allCalls.push(...r.calls);
+  check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("function environment CreatorLibrary__Enabled is neither")), `postflight fails a live flag set to ${JSON.stringify(bad)} (not the literal "false")`);
+}
+r = await verify("postflight", fixture({ outputs: stage1, fn: encrypted, template: tpl({ ...OFF, CuratedMedia__Enabled: "0" }) }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("template environment CuratedMedia__Enabled is neither")), 'postflight fails a deployed-template flag that isn\'t the literal "false"');
+r = await verify("preflight", fixture({ params: [["PublishingCatalog/Enabled", "yes"]] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("parameter PublishingCatalog/Enabled is neither")), "a malformed SSM flag override fails closed");
+r = await verify("preflight", fixture({ env: { Other__Enabled: "maybe" } }));
+allCalls.push(...r.calls);
+check(r.code === 0, "an unrelated *Enabled value is still reported, not judged");
 // 8. After a deploy step that didn't succeed, the postflight is a report, never a pass.
 for (const outcome of ["failure", "cancelled", "skipped", ""]) {
   r = await verify("postflight", fixture({ outputs: stage1 }), { KS_VERIFY_DEPLOY_OUTCOME: outcome });

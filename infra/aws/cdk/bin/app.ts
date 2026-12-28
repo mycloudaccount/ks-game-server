@@ -28,6 +28,16 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   // The SiteUrl output from the first deploy.
   publicOrigin: "https://dn2b9xiqserj6.cloudfront.net",
   tags: { app: "kingdom-stack", env: "dev" },
+  // #155 (dev only, reviewed rollout stage 1): the media bucket, worker queue and DLQ, worker and sweep, catalog table
+  // and private bodies, and the /assets/{version}/* behavior. Every API flag stays false here; activation is SSM.
+  creatorMedia: {
+    workerCodePath: path.join(repoRoot, "artifacts", "lambda-creator-worker"),
+    studioOrigins: ["https://dn2b9xiqserj6.cloudfront.net"],
+    curated: { prefix: "curated/v1/", catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f" },
+  },
+  publishingCatalog: true,
+  // The cutover's backup bucket and its MFA-only operator role, bound to this stack's resources (#71 review).
+  cutoverOps: true,
 });
 
 new KingdomStackApiStack(app, "KingdomStackApiProd", {

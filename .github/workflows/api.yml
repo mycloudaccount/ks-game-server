@@ -44,6 +44,11 @@ jobs:
         shell: pwsh
         run: ./infra/aws/publish-api.ps1
 
+      # #155: the creator media worker (dev stack only uses it; both stacks synthesize from bin/app.ts, so it is built
+      # on every run). Its own package: the API package never carries Skia.
+      - name: Publish the creator media worker (linux-arm64)
+        run: dotnet publish KingdomStackServer.CreatorWorker -c Release -r linux-arm64 --self-contained false -o artifacts/lambda-creator-worker
+
       - name: Install CDK dependencies
         working-directory: infra/aws/cdk
         run: npm ci
@@ -54,11 +59,27 @@ jobs:
           npx tsc -p .
           npx cdk synth --quiet
 
+      # #155 gates: the dev plan's reviewed properties, and the prod stack byte-identical to main's.
+      - name: Check the creator media plan and that prod is unchanged
+        working-directory: infra/aws/cdk
+        run: |
+          npx tsx bin/creator-media-plan.ts
+          node scripts/check-creator-plan.mjs
+          git fetch --no-tags --depth=1 origin main
+          npx tsx scripts/check-prod-unchanged.ts FETCH_HEAD
+
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:
           name: lambda-api
           path: artifacts/lambda-api
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: lambda-creator-worker
+          path: artifacts/lambda-creator-worker
           retention-days: 7
 
   deploy:
@@ -78,6 +99,11 @@ jobs:
         with:
           name: lambda-api
           path: artifacts/lambda-api
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lambda-creator-worker
+          path: artifacts/lambda-creator-worker
 
       - uses: actions/setup-node@v4
         with:

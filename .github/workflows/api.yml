@@ -138,6 +138,7 @@ jobs:
           role-chaining: true
           role-skip-session-tagging: true
       - name: Dev preflight (read-only; stops the deploy on any failure)
+        id: preflight
         if: github.ref_name == 'dev'
         run: node infra/aws/verify/dev-verify.mjs preflight
       - uses: aws-actions/configure-aws-credentials@v4
@@ -150,19 +151,35 @@ jobs:
         run: npm ci
 
       - name: Deploy ${{ env.STACK }}
+        id: deploy
         working-directory: infra/aws/cdk
         run: npx cdk deploy "$STACK" --require-approval never
-      # Runs after a failed or partial deploy too, so the state is always reported (#153 8140715504 b).
+      # The postflight runs whenever the preflight passed, including after a failed, partial or cancelled deploy, so
+      # the state is always reported (#153 8140715504 b). It gets a fresh deploy-role session and the lookup role
+      # chained from it, and runs only if both were obtained (never with a missing or other identity; the script also
+      # refuses any session but the lookup role). It is passed the deploy step's outcome, and anything but "success"
+      # fails it as a report, never a pass (#153 8150747671). If the preflight failed, nothing was deployed and the
+      # preflight's own report stands.
+      - name: Deploy role session for the dev postflight
+        id: post-session
+        if: always() && github.ref_name == 'dev' && steps.preflight.outcome == 'success'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
       - name: Chain to the CDK lookup role for the postflight (read-only)
-        if: always() && github.ref_name == 'dev'
+        id: post-chain
+        if: always() && github.ref_name == 'dev' && steps.post-session.outcome == 'success'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::897154406373:role/cdk-hnb659fds-lookup-role-897154406373-us-east-1
           aws-region: us-east-1
           role-chaining: true
           role-skip-session-tagging: true
-      - name: Dev postflight (read-only)
-        if: always() && github.ref_name == 'dev'
+      - name: Dev postflight (read-only; fails unless the deploy succeeded and every check passes)
+        if: always() && github.ref_name == 'dev' && steps.post-chain.outcome == 'success'
+        env:
+          KS_VERIFY_DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
         run: node infra/aws/verify/dev-verify.mjs postflight
   # #153 8140272787: one allowlisted read-only check against the fixed dev target, run by hand from the dev branch.
   # The dev environment only accepts the dev branch and the deploy role only trusts that environment, so this job can't

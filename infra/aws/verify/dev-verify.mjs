@@ -56,6 +56,11 @@ const flagName = (name) => /(^|__|\/)Enabled$/.test(name);
 export const FEATURE_FLAGS = ["PublishingCatalog", "CuratedMedia", "CreatorLibrary"];
 const feature = (name) => FEATURE_FLAGS.some((f) => name === `${f}__Enabled` || name === `${f}/Enabled`);
 const isTrue = (v) => String(v).trim().toLowerCase() === "true";
+// A #155 feature flag must be exactly "false" (the pinned CDK plan's literal) or read as true (which fails); anything
+// else ("False", "0", "", "no", ...) is malformed and fails closed, so a flag judged off is always the literal "false".
+const malformedFeature = (k, v, where, failures) => {
+  if (feature(k) && v !== "false" && !isTrue(v)) failures.push(`${where} ${k} is neither "true" nor "false" (malformed), so it can't be judged off`);
+};
 
 function identity(summary, failures) {
   const r = tryAws(["sts", "get-caller-identity"]);
@@ -113,7 +118,7 @@ function templateEnvironment(name, lastModified, failures) {
   const flags = {};
   for (const [k, v] of Object.entries(vars).filter(([k]) => flagName(k))) {
     if (typeof v !== "string") failures.push(`template environment ${k} isn't a literal value`);
-    else flags[k] = isTrue(v);
+    else { malformedFeature(k, v, "template environment", failures); flags[k] = isTrue(v); }
   }
   return { flags, names: Object.keys(vars) };
 }
@@ -138,6 +143,7 @@ function lambdaFlags(summary, failures, outputs) {
       : "unread";
   } else {
     const env = r.value.Environment?.Variables ?? {};
+    for (const [k, v] of Object.entries(env)) if (flagName(k)) malformedFeature(k, v, "function environment", failures);
     flags = Object.fromEntries(Object.entries(env).filter(([k]) => flagName(k)).map(([k, v]) => [k, isTrue(v)]));
     otherVariables = Object.keys(env).filter((k) => !flagName(k)).sort();
   }
@@ -168,6 +174,7 @@ function parameters(summary, failures) {
     others: list.filter((p) => !flagName(p.Name) && !/AllowedOwners/.test(p.Name)).map((p) => short(p.Name)).sort(),
   };
   for (const [k, v] of Object.entries(summary.parameters.flags)) if (v && feature(k)) failures.push(`parameter ${k} is true`);
+  for (const p of list) if (flagName(p.Name) && (p.Type ?? "String") === "String") malformedFeature(short(p.Name), p.Value, "parameter", failures);
   // A SecureString (or StringList) flag reads back as ciphertext or a list without decryption (the lookup role denies
   // kms:Decrypt), so its value can't be judged: report the type and fail closed (#153 8140715504 a).
   const unreadable = list.filter((p) => flagName(p.Name) && (p.Type ?? "String") !== "String");

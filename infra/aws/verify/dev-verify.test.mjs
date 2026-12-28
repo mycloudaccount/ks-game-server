@@ -22,6 +22,7 @@ const stage1 = {
   CutoverOperatorRoleArn: `arn:aws:iam::${TARGET.account}:role/operator`, CuratedReleaseRoleArn: `arn:aws:iam::${TARGET.account}:role/release`,
   FunctionName: "api-fn", WorkerQueueUrl: `https://sqs.us-east-1.amazonaws.com/${TARGET.account}/worker-q`, MediaBucketName: "media-b",
   Stage2PlanRoleArn: `arn:aws:iam::${TARGET.account}:role/stage2-plan`, Stage2ReleaseRoleArn: `arn:aws:iam::${TARGET.account}:role/stage2-release`,
+  Stage3CutoverRoleArn: `arn:aws:iam::${TARGET.account}:role/stage3-cutover`,
 };
 const fnArn = `arn:aws:lambda:us-east-1:${TARGET.account}:function:api-fn`;
 const OFF = { PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: "false", CreatorLibrary__Enabled: "false" };
@@ -114,7 +115,7 @@ allCalls.push(...r.calls);
 const cases = simulationCases(stage1, stackId);
 const by = (role, expect) => cases.filter((c) => c.role === role && c.expect === expect).length;
 check(r.code === 0 && r.summary.iam.cases === cases.length && by("operator", "allowed") === 35 && by("release", "allowed") === 3 && by("plan", "allowed") === 11 && by("ci-release", "allowed") === 4
-  && by("plan", "denied") === 11 && by("ci-release", "denied") === 5 && cases.every((c) => c.roleArn),
+  && by("plan", "denied") === 11 && by("ci-release", "denied") === 5 && by("stage3", "allowed") === 35 && by("stage3", "denied") === by("operator", "denied") && cases.every((c) => c.roleArn),
   `iam simulates ${cases.length} decisions: the operator's 35 runner calls, the human release role's 3, the stage 2 plan role's 11 reads and the stage 2 release role's 4 allowed; the plan role's 11 writes, image-library and role-chaining cases, the release role's 5 out-of-scope cases and the human roles' deletes, media, prod and out-of-prefix cases denied`);
 const flipped = cases.find((c) => c.role === "operator" && c.action === "s3:GetObject" && c.resource.includes("media-b"));
 r = await verify("iam", fixture({ outputs: stage1, flip: `${flipped.roleArn} ${flipped.action} ${flipped.resource}` }));

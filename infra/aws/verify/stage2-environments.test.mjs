@@ -53,5 +53,20 @@ actor = "kingdomstack";
 delete state["dev-stage2-release"];
 r = await run();
 check(r.code === 1 && r.summary.environments["dev-stage2-release"] === "NOT PROTECTED", "a missing release environment: STOP");
+// Stage 3 names its environments: the cutover environment is judged like the release one.
+check(judge("dev-stage3-cutover", reviewed("dev-stage3-cutover"), dev, "kingdomstack").length === 0 && judge("dev-stage3-cutover", env("dev-stage3-cutover"), dev).includes("dev-stage3-cutover: no required reviewer"),
+  "the stage 3 cutover environment needs mycloudaccount as its only reviewer, self-review prevented, dev only, no bypass");
+state["dev-stage2-release"] = reviewed("dev-stage2-release");
+const runWith = (args) => new Promise((resolve) => {
+  const p = spawn(process.execPath, [script, ...args], { env: { ...process.env, KS_STAGE2_GITHUB_API: `http://127.0.0.1:${server.address().port}`, GITHUB_TOKEN: "", GITHUB_STEP_SUMMARY: "", KS_TRIGGERING_ACTOR: "kingdomstack" } });
+  let out = ""; p.stdout.on("data", (d) => (out += d)); p.on("close", (code) => resolve({ code, out }));
+});
+r = await runWith(["dev-stage2-plan", "dev-stage3-cutover"]);
+check(r.code === 1 && JSON.parse(r.out).environments["dev-stage3-cutover"] === "NOT PROTECTED", "a stage 3 run before its environment exists: STOP");
+state["dev-stage3-cutover"] = reviewed("dev-stage3-cutover");
+r = await runWith(["dev-stage2-plan", "dev-stage3-cutover"]);
+check(r.code === 0 && Object.keys(JSON.parse(r.out).environments).join() === "dev-stage2-plan,dev-stage3-cutover", "named environments only, both protected: PASS");
+r = await runWith(["dev-stage9"]);
+check(r.code === 2 && r.out === "", "an unknown environment name is a usage error");
 server.close();
 console.log(`STAGE2 ENVIRONMENTS ALL PASS (${passed})`);

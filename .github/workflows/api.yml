@@ -17,7 +17,7 @@ on:
       action:
         description: "deploy (as before), or a read-only dev verification (dev branch only)"
         type: choice
-        options: [deploy, verify-baseline, verify-flags-outputs, verify-iam, verify-postflight, verify-curated, stage2-probe, stage2-plan, stage2-release]
+        options: [deploy, verify-baseline, verify-flags-outputs, verify-iam, verify-postflight, verify-curated, stage2-probe, stage2-plan, stage2-release, stage3-plan, stage3-apply, stage3-recover, stage3-rollback]
         default: deploy
 concurrency:
   group: api-${{ github.ref }}
@@ -329,6 +329,119 @@ jobs:
           bucket=$(aws cloudformation describe-stacks --stack-name KingdomStackApiDev --query "Stacks[0].Outputs[?OutputKey=='MediaBucketName'].OutputValue" --output text)
           if aws s3api put-object --bucket "$bucket" --key curated/v1/create-only-probe --body /dev/null 2> put.err; then echo "the bucket accepted an overwrite-capable PUT"; exit 1; fi
           grep -q "AccessDenied" put.err
+  # #155 stage 3 (#153 8166494004, PROPOSED): the dev catalog cutover, run by hand from the dev branch only.
+  # stage3-plan: a fresh read-only plan (the Stage2Plan role). stage3-apply / stage3-recover / stage3-rollback: that plan
+  # first, then, after the reviewer approves dev-stage3-cutover, the one runner command as KingdomStackApiDev-Stage3Cutover
+  # (the operator's exact policy). The runner's own gates all still apply: the scope, the exact confirmation phrase, the
+  # journal (an unfinished run refuses apply and rollback), quiescence (media flags off, worker queue empty), the fence
+  # and its exact restoration, HOLD on any ambiguous outcome. Logs are public: KS_CUTOVER_REDACT=1 throughout.
+  stage3-read:
+    if: github.event_name == 'workflow_dispatch' && startsWith(inputs.action, 'stage3-') && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    environment: dev-stage2-plan
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: The environments are protected and the actors separate (before any AWS session)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          KS_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: node infra/aws/verify/stage2-environments.mjs dev-stage2-plan dev-stage3-cutover
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build the runner (before any AWS session)
+        run: dotnet build tools/PlacementHttp -c Release
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::897154406373:role/KingdomStackApiDev-Stage2Plan
+          role-duration-seconds: 1800
+          aws-region: us-east-1
+      - name: Fresh cutover plan (read only, redacted); what the reviewer reads before approving
+        env:
+          KS_CUTOVER_REDACT: "1"
+          ACTION: ${{ inputs.action }}
+        run: |
+          set +e
+          dotnet run -c Release --no-build --project tools/PlacementHttp -- --cutover plan | tee plan.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          case "$ACTION" in
+            stage3-plan) exit "$code" ;;
+            stage3-apply) [ "$code" = 0 ] && grep -q '^plan: DONE$' plan.txt || { echo "STOP: the plan isn't clean; nothing to approve"; exit 1; } ;;
+            stage3-recover) grep -Eq '^an earlier (apply|rollback) [0-9A-Za-z-]+ is unfinished at ' plan.txt || { echo "STOP: no unfinished run to recover"; exit 1; } ;;
+            stage3-rollback) grep -q '^the catalog is already active$' plan.txt || { echo "STOP: the catalog isn't active; nothing to roll back"; exit 1; } ;;
+          esac
+  stage3-operate:
+    needs: stage3-read
+    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["stage3-apply","stage3-recover","stage3-rollback"]'), inputs.action) && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    # The reviewer (mycloudaccount, never the run's starter) approves this environment after reading stage3-read's plan.
+    environment: dev-stage3-cutover
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: The environments are protected and the actors separate (before any AWS session)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          KS_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: node infra/aws/verify/stage2-environments.mjs dev-stage2-plan dev-stage3-cutover
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build the runner (before any AWS session)
+        run: dotnet build tools/PlacementHttp -c Release
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::897154406373:role/KingdomStackApiDev-Stage3Cutover
+          role-duration-seconds: 3600
+          aws-region: us-east-1
+      - name: The one approved runner command (its phrase from the stack's own outputs or journal)
+        env:
+          KS_CUTOVER_REDACT: "1"
+          ACTION: ${{ inputs.action }}
+        run: |
+          set -o pipefail
+          run() { dotnet run -c Release --no-build --project tools/PlacementHttp -- --cutover "$@"; }
+          table=$(aws cloudformation describe-stacks --stack-name KingdomStackApiDev --query "Stacks[0].Outputs[?OutputKey=='CatalogTableName'].OutputValue" --output text)
+          [[ "$table" =~ ^KingdomStackApiDev-PublishingCatalogTable[0-9A-F]{8}-[A-Za-z0-9]+$ ]] || { echo "unexpected catalog table"; exit 1; }
+          set +e
+          run plan | tee fresh.txt
+          set -e
+          case "$ACTION" in
+            stage3-apply)
+              phrase="cut over kingdom-stack-dev-897154406373 to $table"
+              grep -qxF "to apply, confirm exactly: \"$phrase\"" fresh.txt || { echo "STOP: the fresh plan's phrase isn't this stack's"; exit 1; }
+              set +e; run apply --confirm "$phrase" | tee result.txt; code=${PIPESTATUS[0]}; set -e ;;
+            stage3-recover)
+              id=$(sed -nE 's/^an earlier (apply|rollback) ([0-9A-Za-z-]+) is unfinished at .*/\2/p' fresh.txt | head -n 1)
+              [ -n "$id" ] || { echo "STOP: no unfinished run"; exit 1; }
+              set +e; run recover --confirm "recover $id" | tee result.txt; code=${PIPESTATUS[0]}; set -e ;;
+            stage3-rollback)
+              set +e; run rollback-check | tee check.txt; set -e
+              phrase="roll back kingdom-stack-dev-897154406373 from $table"
+              set +e; run rollback --confirm "$phrase" | tee result.txt; code=${PIPESTATUS[0]}; set -e ;;
+          esac
+          case "$code" in
+            0) echo "DONE" ;;
+            1) echo "STOPPED: nothing changed (released)"; exit 1 ;;
+            2) echo "REFUSED: never started"; exit 1 ;;
+            *) echo "HELD: the fence stays on; dispatch stage3-recover after reading the journal"; exit 1 ;;
+          esac
   # #153 8140272787: one allowlisted read-only check against the fixed dev target, run by hand from the dev branch.
   # The dev environment only accepts the dev branch and the deploy role only trusts that environment, so this job can't
   # run from any other branch or a pull request. Its AWS calls run in the CDK lookup role's read-only session.

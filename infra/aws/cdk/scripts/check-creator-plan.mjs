@@ -216,4 +216,16 @@ check(relAllowed.length === 3
 check(rel.some((s) => s.Effect === "Deny" && ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutBucketPolicy"].every((a) => actionsOf(s).includes(a))),
   "the release role is denied every delete and bucket policy change; the bucket still refuses a curated/ PUT without If-None-Match (checked above)");
 check(!json([plan, rel]).includes("prod"), "nothing in the stage 2 roles names prod");
+// #155 stage 3 (#153 8166494004): the cutover workflow's role has exactly the human operator's policy and trusts only
+// its own reviewed environment; the operator's MFA trust is unchanged (checked above).
+const s3Role = roleOf("CutoverOpsStage3CutoverRole");
+const s3Trust = s3Role?.Properties.AssumeRolePolicyDocument.Statement;
+const s3Eq = s3Trust?.[0]?.Condition?.StringEquals ?? {};
+check(s3Role && s3Role.Properties.RoleName === "KingdomStackApiDev-Stage3Cutover" && s3Role.Properties.MaxSessionDuration === 3600 && s3Trust.length === 1
+  && s3Trust[0].Action === "sts:AssumeRoleWithWebIdentity" && json(s3Trust[0].Principal) === json({ Federated: "arn:aws:iam::897154406373:oidc-provider/token.actions.githubusercontent.com" })
+  && json(Object.keys(s3Trust[0].Condition)) === json(["StringEquals"]) && s3Eq["token.actions.githubusercontent.com:aud"] === "sts.amazonaws.com"
+  && s3Eq["token.actions.githubusercontent.com:sub"] === "repo:mycloudaccount/ks-game-server:environment:dev-stage3-cutover",
+  "the stage 3 role (KingdomStackApiDev-Stage3Cutover) is assumable only through GitHub OIDC by exactly environment:dev-stage3-cutover, for at most an hour");
+check(json(statementsOf("CutoverOpsStage3CutoverRoleDefaultPolicy")) === json(statementsOf("CutoverOpsOperatorRoleDefaultPolicy")),
+  "the stage 3 role's policy is statement for statement the operator role's (the runner's 35 calls on exact resources, every delete denied, no media access)");
 console.log(`PLAN CHECKS PASS (${passed})`);

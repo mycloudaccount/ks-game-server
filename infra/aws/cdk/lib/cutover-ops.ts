@@ -25,11 +25,17 @@ export interface CutoverOpsProps {
   flagParameterArn: string;
   mediaFlagParameterArns: string[];
   workerQueue?: sqs.IQueue;
+  /**
+   * #155 stage 3 (#153 8166494004, proposed): a GitHub Actions identity with exactly the operator's policy, trusted
+   * only by this repository's `dev-stage3-cutover` environment. The human MFA operator role is unchanged.
+   */
+  stage3Ci?: boolean;
 }
 
 export class CutoverOps extends Construct {
   readonly backup: s3.Bucket;
   readonly operator: iam.Role;
+  readonly stage3?: iam.Role;
 
   constructor(scope: Construct, id: string, props: CutoverOpsProps) {
     super(scope, id);
@@ -54,8 +60,12 @@ export class CutoverOps extends Construct {
       assumedBy: new iam.AccountPrincipal(stack.account).withConditions({ Bool: { "aws:MultiFactorAuthPresent": "true" } }),
       maxSessionDuration: cdk.Duration.hours(1),
     });
-    const allow = (actions: string[], resources: string[], conditions?: Record<string, unknown>) =>
+    // Every grant is recorded so the stage 3 workflow role (below) gets exactly the same policy, statement by statement.
+    const grants: [string[], string[], Record<string, unknown> | undefined][] = [];
+    const allow = (actions: string[], resources: string[], conditions?: Record<string, unknown>) => {
+      grants.push([actions, resources, conditions]);
       this.operator.addToPolicy(new iam.PolicyStatement({ actions, resources, conditions }));
+    };
     // Read the legacy data, exactly the prefixes the runner snapshots.
     const legacy = ["user-games/games/users/", "game-assets/stacks/users/", "game-assets/characters/users/", "game-assets/particle-effects/users/", "user-preferences/preferences/users/", "worlds/"];
     allow(["s3:ListBucket"], [props.dataBucket.bucketArn], { StringLike: { "s3:prefix": legacy.map((p) => `${p}*`) } });
@@ -76,11 +86,26 @@ export class CutoverOps extends Construct {
     if (props.workerQueue) allow(["sqs:GetQueueAttributes"], [props.workerQueue.queueArn]);
     allow(["cloudformation:DescribeStacks"], [stack.stackId]);
     // Nothing it can do deletes anything.
-    this.operator.addToPolicy(new iam.PolicyStatement({
+    const denyDeletes = () => new iam.PolicyStatement({
       effect: iam.Effect.DENY,
       actions: ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:DeleteBucket", "dynamodb:DeleteItem", "dynamodb:DeleteTable", "dynamodb:UpdateItem", "lambda:DeleteFunction", "ssm:DeleteParameter", "ssm:DeleteParameters"],
       resources: ["*"],
-    }));
+    });
+    this.operator.addToPolicy(denyDeletes());
+    if (props.stage3Ci) {
+      const issuer = "token.actions.githubusercontent.com";
+      this.stage3 = new iam.Role(this, "Stage3CutoverRole", {
+        roleName: `${stack.stackName}-Stage3Cutover`,
+        description: `Kingdom Stack ${props.stage}: stage 3 workflow, the cutover runner's exact operator policy (#155)`,
+        assumedBy: new iam.WebIdentityPrincipal(`arn:aws:iam::${stack.account}:oidc-provider/${issuer}`, {
+          StringEquals: { [`${issuer}:aud`]: "sts.amazonaws.com", [`${issuer}:sub`]: "repo:mycloudaccount/ks-game-server:environment:dev-stage3-cutover" },
+        }),
+        maxSessionDuration: cdk.Duration.hours(1),
+      });
+      for (const [actions, resources, conditions] of grants) this.stage3.addToPolicy(new iam.PolicyStatement({ actions, resources, conditions }));
+      this.stage3.addToPolicy(denyDeletes());
+      new cdk.CfnOutput(stack, "Stage3CutoverRoleArn", { value: this.stage3.roleArn });
+    }
 
     new cdk.CfnOutput(stack, "CutoverBackupBucketName", { value: this.backup.bucketName });
     new cdk.CfnOutput(stack, "CutoverOperatorRoleArn", { value: this.operator.roleArn });

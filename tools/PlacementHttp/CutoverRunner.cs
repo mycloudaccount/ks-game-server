@@ -35,7 +35,7 @@ using KingdomStackServer.Api.Storage;
 // Scope: the exact resources the dev stack outputs (CloudFormation), the dev account and region, and the stack's own
 // operator role as the caller; anything else is refused before anything is read. It never deletes anything.
 internal sealed record CutoverTarget(string Account, string Region, string DataBucket, string ChunksBucket, string Table, string BodiesBucket, string BackupBucket,
-    string FunctionName, string OperatorRoleArn, string? WorkerQueueUrl = null, string? PlanRoleArn = null)
+    string FunctionName, string OperatorRoleArn, string? WorkerQueueUrl = null, string? PlanRoleArn = null, string? CutoverCiRoleArn = null)
 {
     internal const string DevAccount = "897154406373", DevRegion = "us-east-1", DevBucket = "kingdom-stack-dev-897154406373", DevStack = "KingdomStackApiDev";
     internal const string ConfigPath = "/kingdom-stack/dev/config";
@@ -56,7 +56,9 @@ internal sealed record CutoverTarget(string Account, string Region, string DataB
         var target = new CutoverTarget(account, region, DevBucket, Output("ChunksBucketName"), Output("CatalogTableName"), Output("CatalogBodiesBucketName"),
             Output("CutoverBackupBucketName"), Output("FunctionName"), Output("CutoverOperatorRoleArn"), outputs.GetValueOrDefault("WorkerQueueUrl"),
             // #155 stage 2 (#153 8160452763): the workflow's read-only role, accepted for `plan` only.
-            outputs.GetValueOrDefault("Stage2PlanRoleArn"));
+            outputs.GetValueOrDefault("Stage2PlanRoleArn"),
+            // #155 stage 3 (#153 8166494004): the workflow's role with the operator's exact policy, accepted like the operator.
+            outputs.GetValueOrDefault("Stage3CutoverRoleArn"));
         foreach (var (option, value) in given)
         {
             if (value is null) continue;
@@ -85,6 +87,9 @@ internal sealed record CutoverTarget(string Account, string Region, string DataB
         if (!Regex.IsMatch(OperatorRoleArn, $"^arn:aws:iam::{DevAccount}:role/{DevStack}-[A-Za-z0-9+=,.@_-]+$")) problems.Add($"operator role {OperatorRoleArn} is not the dev stack's");
         if (PlanRoleArn is not null && (!Regex.IsMatch(PlanRoleArn, $"^arn:aws:iam::{DevAccount}:role/{DevStack}-[A-Za-z0-9+=,.@_-]+$") || PlanRoleArn.Contains("prod", StringComparison.OrdinalIgnoreCase) || PlanRoleArn == OperatorRoleArn))
             problems.Add($"plan role {PlanRoleArn} is not the dev stack's");
+        if (CutoverCiRoleArn is not null && (!Regex.IsMatch(CutoverCiRoleArn, $"^arn:aws:iam::{DevAccount}:role/{DevStack}-[A-Za-z0-9+=,.@_-]+$") || CutoverCiRoleArn.Contains("prod", StringComparison.OrdinalIgnoreCase)
+            || CutoverCiRoleArn == OperatorRoleArn || CutoverCiRoleArn == PlanRoleArn))
+            problems.Add($"stage 3 role {CutoverCiRoleArn} is not the dev stack's");
         foreach (var name in new[] { DataBucket, ChunksBucket, Table, BodiesBucket, BackupBucket, FunctionName, OperatorRoleArn })
             if (name.Contains("prod", StringComparison.OrdinalIgnoreCase)) problems.Add($"{name} names prod");
         if (new[] { DataBucket, ChunksBucket, BodiesBucket }.Contains(BackupBucket)) problems.Add("the backup bucket must be its own bucket");
@@ -94,6 +99,7 @@ internal sealed record CutoverTarget(string Account, string Region, string DataB
     /// <summary>The operator role's name: the caller must be a session of exactly this role.</summary>
     internal string OperatorRoleName => OperatorRoleArn[(OperatorRoleArn.LastIndexOf('/') + 1)..];
     internal string? PlanRoleName => PlanRoleArn is null ? null : PlanRoleArn[(PlanRoleArn.LastIndexOf('/') + 1)..];
+    internal string? CutoverCiRoleName => CutoverCiRoleArn is null ? null : CutoverCiRoleArn[(CutoverCiRoleArn.LastIndexOf('/') + 1)..];
 }
 
 /// <summary>Who is calling.</summary>
@@ -160,8 +166,15 @@ internal sealed class CutoverRunner(CutoverTarget target, ICutoverIdentity ident
     /// For a public log (the stage 2 workflow): a finding names an owner's scope key and their subject, so only its
     /// code is kept. Every other line names only this stack's own resources, counts and the phrase.
     /// </summary>
-    internal static string Redact(string line) =>
-        line.StartsWith("FINDING ", StringComparison.Ordinal) ? $"FINDING {line["FINDING ".Length..].Split(' ', ':')[0]} (details redacted)" : line;
+    internal static string Redact(string line)
+    {
+        if (line.StartsWith("FINDING ", StringComparison.Ordinal)) return $"FINDING {line["FINDING ".Length..].Split(' ', ':')[0]} (details redacted)";
+        // Verification problems and rollback-check's change listing name owners' keys: keep the code and the sequence only.
+        if (line.StartsWith("VERIFY ", StringComparison.Ordinal)) return $"VERIFY {line["VERIFY ".Length..].Split(' ')[0]} (details redacted)";
+        if (Regex.Match(line, @"^  #(\d+) ") is { Success: true } change) return $"  #{change.Groups[1].Value} (keys redacted)";
+        // Anything else (a hold's reason, a legacy key) never shows an owner's scope.
+        return Regex.Replace(line, @"users/[^/\s""]+", "users/<redacted>");
+    }
 
     /// <summary>The table the transport addresses: the target's (the local stand-in has its own fixed name).</summary>
     private string Table => physicalTable ?? target.Table;
@@ -192,7 +205,7 @@ internal sealed class CutoverRunner(CutoverTarget target, ICutoverIdentity ident
             var (account, arn) = await identity.WhoAsync(ct);
             bool SessionOf(string? role) => role is not null && arn.StartsWith($"arn:aws:sts::{target.Account}:assumed-role/{role}/", StringComparison.Ordinal);
             if (account != target.Account) problems.Add($"the caller is in account {account}");
-            if (!SessionOf(target.OperatorRoleName) && !(readOnly && SessionOf(target.PlanRoleName)))
+            if (!SessionOf(target.OperatorRoleName) && !SessionOf(target.CutoverCiRoleName) && !(readOnly && SessionOf(target.PlanRoleName)))
                 problems.Add($"the caller {arn} is not a session of the stack's operator role {target.OperatorRoleName}{(readOnly && target.PlanRoleName is { } p ? $" or its read-only plan role {p}" : "")}");
             else Say($"caller: {arn}");
         }

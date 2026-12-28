@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { safeguardCases, simulationCases, TARGET, STAGE1_OUTPUTS } from "./dev-verify.mjs";
+import { createOnlyDeny, CURATED, safeguardCases, simulationCases, TARGET, STAGE1_OUTPUTS } from "./dev-verify.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, "dev-verify.mjs"), shim = join(here, "dev-verify-shim.mjs");
@@ -69,7 +69,7 @@ async function verify(checkName, fx, extraEnv = {}) {
   return { ...r, calls, summary };
 }
 
-const READ_ONLY = /^(sts get-caller-identity|cloudformation describe-stacks|cloudformation describe-stack-resources|cloudformation get-template|lambda get-function-configuration|lambda get-function-concurrency|ssm get-parameters-by-path|iam simulate-principal-policy)$/;
+const READ_ONLY = /^(sts get-caller-identity|cloudformation describe-stacks|cloudformation describe-stack-resources|cloudformation get-template|s3api get-bucket-policy|s3api list-objects-v2|s3api get-object|lambda get-function-configuration|lambda get-function-concurrency|ssm get-parameters-by-path|iam simulate-principal-policy)$/;
 const allCalls = [];
 const fixedTarget = (calls) => calls.every((a) => {
   const v = (flag) => a[a.indexOf(flag) + 1];
@@ -261,6 +261,49 @@ for (const outcome of ["failure", "cancelled", "skipped", ""]) {
 r = await verify("postflight", fixture({ outputs: stage1, env: OFF }), { KS_VERIFY_DEPLOY_OUTCOME: "success" });
 allCalls.push(...r.calls);
 check(r.code === 0 && r.summary.deployOutcome === "success", "postflight after a successful deploy step passes");
+
+// 9a. The published curated release (#153 8165097624), read only as the lookup role.
+const catalogBytes = readFileSync(join(here, "..", "..", "..", "tools", "PlacementHttp", "curated", "curated-media-v1.json"), "utf8");
+const media = stage1.MediaBucketName, relArn = stage1.Stage2ReleaseRoleArn;
+const denyStatement = { Sid: "CreateOnly", Effect: "Deny", Principal: { AWS: "*" }, Action: "s3:PutObject", Resource: `arn:aws:s3:::${media}/curated/*`, Condition: { Null: { "s3:if-none-match": "true" } } };
+const tls = { Effect: "Deny", Principal: { AWS: "*" }, Action: "s3:*", Resource: [`arn:aws:s3:::${media}`, `arn:aws:s3:::${media}/*`], Condition: { Bool: { "aws:SecureTransport": "false" } } };
+const curatedKeys = [CURATED.catalogKey, ...Array.from({ length: 33 }, (_, i) => `curated/v1/file-${i}`)];
+const curatedFixture = ({ statements = [tls, denyStatement], keys = curatedKeys, catalog = catalogBytes, without = "explicitDeny", withInm = "allowed", deny = [] } = {}) => {
+  const fx = fixture({ outputs: stage1, env: OFF, deny });
+  fx.answers["s3api get-bucket-policy"] = { Policy: JSON.stringify({ Version: "2012-10-17", Statement: statements }) };
+  fx.answers["s3api list-objects-v2"] = { Contents: keys.map((Key) => ({ Key })) };
+  fx.objects = { [CURATED.catalogKey]: catalog };
+  const resource = `arn:aws:s3:::${media}/curated/v1/probe`;
+  fx.simulate[`${relArn} s3:PutObject ${resource} no-if-none-match`] = without;
+  fx.simulate[`${relArn} s3:PutObject ${resource} if-none-match`] = withInm;
+  return fx;
+};
+check(createOnlyDeny(denyStatement, media) && !createOnlyDeny({ ...denyStatement, Effect: "Allow" }, media) && !createOnlyDeny({ ...denyStatement, Resource: `arn:aws:s3:::${media}/image-library/*` }, media)
+  && !createOnlyDeny({ ...denyStatement, Condition: { Null: { "s3:if-none-match": "true" }, StringEquals: { "aws:PrincipalAccount": "x" } } }, media) && !createOnlyDeny({ ...denyStatement, Principal: { AWS: "arn:aws:iam::1:root" } }, media),
+  "the create-only deny is recognized only as a Deny to everyone of s3:PutObject on curated/* with exactly Null s3:if-none-match = true");
+r = await verify("curated", curatedFixture());
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.curated.objects === 34 && r.summary.curated.probeObjectPresent === false && r.summary.curated.catalogSha256 === CURATED.catalogSha256
+  && r.summary.curated.createOnlyDeny.sid === "CreateOnly" && r.summary.curated.simulated.withoutIfNoneMatch === "explicitDeny" && r.summary.curated.simulated.withIfNoneMatch === "allowed" && r.summary.curated.simulated.note.includes("not a live S3 request"),
+  "curated: the bucket policy's create-only deny, 34 objects with no probe object, the catalog's pinned SHA-256, and the simulator's explicit deny without If-None-Match and allow with it (labelled as simulation): PASS");
+for (const [name, fx, expect] of [
+  ["no create-only deny", curatedFixture({ statements: [tls] }), "0 create-only deny statements"],
+  ["a probe object", curatedFixture({ keys: [...curatedKeys, CURATED.probeKey] }), "create-only-probe exists"],
+  ["a missing object", curatedFixture({ keys: curatedKeys.slice(1) }), "33 objects under curated/v1/"],
+  ["a changed catalog", curatedFixture({ catalog: catalogBytes + " " }), "isn't the pinned"],
+  ["a simulated allow without If-None-Match", curatedFixture({ without: "allowed" }), "simulated PUT without If-None-Match: allowed"],
+  ["an unreadable bucket policy", curatedFixture({ deny: ["s3api get-bucket-policy"] }), "bucket policy: AccessDenied"],
+]) {
+  r = await verify("curated", fx);
+  allCalls.push(...r.calls);
+  check(r.code === 1 && r.summary.failures.some((f) => f.includes(expect)), `curated fails closed on ${name}`);
+}
+const refused = curatedFixture();
+refused.deny = ["iam simulate-principal-policy"];
+r = await verify("curated", refused);
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.curated.simulated.withoutIfNoneMatch === "error AccessDenied" && r.summary.curated.simulated.note.includes("limitation, not a pass"),
+  "a simulator that refuses the input is recorded as a limitation (no simulated decision), and the statement, object and hash evidence still decide");
 
 // 9. Usage: only the allowlisted check names, nothing else.
 for (const bad of [["deploy"], ["baseline", "--stack-name", "KingdomStackApiProd"], []]) {

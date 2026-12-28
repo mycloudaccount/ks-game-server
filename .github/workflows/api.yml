@@ -17,7 +17,7 @@ on:
       action:
         description: "deploy (as before), or a read-only dev verification (dev branch only)"
         type: choice
-        options: [deploy, verify-baseline, verify-flags-outputs, verify-iam, verify-postflight, stage2-probe, stage2-plan, stage2-release]
+        options: [deploy, verify-baseline, verify-flags-outputs, verify-iam, verify-postflight, verify-curated, stage2-probe, stage2-plan, stage2-release]
         default: deploy
 concurrency:
   group: api-${{ github.ref }}

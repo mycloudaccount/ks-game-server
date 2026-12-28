@@ -1,0 +1,213 @@
+// Read-only verification of the dev API stack (#153 8140261591, 8140272787). One fixed target (KingdomStackApiDev in
+// 897154406373, us-east-1), a few allowlisted checks, and a redacted structured summary. It takes no command, ARN,
+// stack or bucket input: only the check name. Every AWS call is a describe, get, list or IAM simulation; nothing is
+// written. Values are never printed except *Enabled flags (true/false; only the #155 feature flags being true fails) and output names; the creator allowlist is
+// reported as a count, other environment variables and parameters by name only.
+//
+// Run (in the API workflow's verify job, with the CDK lookup role's read-only session):
+//   node infra/aws/verify/dev-verify.mjs <baseline|flags-outputs|iam|preflight|postflight>
+// Exit 0 when every assertion of the check holds, 1 otherwise, 2 on a usage error. The summary is JSON on stdout and,
+// in Actions, Markdown in the step summary.
+import { execFileSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+export const TARGET = Object.freeze({
+  account: "897154406373",
+  region: "us-east-1",
+  stack: "KingdomStackApiDev",
+  dataBucket: "kingdom-stack-dev-897154406373",
+  prodDataBucket: "kingdom-stack-prod-897154406373",
+  configPath: "/kingdom-stack/dev/config",
+  site: "https://dn2b9xiqserj6.cloudfront.net",
+});
+export const CHECKS = ["baseline", "flags-outputs", "iam", "preflight", "postflight"];
+// The outputs stage 1 adds, and the ones the stack has today.
+export const STAGE1_OUTPUTS = ["ChunksBucketName", "CatalogTableName", "CatalogBodiesBucketName", "CutoverBackupBucketName", "CutoverOperatorRoleArn",
+  "CuratedReleaseRoleArn", "FunctionName", "WorkerQueueUrl", "MediaBucketName"];
+
+const awsCommand = () => process.env.KS_VERIFY_AWS_SHIM ? [process.execPath, [process.env.KS_VERIFY_AWS_SHIM]] : ["aws", []];
+
+/** One read-only AWS CLI call with a fixed argument list; JSON out. */
+export function aws(args) {
+  const [cmd, pre] = awsCommand();
+  const out = execFileSync(cmd, [...pre, ...args, "--region", TARGET.region, "--output", "json"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  return out.trim() ? JSON.parse(out) : null;
+}
+
+function tryAws(args) {
+  try { return { ok: true, value: aws(args) }; }
+  catch (e) {
+    const text = String(e.stderr ?? e.message ?? e);
+    // Only the error code, never the message body (it can carry ARNs of other principals).
+    const code = /\(([A-Za-z]+)\)/.exec(text)?.[1] ?? "Error";
+    return { ok: false, error: code };
+  }
+}
+
+const flagName = (name) => /(^|__|\/)Enabled$/.test(name);
+// The #155 feature flags: any of them true fails a check. Other *Enabled values are reported, not judged.
+export const FEATURE_FLAGS = ["PublishingCatalog", "CuratedMedia", "CreatorLibrary"];
+const feature = (name) => FEATURE_FLAGS.some((f) => name === `${f}__Enabled` || name === `${f}/Enabled`);
+const isTrue = (v) => String(v).trim().toLowerCase() === "true";
+
+function identity(summary, failures) {
+  const r = tryAws(["sts", "get-caller-identity"]);
+  if (!r.ok) { failures.push(`caller identity: ${r.error}`); return; }
+  const role = /:assumed-role\/([^/]+)\//.exec(r.value.Arn ?? "")?.[1] ?? "(not an assumed role)";
+  summary.caller = { account: r.value.Account, role };
+  if (r.value.Account !== TARGET.account) failures.push(`the session is in account ${r.value.Account}, not ${TARGET.account}`);
+}
+
+function stack(summary, failures) {
+  const r = tryAws(["cloudformation", "describe-stacks", "--stack-name", TARGET.stack]);
+  if (!r.ok) { failures.push(`stack ${TARGET.stack}: ${r.error}`); return null; }
+  const s = r.value.Stacks[0];
+  summary.stack = { name: s.StackName, status: s.StackStatus, lastUpdated: s.LastUpdatedTime ?? s.CreationTime, outputs: (s.Outputs ?? []).map((o) => o.OutputKey).sort() };
+  if (!/_COMPLETE$/.test(s.StackStatus) || /ROLLBACK|DELETE/.test(s.StackStatus)) failures.push(`stack status ${s.StackStatus}`);
+  return { id: s.StackId, outputs: Object.fromEntries((s.Outputs ?? []).map((o) => [o.OutputKey, o.OutputValue])) };
+}
+
+function functionName(outputs) {
+  if (outputs.FunctionName) return outputs.FunctionName;
+  // Before stage 1 the stack may not output it: find the API function among the stack's resources.
+  const r = tryAws(["cloudformation", "describe-stack-resources", "--stack-name", TARGET.stack]);
+  if (!r.ok) return null;
+  const api = r.value.StackResources.filter((x) => x.ResourceType === "AWS::Lambda::Function" && /^Api[0-9A-F]{8}$/.test(x.LogicalResourceId));
+  return api.length === 1 ? api[0].PhysicalResourceId : null;
+}
+
+function lambdaFlags(summary, failures, outputs) {
+  const name = functionName(outputs);
+  if (!name) { failures.push("the API function was not found in the stack"); return; }
+  const r = tryAws(["lambda", "get-function-configuration", "--function-name", name]);
+  if (!r.ok) { failures.push(`API function configuration: ${r.error}`); return; }
+  const env = r.value.Environment?.Variables ?? {};
+  const flags = Object.fromEntries(Object.entries(env).filter(([k]) => flagName(k)).map(([k, v]) => [k, isTrue(v)]).sort());
+  const c = tryAws(["lambda", "get-function-concurrency", "--function-name", name]);
+  summary.function = {
+    state: r.value.State, lastUpdateStatus: r.value.LastUpdateStatus, lastModified: r.value.LastModified, codeSha256: r.value.CodeSha256,
+    runtime: r.value.Runtime, architectures: r.value.Architectures, flags,
+    otherVariables: Object.keys(env).filter((k) => !flagName(k)).sort(),
+    reservedConcurrency: c.ok ? (c.value?.ReservedConcurrentExecutions ?? "unreserved") : `unread (${c.error})`,
+  };
+  for (const [k, v] of Object.entries(flags)) if (v && feature(k)) failures.push(`function environment ${k} is true`);
+}
+
+function parameters(summary, failures) {
+  const r = tryAws(["ssm", "get-parameters-by-path", "--path", TARGET.configPath, "--recursive"]);
+  if (!r.ok) { failures.push(`parameters under ${TARGET.configPath}: ${r.error}`); return; }
+  const list = r.value.Parameters ?? [];
+  const short = (n) => n.slice(TARGET.configPath.length + 1);
+  summary.parameters = {
+    flags: Object.fromEntries(list.filter((p) => flagName(p.Name)).map((p) => [short(p.Name), isTrue(p.Value)]).sort()),
+    creatorAllowlistEntries: list.filter((p) => /AllowedOwners/.test(p.Name)).reduce((n, p) => n + String(p.Value).split(",").filter((s) => s.trim()).length, 0),
+    others: list.filter((p) => !flagName(p.Name) && !/AllowedOwners/.test(p.Name)).map((p) => short(p.Name)).sort(),
+  };
+  for (const [k, v] of Object.entries(summary.parameters.flags)) if (v && feature(k)) failures.push(`parameter ${k} is true`);
+}
+
+async function smoke(summary, failures) {
+  const base = process.env.KS_VERIFY_SITE ?? TARGET.site;
+  const get = async (path) => {
+    try { const r = await fetch(base + path, { redirect: "manual" }); return { status: r.status, body: r.status === 200 ? await r.text() : "" }; }
+    catch { return { status: "unreachable", body: "" }; }
+  };
+  const worlds = await get("/api/worlds");
+  let count = null;
+  try { const j = JSON.parse(worlds.body); count = Array.isArray(j) ? j.length : Array.isArray(j?.worlds) ? j.worlds.length : null; } catch { /* reported as null */ }
+  const devSession = await get("/api/auth/dev-session");
+  summary.smoke = { worlds: worlds.status, worldCount: count, devSessionSignedOut: devSession.status };
+  if (worlds.status !== 200) failures.push(`GET /api/worlds answered ${worlds.status}`);
+  if (devSession.status === 200) failures.push("GET /api/auth/dev-session answered 200");
+}
+
+function outputsCheck(summary, failures, outputs) {
+  const missing = STAGE1_OUTPUTS.filter((k) => !outputs[k]);
+  summary.stage1Outputs = { missing };
+  if (missing.length) failures.push(`stage 1 outputs missing: ${missing.join(", ")}`);
+}
+
+/** The simulations: each case is a principal, an action, a resource and (for prefix-scoped lists) an s3:prefix. */
+export function simulationCases(outputs, stackId) {
+  const a = TARGET.account, region = TARGET.region, flag = (n) => `arn:aws:ssm:${region}:${a}:parameter${TARGET.configPath}/${n}/Enabled`;
+  const s3 = (bucket, key) => key === undefined ? `arn:aws:s3:::${bucket}` : `arn:aws:s3:::${bucket}/${key}`;
+  const table = `arn:aws:dynamodb:${region}:${a}:table/${outputs.CatalogTableName}`;
+  const fn = `arn:aws:lambda:${region}:${a}:function:${outputs.FunctionName}`;
+  const queue = `arn:aws:sqs:${region}:${a}:${String(outputs.WorkerQueueUrl ?? "").split("/").pop()}`;
+  const op = outputs.CutoverOperatorRoleArn, rel = outputs.CuratedReleaseRoleArn;
+  const data = TARGET.dataBucket, chunks = outputs.ChunksBucketName, bodies = outputs.CatalogBodiesBucketName, backup = outputs.CutoverBackupBucketName, media = outputs.MediaBucketName;
+  const legacy = ["user-games/games/users/", "game-assets/stacks/users/", "game-assets/characters/users/", "game-assets/particle-effects/users/", "user-preferences/preferences/users/", "worlds/"];
+  const allow = (role, action, resource, prefix) => ({ role, action, resource, prefix, expect: "allowed" });
+  const deny = (role, action, resource, prefix) => ({ role, action, resource, prefix, expect: "denied" });
+  return [
+    // The cutover runner's calls (check-creator-plan.mjs lists the same 35 offline).
+    allow("operator", "cloudformation:DescribeStacks", stackId),
+    ...legacy.flatMap((p) => [allow("operator", "s3:ListBucket", s3(data), `${p}probe`), allow("operator", "s3:GetObject", s3(data, `${p}probe`))]),
+    allow("operator", "s3:ListBucket", s3(chunks), "chunks/probe"), allow("operator", "s3:GetObject", s3(chunks, "chunks/probe")),
+    ...["GetItem", "Query", "Scan", "PutItem", "ConditionCheckItem"].map((x) => allow("operator", `dynamodb:${x}`, table)),
+    allow("operator", "s3:GetObject", s3(bodies, "private/revisions/probe")), allow("operator", "s3:PutObject", s3(bodies, "private/revisions/probe")),
+    allow("operator", "s3:ListBucket", s3(backup), "cutover/probe"), allow("operator", "s3:GetObject", s3(backup, "cutover/probe")), allow("operator", "s3:PutObject", s3(backup, "cutover/probe")),
+    ...["GetFunctionConcurrency", "PutFunctionConcurrency", "DeleteFunctionConcurrency", "GetFunctionConfiguration", "UpdateFunctionConfiguration"].map((x) => allow("operator", `lambda:${x}`, fn)),
+    allow("operator", "ssm:GetParameter", flag("PublishingCatalog")), allow("operator", "ssm:PutParameter", flag("PublishingCatalog")),
+    allow("operator", "ssm:GetParameter", flag("CuratedMedia")), allow("operator", "ssm:GetParameter", flag("CreatorLibrary")),
+    allow("operator", "sqs:GetQueueAttributes", queue),
+    // What the operator must not do.
+    deny("operator", "s3:DeleteObject", s3(data, "worlds/probe")), deny("operator", "s3:PutObject", s3(data, "worlds/probe")),
+    deny("operator", "s3:DeleteObjectVersion", s3(backup, "cutover/probe")), deny("operator", "dynamodb:DeleteItem", table),
+    deny("operator", "ssm:DeleteParameter", flag("PublishingCatalog")), deny("operator", "ssm:PutParameter", flag("CreatorLibrary")),
+    deny("operator", "s3:GetObject", s3(media, "curated/v1/probe")), deny("operator", "s3:PutObject", s3(TARGET.prodDataBucket, "worlds/probe")),
+    deny("operator", "ssm:PutParameter", `arn:aws:ssm:${region}:${a}:parameter/kingdom-stack/prod/config/PublishingCatalog/Enabled`),
+    // The curated release role: list, read and create under curated/v1/ only.
+    allow("release", "s3:ListBucket", s3(media), "curated/v1/probe"), allow("release", "s3:GetObject", s3(media, "curated/v1/probe")), allow("release", "s3:PutObject", s3(media, "curated/v1/probe")),
+    deny("release", "s3:DeleteObject", s3(media, "curated/v1/probe")), deny("release", "s3:PutObject", s3(media, "image-library/probe")),
+    deny("release", "s3:PutObject", s3(media, "quarantine/probe")), deny("release", "s3:GetObject", s3(data, "worlds/probe")),
+  ].map((c) => ({ ...c, roleArn: c.role === "operator" ? op : rel }));
+}
+
+function iam(summary, failures, outputs, stackId) {
+  if (!outputs.CutoverOperatorRoleArn || !outputs.CuratedReleaseRoleArn) { failures.push("iam: the operator and release roles are not deployed yet"); summary.iam = { ran: false }; return; }
+  const cases = simulationCases(outputs, stackId);
+  const wrong = [];
+  for (const c of cases) {
+    const input = { PolicySourceArn: c.roleArn, ActionNames: [c.action], ResourceArns: [c.resource] };
+    if (c.prefix) input.ContextEntries = [{ ContextKeyName: "s3:prefix", ContextKeyValues: [c.prefix], ContextKeyType: "string" }];
+    const r = tryAws(["iam", "simulate-principal-policy", "--cli-input-json", JSON.stringify(input)]);
+    const decision = r.ok ? r.value.EvaluationResults[0].EvalDecision : `error ${r.error}`;
+    const got = decision === "allowed" ? "allowed" : /Deny$/.test(decision) ? "denied" : decision;
+    if (got !== c.expect) wrong.push(`${c.role} ${c.action} on ${c.resource.replace(/^arn:aws:[a-z0-9]+:[a-z0-9-]*:\d*:/, "")}${c.prefix ? ` (${c.prefix})` : ""}: ${got}, expected ${c.expect}`);
+  }
+  summary.iam = { ran: true, cases: cases.length, allowedExpected: cases.filter((c) => c.expect === "allowed").length, deniedExpected: cases.filter((c) => c.expect === "denied").length, wrong };
+  failures.push(...wrong.map((w) => `iam: ${w}`));
+}
+
+export async function run(check) {
+  const summary = { check, target: { account: TARGET.account, region: TARGET.region, stack: TARGET.stack } }, failures = [];
+  identity(summary, failures);
+  if (summary.caller?.account === TARGET.account) {
+    const s = stack(summary, failures);
+    if (s) {
+      if (["baseline", "flags-outputs", "preflight", "postflight"].includes(check)) { lambdaFlags(summary, failures, s.outputs); parameters(summary, failures); }
+      if (["baseline", "preflight", "postflight"].includes(check)) await smoke(summary, failures);
+      if (["flags-outputs", "postflight"].includes(check)) outputsCheck(summary, failures, s.outputs);
+      if (["iam", "postflight"].includes(check)) iam(summary, failures, s.outputs, s.id);
+    }
+  }
+  summary.result = failures.length ? "FAIL" : "PASS";
+  summary.failures = failures;
+  return summary;
+}
+
+function markdown(s) {
+  const lines = [`### Dev verification: ${s.check}: ${s.result}`, "", "```json", JSON.stringify(s, null, 2), "```"];
+  return lines.join("\n") + "\n";
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const check = process.argv[2];
+  if (!CHECKS.includes(check) || process.argv.length !== 3) { console.error(`usage: dev-verify.mjs <${CHECKS.join("|")}>`); process.exit(2); }
+  const summary = await run(check);
+  console.log(JSON.stringify(summary, null, 2));
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown(summary));
+  process.exit(summary.result === "PASS" ? 0 : 1);
+}

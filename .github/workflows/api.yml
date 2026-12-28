@@ -17,7 +17,7 @@ on:
       action:
         description: "deploy (as before), or a read-only dev verification (dev branch only)"
         type: choice
-        options: [deploy, verify-baseline, verify-flags-outputs, verify-iam, verify-postflight]
+        options: [deploy, verify-baseline, verify-flags-outputs, verify-iam, verify-postflight, stage2-probe, stage2-plan, stage2-release]
         default: deploy
 concurrency:
   group: api-${{ github.ref }}
@@ -77,6 +77,10 @@ jobs:
           npx tsx scripts/check-prod-unchanged.ts FETCH_HEAD
       - name: Dev verification offline test (fake AWS CLI, no AWS)
         run: node infra/aws/verify/dev-verify.test.mjs
+      - name: Stage 2 probe and environment checks, offline tests (no AWS, no GitHub)
+        run: |
+          node infra/aws/verify/stage2-probe.test.mjs
+          node infra/aws/verify/stage2-environments.test.mjs
 
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
@@ -181,6 +185,146 @@ jobs:
         env:
           KS_VERIFY_DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
         run: node infra/aws/verify/dev-verify.mjs postflight
+  # #155 stage 2 (#153 8160452763, PROPOSED): the dev stage 2 operator workflow, run by hand from the dev branch only.
+  # stage2-probe: the missing-key probe. stage2-plan: the probe, then the read-only cutover plan (findings redacted to
+  # their code: this repository's logs are public). stage2-release: the probe and the curated release's dry run, then,
+  # after a reviewer approves the dev-stage2-release environment, the create-only release.
+  # Each job's AWS session is its own stage 2 role (infra/aws/cdk/lib/stage2-ci.ts), which trusts only its GitHub
+  # environment; both environments accept only the dev branch. There is no free-form input: the choice above is all.
+  stage2-read:
+    if: github.event_name == 'workflow_dispatch' && startsWith(inputs.action, 'stage2-') && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    environment: dev-stage2-plan
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: The stage 2 environments are protected (before any AWS session)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node infra/aws/verify/stage2-environments.mjs
+      - uses: actions/setup-dotnet@v4
+        if: inputs.action != 'stage2-probe'
+        with:
+          dotnet-version: 10.0.x
+      - name: Build the stage 2 tools (before any AWS session)
+        if: inputs.action != 'stage2-probe'
+        run: dotnet build tools/PlacementHttp -c Release
+      - name: Curated sounds (ks-content 22ce432, public)
+        if: inputs.action == 'stage2-release'
+        uses: actions/checkout@v4
+        with:
+          repository: mycloudaccount/ks-content
+          ref: 22ce4328ad2a1e46b9918f3f7d508c32ae158962
+          path: stage2-inputs/ks-content
+          sparse-checkout: sounds
+          persist-credentials: false
+      - name: Curated pictures (ks-game-editor 51af7f9, private; read-only token of this environment)
+        if: inputs.action == 'stage2-release'
+        uses: actions/checkout@v4
+        with:
+          repository: mycloudaccount/ks-game-editor
+          ref: 51af7f9d60233d4edb891b07dd6f6bbaf74d51cf
+          token: ${{ secrets.KS_EDITOR_READ_TOKEN }}
+          path: stage2-inputs/ks-game-editor
+          sparse-checkout: docs/concept-art/scene-environments
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::897154406373:role/KingdomStackApiDev-Stage2Plan
+          role-duration-seconds: 1800
+          aws-region: us-east-1
+      - name: Missing-key probe (first; a 403 is a safe stop)
+        run: node infra/aws/verify/stage2-probe.mjs plan
+      - name: Cutover plan (read only; findings redacted)
+        if: inputs.action == 'stage2-plan'
+        env:
+          KS_CUTOVER_REDACT: "1"
+        run: dotnet run -c Release --no-build --project tools/PlacementHttp -- --cutover plan
+      - name: Curated release dry run (read only)
+        if: inputs.action == 'stage2-release'
+        env:
+          KS_CURATED_IMAGES: stage2-inputs/ks-game-editor/docs/concept-art/scene-environments
+          KS_CONTENT_DIR: stage2-inputs/ks-content
+        run: |
+          set -o pipefail
+          bucket=$(aws cloudformation describe-stacks --stack-name KingdomStackApiDev --query "Stacks[0].Outputs[?OutputKey=='MediaBucketName'].OutputValue" --output text)
+          [[ "$bucket" =~ ^kingdomstackapidev-creatormedia[0-9a-f]{8}-[a-z0-9]+$ ]] || { echo "unexpected media bucket"; exit 1; }
+          dotnet run -c Release --no-build --project tools/PlacementHttp -- --curated-release --bucket "$bucket" | tee dry-run.txt
+          grep -q "verified 33, written 0," dry-run.txt
+  stage2-release:
+    needs: stage2-read
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'stage2-release' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    # A reviewer approves this environment after reading stage2-read's dry run; its token exists only then.
+    environment: dev-stage2-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: The stage 2 environments are protected (before any AWS session)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node infra/aws/verify/stage2-environments.mjs
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build the stage 2 tools (before any AWS session)
+        run: dotnet build tools/PlacementHttp -c Release
+      - name: Curated sounds (ks-content 22ce432, public)
+        uses: actions/checkout@v4
+        with:
+          repository: mycloudaccount/ks-content
+          ref: 22ce4328ad2a1e46b9918f3f7d508c32ae158962
+          path: stage2-inputs/ks-content
+          sparse-checkout: sounds
+          persist-credentials: false
+      - name: Curated pictures (ks-game-editor 51af7f9, private)
+        uses: actions/checkout@v4
+        with:
+          repository: mycloudaccount/ks-game-editor
+          ref: 51af7f9d60233d4edb891b07dd6f6bbaf74d51cf
+          token: ${{ secrets.KS_EDITOR_READ_TOKEN }}
+          path: stage2-inputs/ks-game-editor
+          sparse-checkout: docs/concept-art/scene-environments
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::897154406373:role/KingdomStackApiDev-Stage2Release
+          role-duration-seconds: 1800
+          aws-region: us-east-1
+      - name: Missing-key probe (first; a 403 is a safe stop)
+        run: node infra/aws/verify/stage2-probe.mjs release
+      - name: Curated release (create-only), then a rerun that must write nothing
+        env:
+          KS_CURATED_IMAGES: stage2-inputs/ks-game-editor/docs/concept-art/scene-environments
+          KS_CONTENT_DIR: stage2-inputs/ks-content
+        run: |
+          set -o pipefail
+          bucket=$(aws cloudformation describe-stacks --stack-name KingdomStackApiDev --query "Stacks[0].Outputs[?OutputKey=='MediaBucketName'].OutputValue" --output text)
+          [[ "$bucket" =~ ^kingdomstackapidev-creatormedia[0-9a-f]{8}-[a-z0-9]+$ ]] || { echo "unexpected media bucket"; exit 1; }
+          dotnet run -c Release --no-build --project tools/PlacementHttp -- --curated-release --bucket "$bucket" --apply | tee apply.txt
+          grep -q "catalog SHA-256 (CuratedMedia:CatalogSha256): 2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f" apply.txt
+          dotnet run -c Release --no-build --project tools/PlacementHttp -- --curated-release --bucket "$bucket" --apply | tee again.txt
+          grep -q "verified 33, written 0, already there 33" again.txt
+      - name: Create-only is enforced (a curated/ PUT without If-None-Match must be refused)
+        run: |
+          set -o pipefail
+          bucket=$(aws cloudformation describe-stacks --stack-name KingdomStackApiDev --query "Stacks[0].Outputs[?OutputKey=='MediaBucketName'].OutputValue" --output text)
+          if aws s3api put-object --bucket "$bucket" --key curated/v1/create-only-probe --body /dev/null 2> put.err; then echo "the bucket accepted an overwrite-capable PUT"; exit 1; fi
+          grep -q "AccessDenied" put.err
   # #153 8140272787: one allowlisted read-only check against the fixed dev target, run by hand from the dev branch.
   # The dev environment only accepts the dev branch and the deploy role only trusts that environment, so this job can't
   # run from any other branch or a pull request. Its AWS calls run in the CDK lookup role's read-only session.

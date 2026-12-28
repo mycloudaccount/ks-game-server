@@ -1,0 +1,46 @@
+// Offline proof of stage2-environments.mjs: a local server stands in for GitHub's REST API.
+// Run: node infra/aws/verify/stage2-environments.test.mjs
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { judge } from "./stage2-environments.mjs";
+
+let passed = 0;
+const check = (ok, text) => { if (!ok) { console.error(`FAIL stage2-environments: ${text}`); process.exit(1); } console.log(`PASS stage2-environments ${++passed}: ${text}`); };
+const env = (name, extra = {}) => ({ name, can_admins_bypass: false, deployment_branch_policy: { protected_branches: false, custom_branch_policies: true }, protection_rules: [{ type: "branch_policy" }], ...extra });
+const reviewed = (name, prevent = true) => env(name, { protection_rules: [{ type: "branch_policy" }, { type: "required_reviewers", prevent_self_review: prevent, reviewers: [{ type: "User", reviewer: { login: "morgan" } }] }] });
+const dev = { branch_policies: [{ name: "dev", type: "branch" }] };
+
+check(judge("dev-stage2-plan", env("dev-stage2-plan"), dev).length === 0, "the plan environment: dev branch only, no admin bypass: protected");
+check(judge("dev-stage2-release", reviewed("dev-stage2-release"), dev).length === 0, "the release environment: dev branch only, a required reviewer, self-review prevented, no admin bypass: protected");
+check(judge("dev-stage2-plan", null, null)[0] === "dev-stage2-plan doesn't exist", "a missing environment stops (GitHub would create it unprotected)");
+check(judge("dev-stage2-plan", env("dev-stage2-plan", { can_admins_bypass: true }), dev).some((p) => p.includes("bypass")), "admin bypass stops");
+check(judge("dev-stage2-plan", env("dev-stage2-plan"), { branch_policies: [] }).some((p) => p.includes("isn't exactly the dev branch")), "no branch policy stops");
+check(judge("dev-stage2-plan", env("dev-stage2-plan"), { branch_policies: [{ name: "*", type: "branch" }] }).some((p) => p.includes("isn't exactly the dev branch")), "a wildcard branch stops");
+check(judge("dev-stage2-plan", env("dev-stage2-plan"), { branch_policies: [{ name: "dev", type: "tag" }] }).some((p) => p.includes("isn't exactly the dev branch")), "a tag named dev stops");
+check(judge("dev-stage2-plan", env("dev-stage2-plan", { deployment_branch_policy: null }), dev).some((p) => p.includes("custom branch policy")), "all branches allowed stops");
+check(judge("dev-stage2-release", env("dev-stage2-release"), dev).includes("dev-stage2-release: no required reviewer"), "a release environment without a reviewer stops");
+check(judge("dev-stage2-release", reviewed("dev-stage2-release", false), dev).some((p) => p.includes("prevent self-review is off")), "a release environment that allows self-approval stops");
+
+// The script end to end against a fake API.
+const state = { "dev-stage2-plan": env("dev-stage2-plan"), "dev-stage2-release": reviewed("dev-stage2-release") };
+const server = createServer((req, res) => {
+  const m = /^\/repos\/mycloudaccount\/ks-game-server\/environments\/([^/]+)(\/deployment-branch-policies)?$/.exec(req.url);
+  const e = m && state[m[1]];
+  if (!e) { res.writeHead(404); res.end("{}"); return; }
+  res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(m[2] ? dev : e));
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const script = join(dirname(fileURLToPath(import.meta.url)), "stage2-environments.mjs");
+const run = () => new Promise((resolve) => {
+  const p = spawn(process.execPath, [script], { env: { ...process.env, KS_STAGE2_GITHUB_API: `http://127.0.0.1:${server.address().port}`, GITHUB_TOKEN: "", GITHUB_STEP_SUMMARY: "" } });
+  let out = ""; p.stdout.on("data", (d) => (out += d)); p.on("close", (code) => resolve({ code, summary: JSON.parse(out) }));
+});
+let r = await run();
+check(r.code === 0 && r.summary.result === "PASS", "both environments protected: PASS");
+delete state["dev-stage2-release"];
+r = await run();
+check(r.code === 1 && r.summary.environments["dev-stage2-release"] === "NOT PROTECTED", "a missing release environment: STOP");
+server.close();
+console.log(`STAGE2 ENVIRONMENTS ALL PASS (${passed})`);

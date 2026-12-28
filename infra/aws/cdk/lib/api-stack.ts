@@ -11,6 +11,7 @@ import { Construct } from "constructs";
 import { CreatorMedia } from "./creator-media.js";
 import { PublishingCatalog } from "./publishing-catalog.js";
 import { CutoverOps } from "./cutover-ops.js";
+import { Stage2Ci } from "./stage2-ci.js";
 
 export interface KingdomStackApiStackProps extends cdk.StackProps {
   /** "dev" or "prod"; used in SSM parameter paths. */
@@ -53,6 +54,12 @@ export interface KingdomStackApiStackProps extends cdk.StackProps {
    * bucket and the MFA-only operator role scoped to this stack's resources. Needs `publishingCatalog`.
    */
   cutoverOps?: boolean;
+  /**
+   * #155 stage 2 (#153 8160452763, proposed; dev only): the GitHub Actions identities of the stage 2 workflow, a
+   * read-only plan role and a create-only curated release role, each trusted by exactly one GitHub environment of this
+   * repository. The human MFA roles are unchanged. Needs `cutoverOps` and `creatorMedia`.
+   */
+  stage2Ci?: boolean;
 }
 
 /**
@@ -201,9 +208,10 @@ function handler(event) {
       ? new CreatorMedia(this, "CreatorMedia", { stage: props.stage, api: fn, ...props.creatorMedia })
       : undefined;
     const catalog = props.publishingCatalog ? new PublishingCatalog(this, "PublishingCatalog", { stage: props.stage, api: fn }) : undefined;
+    let cutover: CutoverOps | undefined;
     if (props.cutoverOps) {
       if (!catalog) throw new Error("cutoverOps needs publishingCatalog");
-      new CutoverOps(this, "CutoverOps", {
+      cutover = new CutoverOps(this, "CutoverOps", {
         stage: props.stage,
         api: fn,
         dataBucket: bucket,
@@ -212,6 +220,22 @@ function handler(event) {
         flagParameterArn: parameterArn(`${configPath}/PublishingCatalog/Enabled`),
         mediaFlagParameterArns: ["CuratedMedia", "CreatorLibrary"].map((s) => parameterArn(`${configPath}/${s}/Enabled`)),
         workerQueue: creatorMedia?.queue,
+      });
+    }
+    if (props.stage2Ci) {
+      if (!cutover || !catalog || !creatorMedia) throw new Error("stage2Ci needs cutoverOps, publishingCatalog and creatorMedia");
+      new Stage2Ci(this, "Stage2Ci", {
+        stage: props.stage,
+        api: fn,
+        dataBucket: bucket,
+        chunksBucket,
+        catalog,
+        backupBucket: cutover.backup,
+        mediaBucket: creatorMedia.bucket,
+        curatedPrefix: props.creatorMedia?.curated?.prefix ?? "curated/v1/",
+        flagParameterArn: parameterArn(`${configPath}/PublishingCatalog/Enabled`),
+        mediaFlagParameterArns: ["CuratedMedia", "CreatorLibrary"].map((s) => parameterArn(`${configPath}/${s}/Enabled`)),
+        workerQueue: creatorMedia.queue,
       });
     }
 

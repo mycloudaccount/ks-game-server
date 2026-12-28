@@ -141,7 +141,9 @@ internal static class CutoverAws
             "rollback" => await runner.RollbackAsync(Optional("--confirm"), default),
             _ => throw new ArgumentException("command: plan, apply, recover, rollback-check or rollback"),
         };
-        foreach (var line in report.Lines) Console.WriteLine(line);
+        // KS_CUTOVER_REDACT=1 (the stage 2 workflow, whose log is public): findings keep only their code.
+        var redact = System.Environment.GetEnvironmentVariable("KS_CUTOVER_REDACT") == "1";
+        foreach (var line in report.Lines) Console.WriteLine(redact ? CutoverRunner.Redact(line) : line);
         Console.WriteLine($"{report.Command}: {report.Outcome.ToString().ToUpperInvariant()}");
         return report.Outcome switch { CutoverOutcome.Done => 0, CutoverOutcome.Stopped => 1, CutoverOutcome.Refused => 2, _ => 3 };
     }

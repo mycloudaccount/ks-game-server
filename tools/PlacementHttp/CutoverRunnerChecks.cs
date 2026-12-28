@@ -233,8 +233,24 @@ internal static class CutoverRunnerChecks
         }
         foreach (var arn in new[] { "arn:aws:sts::897154406373:assumed-role/KingdomStackApiDev-ApiServiceRole1A2B/KingdomStackApiDev-Api", "arn:aws:iam::897154406373:user/admin", "arn:aws:sts::897154406373:assumed-role/KingdomStackApiDev-CutoverOpsOperatorRoleABC123-other/x" })
             Require((await Runner(rig, identity: new Identity(arn: arn)).ApplyAsync(Dev.Phrase, default)).Outcome == CutoverOutcome.Refused, $"the caller {arn} is refused");
+        // #155 stage 2: the workflow's read-only role may run the plan and nothing else.
+        var withPlan = new Dictionary<string, string>(Outputs) { ["Stage2PlanRoleArn"] = "arn:aws:iam::897154406373:role/KingdomStackApiDev-Stage2CiPlanRoleABC" };
+        var devPlan = CutoverTarget.FromOutputs(withPlan, CutoverTarget.DevAccount, CutoverTarget.DevRegion, new Dictionary<string, string?>()).Target!;
+        var planSession = new Identity(arn: "arn:aws:sts::897154406373:assumed-role/KingdomStackApiDev-Stage2CiPlanRoleABC/GitHubActions");
+        var byPlanRole = await Runner(rig, devPlan, planSession).PlanAsync(default);
+        Require(byPlanRole.Ok && byPlanRole.Lines.Any(l => l.StartsWith("caller: ") && l.Contains("Stage2CiPlanRoleABC")), "the plan role runs the plan: " + Show(byPlanRole));
+        Require((await Runner(rig, devPlan, planSession).ApplyAsync(devPlan.Phrase, default)).Outcome == CutoverOutcome.Refused
+            && (await Runner(rig, devPlan, planSession).RollbackAsync(devPlan.RollbackPhrase, default)).Outcome == CutoverOutcome.Refused
+            && (await Runner(rig, devPlan, planSession).RecoverAsync("recover x", default)).Outcome == CutoverOutcome.Refused
+            && (await Runner(rig, devPlan, planSession).RollbackCheckAsync(default)).Outcome == CutoverOutcome.Refused, "the plan role is refused apply, rollback, recover and rollback-check");
+        Require((await Runner(rig, identity: planSession).PlanAsync(default)).Outcome == CutoverOutcome.Refused, "without the stack's Stage2PlanRoleArn output, a plan-role session is refused the plan too");
+        foreach (var bad in new[] { "arn:aws:iam::897154406373:role/KingdomStackApiProd-Stage2CiPlanRole", "arn:aws:iam::111111111111:role/KingdomStackApiDev-Stage2CiPlanRole", Outputs["CutoverOperatorRoleArn"] })
+            Require(CutoverTarget.FromOutputs(new Dictionary<string, string>(Outputs) { ["Stage2PlanRoleArn"] = bad }, CutoverTarget.DevAccount, CutoverTarget.DevRegion, new Dictionary<string, string?>()).Target is null, $"a plan role output {bad} is refused");
+        Require(CutoverRunner.Redact("FINDING duplicate-id owner-scope-123 save my/world.json: two saves claim it") == "FINDING duplicate-id (details redacted)"
+            && CutoverRunner.Redact("FINDING unclassified: games/users/owner-scope-123/x") == "FINDING unclassified (details redacted)"
+            && CutoverRunner.Redact("legacy: 10 objects") == "legacy: 10 objects", "findings are redacted to their code for a public log; other lines are unchanged");
         Require(Writes(rig.S3) == before && rig.Fence.Sets == 0 && rig.Flags.Puts == 0, "nothing written, nothing fenced");
-        Pass("scope: the target comes from the dev stack's exact outputs (a different name, a missing output or another account is refused); the prod data bucket, a prod table, another region, the data bucket as backup and a prod operator role are refused before any call; only a session of the stack's own operator role may run it (the API's role, an IAM user and a look-alike role are refused); nothing is written or fenced");
+        Pass("scope: the target comes from the dev stack's exact outputs (a different name, a missing output or another account is refused); the prod data bucket, a prod table, another region, the data bucket as backup and a prod operator role are refused before any call; only a session of the stack's own operator role may run it (the API's role, an IAM user and a look-alike role are refused); the stage 2 workflow's read-only role (only from the stack's own Stage2PlanRoleArn output) may run the plan and is refused every other command; findings redact to their code for a public log; nothing is written or fenced");
     }
 
     private static async Task Preflight()

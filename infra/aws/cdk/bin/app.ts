@@ -38,6 +38,9 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   publishingCatalog: true,
   // The cutover's backup bucket and its MFA-only operator role, bound to this stack's resources (#71 review).
   cutoverOps: true,
+  // Stage 2's GitHub Actions identities (read-only plan, create-only curated release), each bound to one GitHub
+  // environment of this repository (#153 8160452763). The human MFA roles above are unchanged.
+  stage2Ci: true,
 });
 
 new KingdomStackApiStack(app, "KingdomStackApiProd", {

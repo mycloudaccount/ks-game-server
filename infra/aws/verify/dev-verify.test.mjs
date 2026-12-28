@@ -21,13 +21,14 @@ const stage1 = {
   ChunksBucketName: "chunks-b", CatalogTableName: "catalog-t", CatalogBodiesBucketName: "bodies-b", CutoverBackupBucketName: "backup-b",
   CutoverOperatorRoleArn: `arn:aws:iam::${TARGET.account}:role/operator`, CuratedReleaseRoleArn: `arn:aws:iam::${TARGET.account}:role/release`,
   FunctionName: "api-fn", WorkerQueueUrl: `https://sqs.us-east-1.amazonaws.com/${TARGET.account}/worker-q`, MediaBucketName: "media-b",
+  Stage2PlanRoleArn: `arn:aws:iam::${TARGET.account}:role/stage2-plan`, Stage2ReleaseRoleArn: `arn:aws:iam::${TARGET.account}:role/stage2-release`,
 };
 const fnArn = `arn:aws:lambda:us-east-1:${TARGET.account}:function:api-fn`;
 const OFF = { PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: "false", CreatorLibrary__Enabled: "false" };
 const fixture = ({ account = TARGET.account, role = TARGET.lookupRole, outputs = { WebBucketName: "web", DistributionId: "D1" }, env = {}, params = [], deny = [], flip, fn = {}, template, resourceUpdated = "2026-12-23T16:01:30.000Z" } = {}) => {
   const simulate = {};
   for (const c of safeguardCases(fnArn, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
-  if (outputs.CutoverOperatorRoleArn) for (const c of simulationCases(outputs, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
+  if (outputs.CutoverOperatorRoleArn) for (const c of simulationCases(outputs, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}${c.prefix ? ` ${c.prefix}` : ""}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
   if (flip) simulate[flip] = simulate[flip] === "allowed" ? "explicitDeny" : "allowed";
   return {
     deny, simulate,
@@ -111,8 +112,10 @@ check(r.code === 1 && r.summary.stage1Outputs.missing.join() === "MediaBucketNam
 r = await verify("iam", fixture({ outputs: stage1 }));
 allCalls.push(...r.calls);
 const cases = simulationCases(stage1, stackId);
-check(r.code === 0 && r.summary.iam.cases === cases.length && r.summary.iam.allowedExpected === 35 + 3 && r.summary.iam.deniedExpected === cases.length - 38,
-  `iam simulates the operator's 35 runner calls and the release role's 3 as allowed, and ${cases.length - 38} deletes, media, prod and out-of-prefix cases as denied`);
+const by = (role, expect) => cases.filter((c) => c.role === role && c.expect === expect).length;
+check(r.code === 0 && r.summary.iam.cases === cases.length && by("operator", "allowed") === 35 && by("release", "allowed") === 3 && by("plan", "allowed") === 11 && by("ci-release", "allowed") === 4
+  && by("plan", "denied") === 11 && by("ci-release", "denied") === 5 && cases.every((c) => c.roleArn),
+  `iam simulates ${cases.length} decisions: the operator's 35 runner calls, the human release role's 3, the stage 2 plan role's 11 reads and the stage 2 release role's 4 allowed; the plan role's 11 writes, image-library and role-chaining cases, the release role's 5 out-of-scope cases and the human roles' deletes, media, prod and out-of-prefix cases denied`);
 const flipped = cases.find((c) => c.role === "operator" && c.action === "s3:GetObject" && c.resource.includes("media-b"));
 r = await verify("iam", fixture({ outputs: stage1, flip: `${flipped.roleArn} ${flipped.action} ${flipped.resource}` }));
 allCalls.push(...r.calls);

@@ -12,7 +12,10 @@
 // Exit 0 when every assertion of the check holds, 1 otherwise, 2 on a usage error. The summary is JSON on stdout and,
 // in Actions, Markdown in the step summary.
 import { execFileSync } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const TARGET = Object.freeze({
@@ -27,7 +30,15 @@ export const TARGET = Object.freeze({
   lookupRole: "cdk-hnb659fds-lookup-role-897154406373-us-east-1",
   deployRole: "ks-github-api-deploy",
 });
-export const CHECKS = ["baseline", "flags-outputs", "iam", "preflight", "postflight"];
+export const CHECKS = ["baseline", "flags-outputs", "iam", "preflight", "postflight", "curated"];
+// #155 stage 2 (#153 8165097624): the published curated release, read only.
+export const CURATED = Object.freeze({
+  prefix: "curated/v1/",
+  catalogKey: "curated/v1/curated-media-v1.json",
+  catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f",
+  objects: 34, // 9 pictures, 24 sounds and the catalog
+  probeKey: "curated/v1/create-only-probe",
+});
 // The outputs stage 1 adds, and the ones the stack has today.
 export const STAGE1_OUTPUTS = ["ChunksBucketName", "CatalogTableName", "CatalogBodiesBucketName", "CutoverBackupBucketName", "CutoverOperatorRoleArn",
   "CuratedReleaseRoleArn", "FunctionName", "WorkerQueueUrl", "MediaBucketName",
@@ -269,6 +280,79 @@ export function simulationCases(outputs, stackId) {
   ].map((c) => ({ ...c, roleArn: { operator: op, release: rel, plan: outputs.Stage2PlanRoleArn, "ci-release": outputs.Stage2ReleaseRoleArn }[c.role] }));
 }
 
+/** Whether a bucket policy statement denies, to everyone, a curated/ PUT that carries no If-None-Match. */
+export function createOnlyDeny(statement, bucket) {
+  const list = (v) => (Array.isArray(v) ? v : v === undefined ? [] : [v]);
+  const everyone = statement.Principal === "*" || list(statement.Principal?.AWS).includes("*");
+  const nullKey = Object.entries(statement.Condition?.Null ?? {}).find(([k]) => k.toLowerCase() === "s3:if-none-match")?.[1];
+  return statement.Effect === "Deny" && everyone && list(statement.Action).some((a) => a === "s3:PutObject" || a === "s3:*")
+    && list(statement.Resource).some((r) => r === `arn:aws:s3:::${bucket}/curated/*` || r === `arn:aws:s3:::${bucket}/*`)
+    && String(nullKey) === "true" && Object.keys(statement.Condition ?? {}).length === 1;
+}
+
+/**
+ * The published curated release, read only, as the lookup role (#153 8165097624): the bucket policy's create-only deny,
+ * the objects under the prefix (and that no probe object exists), the catalog's SHA-256, and the IAM simulator's
+ * decisions for the release role with and without If-None-Match, given that bucket policy. The simulator evaluates
+ * policies against the context it is given; it is not a live request and doesn't prove S3's own enforcement.
+ */
+function curated(summary, failures, outputs) {
+  const bucket = outputs.MediaBucketName, role = outputs.Stage2ReleaseRoleArn;
+  if (!bucket || !role) { failures.push("curated: the media bucket or the release role isn't deployed"); return; }
+  const out = (summary.curated = {});
+  const p = tryAws(["s3api", "get-bucket-policy", "--bucket", bucket]);
+  let policy = null;
+  if (!p.ok) failures.push(`curated: bucket policy: ${p.error}`);
+  else {
+    try { policy = JSON.parse(p.value.Policy); } catch { failures.push("curated: the bucket policy isn't JSON"); }
+    const denies = (policy?.Statement ?? []).filter((s) => createOnlyDeny(s, bucket));
+    out.createOnlyDeny = denies.length === 1 ? { sid: denies[0].Sid ?? "(no sid)", action: denies[0].Action, resource: denies[0].Resource, condition: denies[0].Condition } : `${denies.length} matching statements`;
+    if (denies.length !== 1) failures.push(`curated: the bucket policy has ${denies.length} create-only deny statements, expected exactly 1`);
+  }
+  const keys = [];
+  let token;
+  do {
+    const r = tryAws(["s3api", "list-objects-v2", "--bucket", bucket, "--prefix", CURATED.prefix, ...(token ? ["--starting-token", token] : [])]);
+    if (!r.ok) { failures.push(`curated: list ${CURATED.prefix}: ${r.error}`); break; }
+    keys.push(...(r.value?.Contents ?? []).map((o) => o.Key));
+    token = r.value?.NextToken;
+  } while (token);
+  out.objects = keys.length;
+  out.probeObjectPresent = keys.includes(CURATED.probeKey);
+  if (keys.length !== CURATED.objects) failures.push(`curated: ${keys.length} objects under ${CURATED.prefix}, expected ${CURATED.objects}`);
+  if (out.probeObjectPresent) failures.push(`curated: ${CURATED.probeKey} exists (the create-only probe was written)`);
+  const dir = mkdtempSync(join(tmpdir(), "ks-curated-"));
+  try {
+    const file = join(dir, "catalog.json");
+    const g = tryAws(["s3api", "get-object", "--bucket", bucket, "--key", CURATED.catalogKey, file]);
+    if (!g.ok) failures.push(`curated: catalog: ${g.error}`);
+    else {
+      out.catalogSha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
+      if (out.catalogSha256 !== CURATED.catalogSha256) failures.push(`curated: the catalog's SHA-256 ${out.catalogSha256} isn't the pinned ${CURATED.catalogSha256}`);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  if (policy) {
+    const decide = (context) => {
+      const input = { PolicySourceArn: role, ActionNames: ["s3:PutObject"], ResourceArns: [`arn:aws:s3:::${bucket}/${CURATED.prefix}probe`], ResourcePolicy: JSON.stringify(policy),
+        // S3 ARNs carry no account: the bucket and its policy belong to the dev account.
+        ResourceOwner: `arn:aws:iam::${TARGET.account}:root`, ContextEntries: context };
+      const r = tryAws(["iam", "simulate-principal-policy", "--cli-input-json", JSON.stringify(input)]);
+      return r.ok ? r.value.EvaluationResults[0].EvalDecision : `error ${r.error}`;
+    };
+    out.simulated = {
+      withoutIfNoneMatch: decide([]),
+      withIfNoneMatch: decide([{ ContextKeyName: "s3:if-none-match", ContextKeyValues: ["*"], ContextKeyType: "string" }]),
+      note: "IAM policy simulator with the bucket policy as the resource policy; not a live S3 request",
+    };
+    // The simulator may refuse this input (with a resource policy it wants an IAM user as the caller, and this is a
+    // role): a refusal is recorded as a limitation, not evidence either way. A decision that contradicts the policy fails.
+    const unsupported = [out.simulated.withoutIfNoneMatch, out.simulated.withIfNoneMatch].some((d) => d.startsWith("error "));
+    if (unsupported) out.simulated.note += "; the simulator refused the input, so there is no simulated decision (limitation, not a pass)";
+    if (!unsupported && out.simulated.withoutIfNoneMatch !== "explicitDeny") failures.push(`curated: simulated PUT without If-None-Match: ${out.simulated.withoutIfNoneMatch}, expected explicitDeny`);
+    if (!unsupported && out.simulated.withIfNoneMatch !== "allowed") failures.push(`curated: simulated create-only PUT: ${out.simulated.withIfNoneMatch}, expected allowed`);
+  }
+}
+
 /** The trust boundary the checks rely on: the lookup role reads and can't write, the deploy role can't act directly. */
 export function safeguardCases(fnArn, stackId) {
   const a = TARGET.account, region = TARGET.region;
@@ -344,6 +428,7 @@ export async function run(check) {
       if (["baseline", "preflight", "postflight"].includes(check)) await smoke(summary, failures);
       if (["flags-outputs", "postflight"].includes(check)) { outputsCheck(summary, failures, s.outputs); explicitFlagsOff(summary, failures); }
       if (["iam", "postflight"].includes(check)) iam(summary, failures, s.outputs, s.id);
+      if (check === "curated") curated(summary, failures, s.outputs);
     }
   }
   summary.result = failures.length ? "FAIL" : "PASS";

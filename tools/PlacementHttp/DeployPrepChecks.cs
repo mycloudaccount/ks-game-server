@@ -741,10 +741,10 @@ internal static class DeployPrepChecks
     private static async Task Flags()
     {
         var creatorOnly = await StartupRefusal(() => new ApiHost(new FakePublication(), catalog: false, composed: true, settings: new Dictionary<string, string>
-            { ["CreatorLibrary:Enabled"] = "true", ["CreatorLibrary:Bucket"] = "media-dev", ["CreatorLibrary:QueueUrl"] = "https://sqs.invalid/q" }, extraServices: Sqs));
+            { ["CreatorLibrary:Enabled"] = "true", ["CreatorLibrary:Bucket"] = "media-dev", ["CreatorLibrary:QueueUrl"] = "https://sqs.invalid/q", ["CreatorLibrary:AllowedOwners"] = "alice" }, extraServices: Sqs));
         Require(creatorOnly?.Contains("needs the verified catalog registry") == true, "the creator library without the catalog refuses to start: " + creatorOnly?[..Math.Min(300, creatorOnly.Length)]);
         var noMedia = await StartupRefusal(() => Composed(new RecordingS3(), new FakeCatalog(), new Dictionary<string, string>
-            { ["CreatorLibrary:Enabled"] = "true", ["CreatorLibrary:Bucket"] = "media-dev", ["CreatorLibrary:QueueUrl"] = "https://sqs.invalid/q" }, Sqs));
+            { ["CreatorLibrary:Enabled"] = "true", ["CreatorLibrary:Bucket"] = "media-dev", ["CreatorLibrary:QueueUrl"] = "https://sqs.invalid/q", ["CreatorLibrary:AllowedOwners"] = "alice" }, Sqs));
         Require(noMedia?.Contains("needs the server's media") == true, "the creator library with the catalog but without the server's media refuses to start");
         var curatedOnly = await StartupRefusal(() => new ApiHost(new FakePublication(), catalog: false, composed: true, settings: new Dictionary<string, string>
             { ["CuratedMedia:Enabled"] = "true", ["CuratedMedia:Bucket"] = "media-dev", ["CuratedMedia:Prefix"] = "curated/v1/", ["CuratedMedia:CatalogSha256"] = CatalogSha }));
@@ -752,7 +752,15 @@ internal static class DeployPrepChecks
         var unversioned = await StartupRefusal(() => Composed(new RecordingS3(), new FakeCatalog(), new Dictionary<string, string>
             { ["CuratedMedia:Enabled"] = "true", ["CuratedMedia:Bucket"] = "media-dev", ["CuratedMedia:Prefix"] = "curated/", ["CuratedMedia:CatalogSha256"] = CatalogSha }));
         Require(unversioned?.Contains("versioned release prefix") == true, "an unversioned curated prefix refuses to start");
-        Pass("no flag-only path: the creator library without the verified catalog, or without the server's media in it, and the curated release without the catalog each refuse to start (so nothing can be uploaded or picked that the ordinary publish would silently leave out); an unversioned curated prefix refuses too");
+        var creator = new Dictionary<string, string>
+        {
+            ["CuratedMedia:Enabled"] = "true", ["CuratedMedia:Bucket"] = "media-dev", ["CuratedMedia:Prefix"] = CuratedRelease.Prefix, ["CuratedMedia:CatalogSha256"] = CatalogSha,
+            ["CreatorLibrary:Enabled"] = "true", ["CreatorLibrary:Bucket"] = "media-dev", ["CreatorLibrary:QueueUrl"] = "https://sqs.invalid/q",
+        };
+        var unrestricted = await StartupRefusal(() => Composed(new RecordingS3(), new FakeCatalog(), creator, Sqs));
+        var both = await StartupRefusal(() => Composed(new RecordingS3(), new FakeCatalog(), new Dictionary<string, string>(creator) { ["CreatorLibrary:AllowedOwners"] = "alice", ["CreatorLibrary:OpenToAll"] = "true" }, Sqs));
+        Require(unrestricted?.Contains("needs CreatorLibrary:AllowedOwners") == true && both?.Contains("can't both be set") == true, "the creator library without an allowlist (or explicit OpenToAll), or with both, refuses to start");
+        Pass("no flag-only path: the creator library without the verified catalog, or without the server's media in it, and the curated release without the catalog each refuse to start (so nothing can be uploaded or picked that the ordinary publish would silently leave out); an unversioned curated prefix refuses too; the creator library is restricted by default: without CreatorLibrary:AllowedOwners or an explicit OpenToAll (or with both) it refuses to start");
     }
 
     // ---- 5. the whole dev composition ----
@@ -766,6 +774,7 @@ internal static class DeployPrepChecks
         {
             ["CuratedMedia:Enabled"] = "true", ["CuratedMedia:Bucket"] = "media-dev", ["CuratedMedia:Prefix"] = CuratedRelease.Prefix, ["CuratedMedia:CatalogSha256"] = CatalogSha,
             ["CreatorLibrary:Enabled"] = "true", ["CreatorLibrary:Bucket"] = "media-dev", ["CreatorLibrary:QueueUrl"] = "https://sqs.invalid/worker",
+            ["CreatorLibrary:AllowedOwners"] = "alice",
         };
         string version, creatorHash;
         var host = Composed(s3, table, dev, Sqs);
@@ -777,6 +786,14 @@ internal static class DeployPrepChecks
                 "the dev composition: the verified catalog registry, the curated release as its media, the creator library (no decoder, SQS backlog) as its creator source");
             using var alice = host.Client("alice");
             using var guest = host.Client(null);
+            // Restricted activation: only the listed account sees the library; anyone else gets 404 as if it were off.
+            using (var bob = host.Client("bob"))
+            {
+                var bobList = await bob.GetAsync("/api/image-library");
+                var bobAsk = await bob.PostAsJsonAsync("/api/image-library/uploads", new { name = "x", contentType = "image/png", bytes = 10, sha256 = new string('a', 64) });
+                Require(bobList.StatusCode == HttpStatusCode.NotFound && bobAsk.StatusCode == HttpStatusCode.NotFound && (await alice.GetAsync("/api/image-library")).IsSuccessStatusCode,
+                    $"restricted to alice: bob's list and ask answer 404 ({(int)bobList.StatusCode}, {(int)bobAsk.StatusCode}), alice's list answers 200");
+            }
             var media = new S3BlobStore(s3.Client, "media-dev", null);
             var worker = new Function(media);
             var context = new Batch14Checks.Context();
@@ -813,7 +830,7 @@ internal static class DeployPrepChecks
             Require((await guest.GetAsync($"/assets/{version}/{creatorHash}")).IsSuccessStatusCode, "and a player reads the creator variant from the version's copy");
         }
         finally { await host.DisposeAsync(); }
-        Pass("the whole dev composition (catalog + curated release + creator library, worker over the same bucket): upload through the signed PUT and the worker, a framing rendered from its job, a world with the creator picture and curated media saved, previewed and published from the preloads, and its manifest and creator variant served to a player");
+        Pass("the whole dev composition (catalog + curated release + creator library restricted to one account: another account's list and ask answer 404; worker over the same bucket): upload through the signed PUT and the worker, a framing rendered from its job, a world with the creator picture and curated media saved, previewed and published from the preloads, and its manifest and creator variant served to a player");
 
         // Rollback of the creator library: off again, the routes are gone and the published revision still reads.
         var off = Composed(s3, table, new Dictionary<string, string>

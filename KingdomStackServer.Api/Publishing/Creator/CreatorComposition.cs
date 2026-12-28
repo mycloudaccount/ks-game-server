@@ -23,6 +23,13 @@ internal static class CreatorComposition
         var queueUrl = section["QueueUrl"];
         if (string.IsNullOrWhiteSpace(queueUrl)) throw new InvalidOperationException("CreatorLibrary:QueueUrl is required when CreatorLibrary:Enabled is true (the worker backlog is measured there).");
         builder.Services.TryAddAWSService<Amazon.SQS.IAmazonSQS>();
+        // Restricted by default: the library is only for the listed accounts unless OpenToAll is set on purpose.
+        var allowedOwners = (section["AllowedOwners"] ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        var openToAll = section.GetValue("OpenToAll", false);
+        if (allowedOwners.Count == 0 && !openToAll)
+            throw new InvalidOperationException("CreatorLibrary:Enabled needs CreatorLibrary:AllowedOwners (the accounts allowed to upload) or CreatorLibrary:OpenToAll=true.");
+        if (allowedOwners.Count > 0 && openToAll)
+            throw new InvalidOperationException("CreatorLibrary:AllowedOwners and CreatorLibrary:OpenToAll can't both be set.");
         builder.Services.AddSingleton(sp =>
         {
             var s3 = sp.GetRequiredService<IAmazonS3>();
@@ -38,7 +45,7 @@ internal static class CreatorComposition
                     return worlds;
                 },
                 (owner, gameIds, id) => sp.GetRequiredService<WorldRegistry>().Verified?.VersionsHoldingCreatorImage(owner, gameIds, id) ?? [],
-                new CreatorLibraryOptions { Transport = CreatorTransport.Async, RequirePreload = true })
+                new CreatorLibraryOptions { Transport = CreatorTransport.Async, RequirePreload = true, AllowedOwners = openToAll ? null : allowedOwners })
             {
                 Signer = new S3CreatorSigner(s3, bucket),
                 Queue = new S3CreatorQueue(store),

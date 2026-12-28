@@ -81,6 +81,7 @@ internal static class FlagPrecedence
                 ["PublishingCatalog__Enabled"] = "false", ["PublishingCatalog__Table"] = "catalog-table", ["PublishingCatalog__PrivateBucket"] = "catalog-bodies",
                 ["CuratedMedia__Enabled"] = "false", ["CuratedMedia__Bucket"] = "media", ["CuratedMedia__Prefix"] = "curated/v1/", ["CuratedMedia__CatalogSha256"] = new string('a', 64),
                 ["CreatorLibrary__Enabled"] = "false", ["CreatorLibrary__Bucket"] = "media", ["CreatorLibrary__QueueUrl"] = "https://sqs.us-east-1.amazonaws.com/000000000000/worker",
+                ["CreatorLibrary__AllowedOwners"] = "studio-test-identity",
             };
             Dictionary<string, string> Ssm(string value) => new()
             {

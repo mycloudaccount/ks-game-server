@@ -240,7 +240,7 @@ internal static class Batch14Checks
         Require(threw, "enabled without a bucket, startup refuses");
         // Enabled, end to end with the worker function over the same bucket (MemoryS3 stands in for S3).
         var host = new ApiHost(new FakePublication(), catalog: true, media: Batch7Checks.Media(),
-            settings: new Dictionary<string, string> { ["CreatorLibrary:Enabled"] = "true", ["CreatorLibrary:Bucket"] = "media-dev", ["CreatorLibrary:QueueUrl"] = "https://sqs.invalid/worker" },
+            settings: new Dictionary<string, string> { ["CreatorLibrary:Enabled"] = "true", ["CreatorLibrary:Bucket"] = "media-dev", ["CreatorLibrary:QueueUrl"] = "https://sqs.invalid/worker", ["CreatorLibrary:AllowedOwners"] = "alice" },
             extraServices: services =>
             {
                 services.RemoveAll<Amazon.SQS.IAmazonSQS>();

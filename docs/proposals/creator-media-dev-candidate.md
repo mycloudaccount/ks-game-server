@@ -1,0 +1,104 @@
+# Dev deployment candidate: exact sequence and checks (#155, proposal)
+
+Status: **a candidate for review. Nothing here is authorized.** No AWS call has been made. Each step below needs Morgan's approval of the staged scope, Hazel's review, and a `CLAIM dev` on #153 under AGENTS.md. Stop at the first failed check and roll that step back.
+
+**The candidate:** this branch's head plus [`creator-media-dev.patch`](creator-media-dev.patch), as one commit on `rosie/155-dev-candidate`. Its draft PR into `dev` runs the API workflow's build job only (pull requests never deploy). That job:
+- builds the API and the worker;
+- runs the world tests;
+- synthesizes both stacks;
+- runs the plan checks and `check-prod-unchanged.ts` against `main`.
+
+With the patch, `bin/app.ts` gives only the dev stage `creatorMedia`, `publishingCatalog` and `cutoverOps`. Every API flag is `false` in the environment, and SSM decides (rollout §2).
+
+Placeholders:
+- `<OUT:Name>` is a `KingdomStackApiDev` CloudFormation output.
+- `<run>` is the run id the runner prints.
+- `<test-scope>` is the dev Studio test identity's scope key: its normalized Cognito `sub`, the `{scope}` in its `user-games/games/users/{scope}/` prefix. It is never posted or committed; it goes straight into SSM.
+
+## 0. Preflight (no change)
+1. `CLAIM dev` on #153 with Morgan's approval link and the expected impact (below). Confirm the previous owner stopped.
+2. Check that no run is queued or in progress in either repository: `gh run list -R mycloudaccount/ks-game-server --branch dev --limit 5` and `gh run list -R mycloudaccount/ks-game-editor --branch dev --limit 5`.
+3. **Every legacy writer listed and quiet:**
+   - the dev API function, which the runner fences;
+   - any local service pointed at the dev bucket, including ks-game-server's `tools/azure-to-s3/run-test-api.ps1`, which must be stopped and confirmed on #153;
+   - the creator worker and sweep: the media flags must be off and the queue empty (the runner checks both);
+   - nothing scheduled writes the legacy prefixes.
+4. Verify the Studio test identity before any write.
+
+Expected impact, to state in the claim:
+- stage 1 adds resources only;
+- the stage 3 cutover takes the dev API down (429) for a few minutes in an announced window;
+- stage 4 opens uploads to the test identity only.
+
+## 1. Infrastructure (merge the candidate PR at its reviewed head SHA)
+| Check | Command | Pass |
+| --- | --- | --- |
+| Deployed | the API workflow run for the merge | green; the deployed SHA is the reviewed one |
+| Outputs | `aws cloudformation describe-stacks --stack-name KingdomStackApiDev --query "Stacks[0].Outputs"` | `ChunksBucketName`, `CatalogTableName`, `CatalogBodiesBucketName`, `CutoverBackupBucketName`, `CutoverOperatorRoleArn`, `FunctionName`, `WorkerQueueUrl`, `MediaBucketName` present |
+| Flags off | `aws lambda get-function-configuration --function-name <OUT:FunctionName> --query "Environment.Variables"` and `aws ssm get-parameters-by-path --path /kingdom-stack/dev/config --recursive --query "Parameters[?contains(Name,'Enabled')]"` | every `*__Enabled` is `false`; no `Enabled` parameter is `true` |
+| Nothing changed for users | open the dev site; `GET /api/worlds`; load a published world | Explorer loads (its `/assets/*` files come from the site bucket); worlds and chunks as before |
+| Operator role (simulate) | `aws iam simulate-principal-policy --policy-source-arn <OUT:CutoverOperatorRoleArn>` with the runner's actions on the stack's resources, and with `s3:DeleteObject`, `dynamodb:DeleteItem`, `ssm:DeleteParameter` and a prod resource | the runner's actions are allowed on exactly the dev resources; every delete and every prod resource is denied |
+| Assume the role | `aws sts assume-role --role-arn <OUT:CutoverOperatorRoleArn> --role-session-name rosie-cutover --serial-number <mfa> --token-code <code>`, then `aws sts get-caller-identity` | an `assumed-role/<role name>/rosie-cutover` session; without MFA it is refused |
+
+Roll back: revert the merge on `dev`. The new buckets and table are RETAIN and empty.
+
+## 2. Plan and curated release (as the operator role)
+1. Run `dotnet run -c Release --project tools/PlacementHttp -- --cutover plan`. Pass:
+   - the caller is the operator session;
+   - the counts of saves, bundles, worlds, progress and chunks are plausible and under the bounds (50,000 objects, 64 MB each, 2 GB in total);
+   - no finding;
+   - the flag is `unset` or `false`, and the reserved concurrency is recorded;
+   - the exact phrase is printed.
+2. Run `--curated-release --bucket <OUT:MediaBucketName>` (dry run), then add `--apply`, with KS_CURATED_IMAGES and KS_CONTENT_DIR set. Pass:
+   - 33 verified;
+   - written, then a second run writes nothing;
+   - the catalog SHA-256 printed equals `2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f`.
+
+## 3. Cutover (announced window, as the operator role, one operator only)
+1. Post the window on #153.
+2. Run `--cutover apply --confirm "cut over kingdom-stack-dev-897154406373 to <OUT:CatalogTableName>"`.
+3. **DONE (exit 0):** the flag is `true`, read back; the configuration update is confirmed; the reserved concurrency is the original, read back; the journal is `released`.
+4. **STOPPED (exit 1):** nothing changed. Read the reason, fix it, and run `apply` again (it resumes).
+5. **HELD (exit 3):** the fence stays on.
+   - Read `cutover/journal.json` (`aws s3 cp s3://<OUT:CutoverBackupBucketName>/cutover/journal.json -`).
+   - Never start a second operator. The journal's compare-and-swap refuses one anyway.
+   - Then run `--cutover recover --confirm "recover <run>"`.
+   - Recover never unlocks on a guess. If it holds again, keep the API fenced and decide on #153.
+6. **Verify (D11, D12):**
+   - `aws ssm get-parameter --name /kingdom-stack/dev/config/PublishingCatalog/Enabled` is `true`;
+   - `aws lambda get-function-concurrency --function-name <OUT:FunctionName>` equals what the plan recorded;
+   - legacy world URLs and chunks serve the same bytes as before;
+   - the test identity's saves, stamps, characters, effects and progress read the same;
+   - a disposable world, named uniquely, publishes;
+   - `--cutover rollback-check` lists only that world's changes.
+
+Roll back: run `--cutover rollback --confirm "roll back kingdom-stack-dev-897154406373 from <OUT:CatalogTableName>"`. It is refused while anything was accepted after the cutover (keep the catalog authoritative); otherwise it ends DONE with the flag `false`. Legacy data was never written, and the backup under `cutover/<run>/` is the proof.
+
+## 4. Restricted creator media (D2–D5, the test identity only)
+Uploads are **restricted by default**: `CreatorLibrary:Enabled=true` refuses to start without `CreatorLibrary:AllowedOwners`, or an explicit `CreatorLibrary:OpenToAll=true`. With the list set, every other account gets 404 from every library route, as if the library were off (deploy-prep 20–21).
+
+1. `aws ssm put-parameter --overwrite --type String` for:
+   - `/kingdom-stack/dev/config/CuratedMedia/Enabled=true`;
+   - `/kingdom-stack/dev/config/CreatorLibrary/AllowedOwners=<test-scope>`;
+   - `/kingdom-stack/dev/config/CreatorLibrary/Enabled=true`.
+2. Then force new instances with `aws lambda update-function-configuration --function-name <OUT:FunctionName> --description "creator media restricted <date>"`, and wait for `LastUpdateStatus=Successful`.
+3. Check that a second account (not the test identity) gets 404 from `GET /api/image-library`, and the test identity gets 200.
+4. **D2–D5** (rollout §6) with the test identity, in Specter's dev candidate build, using disposable worlds and pictures with unique names:
+   - D2: a real browser signed PUT, including every refusal and the late retry;
+   - D3: exact CORS;
+   - D4: ARM64 sizing (40 MP JPEG with EXIF 6, PNG, WebP, the 8 MB worst cases), read from the worker's REPORT lines;
+   - D5: poison and retry, and the DLQ alarm.
+5. Then D6–D9 with the test identity.
+
+Roll back: set `CreatorLibrary/Enabled=false` (and `CuratedMedia/Enabled=false` if needed), then force new instances. Published copies keep serving.
+
+**Not in this scope:** `OpenToAll`, or any wider allowlist. Broad upload activation needs its own approval after D2–D9, with the libexpat mitigation reviewed against the D4 runtime evidence.
+
+## 5. Clean up and release
+1. Delete the disposable worlds and pictures through the API as the test identity: unpublish, then delete.
+2. Confirm the DLQ is empty and note the run's cost (D10).
+3. Post `RELEASE dev` on #153 with:
+   - the deployed SHAs and workflow links;
+   - the cutover `<run>` and its outcome;
+   - the flags' final values;
+   - cleanup and write status.

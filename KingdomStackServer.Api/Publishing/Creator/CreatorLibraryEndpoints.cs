@@ -104,12 +104,14 @@ internal sealed class CreatorLibraryEndpoints(CreatorLibrary library) : IOptiona
     }
     private sealed record FramingBody(string? Fit, FocusDto? Focus);
 
-    private static async Task<IResult> Owner(HttpContext c, Func<string, CancellationToken, Task<IResult>> run)
+    private async Task<IResult> Owner(HttpContext c, Func<string, CancellationToken, Task<IResult>> run)
     {
         c.Response.Headers.CacheControl = "private, no-store";
         string owner;
         try { owner = (await c.RequestServices.GetRequiredService<IUserContextProvider>().GetUserContextAsync(c.RequestAborted)).ScopeKey; }
         catch (UnauthorizedAccessException) { return Results.Unauthorized(); }
+        // A restricted activation (the dev test identity only): everyone else sees no library at all.
+        if (library.Limits.AllowedOwners is { } allowed && !allowed.Contains(owner)) return Results.NotFound();
         return await run(owner, c.RequestAborted);
     }
 

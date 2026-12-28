@@ -129,6 +129,11 @@ internal sealed class CreatorLibraryOptions
     public int MaxRenderAttempts { get; init; } = 3;
     /// <summary>At most this many lost framings one sweep of one library queues again (bounds a sweep's work).</summary>
     public int MaxSweepRenders { get; init; } = 8;
+    /// <summary>
+    /// The only accounts (scope keys) that may use the library's routes; everyone else gets 404, as if it were off.
+    /// Null: everyone signed in. The AWS composition requires either this list or an explicit OpenToAll.
+    /// </summary>
+    public IReadOnlySet<string>? AllowedOwners { get; init; }
 }
 
 internal enum CreatorTransport { Inline, Async }

@@ -100,11 +100,16 @@ function parameters(summary, failures) {
   const list = r.value.Parameters ?? [];
   const short = (n) => n.slice(TARGET.configPath.length + 1);
   summary.parameters = {
-    flags: Object.fromEntries(list.filter((p) => flagName(p.Name)).map((p) => [short(p.Name), isTrue(p.Value)]).sort()),
+    flags: Object.fromEntries(list.filter((p) => flagName(p.Name) && (p.Type ?? "String") === "String").map((p) => [short(p.Name), isTrue(p.Value)]).sort()),
     creatorAllowlistEntries: list.filter((p) => /AllowedOwners/.test(p.Name)).reduce((n, p) => n + String(p.Value).split(",").filter((s) => s.trim()).length, 0),
     others: list.filter((p) => !flagName(p.Name) && !/AllowedOwners/.test(p.Name)).map((p) => short(p.Name)).sort(),
   };
   for (const [k, v] of Object.entries(summary.parameters.flags)) if (v && feature(k)) failures.push(`parameter ${k} is true`);
+  // A SecureString (or StringList) flag reads back as ciphertext or a list without decryption (the lookup role denies
+  // kms:Decrypt), so its value can't be judged: report the type and fail closed (#153 8140715504 a).
+  const unreadable = list.filter((p) => flagName(p.Name) && (p.Type ?? "String") !== "String");
+  if (unreadable.length) summary.parameters.unreadableFlags = Object.fromEntries(unreadable.map((p) => [short(p.Name), p.Type]).sort());
+  for (const p of unreadable) failures.push(`parameter ${short(p.Name)} is a ${p.Type}, so its value can't be read; a flag must be a String`);
 }
 
 async function smoke(summary, failures) {

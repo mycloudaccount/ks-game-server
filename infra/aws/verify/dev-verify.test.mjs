@@ -35,7 +35,7 @@ const fixture = ({ account = TARGET.account, outputs = { WebBucketName: "web", D
       "lambda get-function-configuration": { State: "Active", LastUpdateStatus: "Successful", LastModified: "2026-12-23T16:00:00Z", CodeSha256: "abc=", Runtime: "dotnet10", Architectures: ["arm64"],
         Environment: { Variables: { Cognito__ClientSecret: SECRET, Identity__Mode: "Cognito", ...env } } },
       "lambda get-function-concurrency": {},
-      "ssm get-parameters-by-path": { Parameters: params.map(([n, v]) => ({ Name: `${TARGET.configPath}/${n}`, Value: v })) },
+      "ssm get-parameters-by-path": { Parameters: params.map(([n, v, Type = "String"]) => ({ Name: `${TARGET.configPath}/${n}`, Value: v, Type })) },
     },
   };
 };
@@ -87,6 +87,12 @@ check(!r.out.includes(SCOPE) && r.summary.parameters.creatorAllowlistEntries ===
 r = await verify("flags-outputs", fixture({ outputs: stage1, params: [["PublishingCatalog/Enabled", "true"]] }));
 allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.failures.some((f) => f.includes("parameter PublishingCatalog/Enabled is true")), "a true flag in SSM fails the check");
+
+const CIPHER = "AQICAHciphertextNeverPrinted";
+r = await verify("preflight", fixture({ params: [["CreatorLibrary/Enabled", CIPHER, "SecureString"], ["CuratedMedia/Enabled", "false"]] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.parameters.unreadableFlags["CreatorLibrary/Enabled"] === "SecureString" && r.summary.failures.some((f) => f.includes("CreatorLibrary/Enabled is a SecureString")) && !("CreatorLibrary/Enabled" in r.summary.parameters.flags) && !r.out.includes(CIPHER),
+  "a flag stored as a SecureString (unreadable without kms:Decrypt) fails closed with its type reported, never read as false, and its ciphertext is never printed");
 
 // 3. Outputs: after stage 1 every new output must be there.
 r = await verify("flags-outputs", fixture({ outputs: stage1 }));

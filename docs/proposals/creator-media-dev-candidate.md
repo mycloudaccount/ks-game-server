@@ -41,10 +41,10 @@ This adds no new role, permission, secret or environment.
   - The target is fixed: `KingdomStackApiDev`, 897154406373, us-east-1. Only the check name is accepted.
   - AWS calls are limited to `sts get-caller-identity`, `cloudformation describe-stacks`/`describe-stack-resources`, `lambda get-function-configuration`/`get-function-concurrency`, `ssm get-parameters-by-path` under `/kingdom-stack/dev/config`, and `iam simulate-principal-policy`.
   - It also makes two public GETs on the dev site: `/api/worlds` and `/api/auth/dev-session`.
-  - The summary is redacted JSON, written to the log and the step summary. `*Enabled` flags appear as booleans, other variables and parameters by name only, and the creator allowlist as a count. AWS errors are reduced to their code.
+  - The summary is redacted JSON, written to the log and the step summary. `*Enabled` flags appear as booleans (a flag parameter that isn't a plain `String`, such as a `SecureString` the read-only role can't decrypt, fails the check with its type reported, so it is never read as off), other variables and parameters by name only, and the creator allowlist as a count. AWS errors are reduced to their code.
   - A check fails if the session is in another account, the stack isn't `*_COMPLETE`, a #155 flag is true, a stage 1 output is missing (`flags-outputs`, `postflight`), a simulation gives the wrong decision (`iam`, `postflight`: 51 cases), `/api/worlds` doesn't answer 200, or `/api/auth/dev-session` answers 200.
-  - `dev-verify.test.mjs` proves it offline with a fake AWS CLI (18/18), and the build job runs that test.
-- **Stage 1 run:** on a push to `dev`, the deploy job runs `preflight` before `cdk deploy`, and any failure stops the deploy. It runs `postflight` after the deploy. Prod deploys skip both.
+  - `dev-verify.test.mjs` proves it offline with a fake AWS CLI (19/19), and the build job runs that test.
+- **Stage 1 run:** on a push to `dev`, the deploy job runs `preflight` before `cdk deploy`, and any failure stops the deploy. It runs `postflight` after the deploy, even a failed or partial one, so the state is always reported. Prod deploys skip both.
 - **Reusable after stage 1:** `gh workflow run api.yml -R mycloudaccount/ks-game-server --ref dev -f action=verify-baseline`. The other choices are `verify-flags-outputs`, `verify-iam` and `verify-postflight`; `deploy` is the default and behaves as before. The `verify` job runs only on a manual run from `dev`.
 - **Constraint: this can't run before a deployment.**
   - GitHub runs a manual run from the workflow file on the chosen ref, and today's `dev` file has no verification.

@@ -30,6 +30,28 @@ Expected impact, to state in the claim:
 - the stage 3 cutover takes the dev API down (429) for a few minutes in an announced window;
 - stage 4 opens uploads to the test identity only.
 
+## Verification through GitHub Actions (#153 8140261591, 8140272787)
+Nobody working on this has their own AWS identity in 897154406373. The checks below therefore run in the API workflow, through the trust path that already exists:
+- the deploy role `ks-github-api-deploy`;
+- its OIDC trust: `repo:mycloudaccount/ks-game-server:environment:dev`, where the `dev` environment accepts only the `dev` branch;
+- a chained session in the CDK bootstrap lookup role `cdk-hnb659fds-lookup-role-897154406373-us-east-1`. That role is read-only (`ReadOnlyAccess`, with `kms:Decrypt` denied), and the deploy role may already assume it.
+
+This adds no new role, permission, secret or environment.
+- **Script:** `infra/aws/verify/dev-verify.mjs <baseline|flags-outputs|iam|preflight|postflight>`.
+  - The target is fixed: `KingdomStackApiDev`, 897154406373, us-east-1. Only the check name is accepted.
+  - AWS calls are limited to `sts get-caller-identity`, `cloudformation describe-stacks`/`describe-stack-resources`, `lambda get-function-configuration`/`get-function-concurrency`, `ssm get-parameters-by-path` under `/kingdom-stack/dev/config`, and `iam simulate-principal-policy`.
+  - It also makes two public GETs on the dev site: `/api/worlds` and `/api/auth/dev-session`.
+  - The summary is redacted JSON, written to the log and the step summary. `*Enabled` flags appear as booleans, other variables and parameters by name only, and the creator allowlist as a count. AWS errors are reduced to their code.
+  - A check fails if the session is in another account, the stack isn't `*_COMPLETE`, a #155 flag is true, a stage 1 output is missing (`flags-outputs`, `postflight`), a simulation gives the wrong decision (`iam`, `postflight`: 51 cases), `/api/worlds` doesn't answer 200, or `/api/auth/dev-session` answers 200.
+  - `dev-verify.test.mjs` proves it offline with a fake AWS CLI (18/18), and the build job runs that test.
+- **Stage 1 run:** on a push to `dev`, the deploy job runs `preflight` before `cdk deploy`, and any failure stops the deploy. It runs `postflight` after the deploy. Prod deploys skip both.
+- **Reusable after stage 1:** `gh workflow run api.yml -R mycloudaccount/ks-game-server --ref dev -f action=verify-baseline`. The other choices are `verify-flags-outputs`, `verify-iam` and `verify-postflight`; `deploy` is the default and behaves as before. The `verify` job runs only on a manual run from `dev`.
+- **Constraint: this can't run before a deployment.**
+  - GitHub runs a manual run from the workflow file on the chosen ref, and today's `dev` file has no verification.
+  - The `dev` environment, and so the deploy role, refuses every other branch and every pull request.
+  - So the first read-only check is the preflight inside the stage 1 run itself. It reads before anything is deployed and stops the deploy if anything is off.
+  - A standalone check before any deploy needs new authorization from an account administrator, for example a read-only role trusted only for a separate environment. That is not part of this proposal.
+- **Unproven until the first run:** that the lookup role exists with the default bootstrap permissions, and that the deploy role can chain to it without session tags. If not, the preflight fails closed and nothing is deployed.
 ## 1. Infrastructure (merge the candidate PR at its reviewed head SHA)
 | Check | Command | Pass |
 | --- | --- | --- |
@@ -119,7 +141,8 @@ An older Studio has no model for Effects or Story Screens, so its save would dro
   - a raw `POST /api/assets/games` over a save path.
 - **Modes:** catalog and legacy.
 - **Concurrency:** the check reads the exact stored revision the write replaces (the catalog's compare-and-swap, or the legacy object's ETag), so a racing save can't slip between them.
-- **Evidence:** `--studio-fields` 7/7.
+- **Value comparison (#153 8138260466):** an undeclared save must return every stored value unchanged: the Effects object, the opening, each screen by id, and each start or marker screen by scene, list and marker id. So a partial loss or a same-count substitution is refused too. Missing or duplicate ids are compared by position.
+- **Evidence:** `--studio-fields` 9/9.
 - **For the editor rollback (Specter's S7):** worlds saved by the new Studio stay protected while an old Studio is live. Its users see the 409 message ("reload Studio") instead of losing fields.
 ## 5. Clean up and release
 1. Delete the disposable worlds and pictures through the API as the test identity: unpublish, then delete.

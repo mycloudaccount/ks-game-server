@@ -81,11 +81,12 @@ internal static class FlagPrecedence
                 ["PublishingCatalog__Enabled"] = "false", ["PublishingCatalog__Table"] = "catalog-table", ["PublishingCatalog__PrivateBucket"] = "catalog-bodies",
                 ["CuratedMedia__Enabled"] = "false", ["CuratedMedia__Bucket"] = "media", ["CuratedMedia__Prefix"] = "curated/v1/", ["CuratedMedia__CatalogSha256"] = new string('a', 64),
                 ["CreatorLibrary__Enabled"] = "false", ["CreatorLibrary__Bucket"] = "media", ["CreatorLibrary__QueueUrl"] = "https://sqs.us-east-1.amazonaws.com/000000000000/worker",
-                ["CreatorLibrary__AllowedOwners"] = "studio-test-identity",
             };
+            // The restricted test identity is set in SSM only (never in the CDK or a commit).
             Dictionary<string, string> Ssm(string value) => new()
             {
                 [$"{Path}/PublishingCatalog/Enabled"] = value, [$"{Path}/CuratedMedia/Enabled"] = value, [$"{Path}/CreatorLibrary/Enabled"] = value,
+                [$"{Path}/CreatorLibrary/AllowedOwners"] = "studio-test-identity",
             };
 
             ssm.Parameters = [];
@@ -108,6 +109,27 @@ internal static class FlagPrecedence
             var unreachable = await Probe(output, cdk, 9);
             Require(!unreachable.Started, "with SSM unreachable the API doesn't start");
             Pass("SSM unreachable: the API doesn't start at all (no fallback to the environment's values)");
+
+            // The staged dev sequence (creator-media-dev-candidate.md), parameter by parameter, in its order.
+            var stages = new List<(string Name, Dictionary<string, string> Parameters, Func<Result, bool> Expect, string Means)>
+            {
+                ("1 infrastructure", [], r => r.Started && r.Worlds == 200 && r.Library == 404, "everything off"),
+                ("3 cutover", new() { [$"{Path}/PublishingCatalog/Enabled"] = "true" }, r => r.Started && r.Worlds == 503 && r.Library == 404, "the catalog on, no media routes"),
+                ("4a curated", new() { [$"{Path}/PublishingCatalog/Enabled"] = "true", [$"{Path}/CuratedMedia/Enabled"] = "true" }, r => r.Started && r.Library == 404, "curated on, still no library"),
+                ("4b allowlist first", new() { [$"{Path}/PublishingCatalog/Enabled"] = "true", [$"{Path}/CuratedMedia/Enabled"] = "true", [$"{Path}/CreatorLibrary/AllowedOwners"] = "studio-test-identity" }, r => r.Started && r.Library == 404, "the allowlist alone turns nothing on"),
+                ("4c restricted library", Ssm("true"), r => r.Started && r.Library != 404, "the library for the listed account"),
+            };
+            foreach (var (name, parameters, expect, means) in stages)
+            {
+                ssm.Parameters = parameters;
+                var result = await Probe(output, cdk, ssm.Port);
+                Require(expect(result) && result.DevSession == 404, $"stage {name}: {means} (started {result.Started}, worlds {result.Worlds}, library {result.Library}, dev-session {result.DevSession})");
+            }
+            // The wrong order (Enabled before the allowlist) never opens uploads to everyone: the API doesn't start.
+            ssm.Parameters = new() { [$"{Path}/PublishingCatalog/Enabled"] = "true", [$"{Path}/CuratedMedia/Enabled"] = "true", [$"{Path}/CreatorLibrary/Enabled"] = "true" };
+            var unrestricted = await Probe(output, cdk, ssm.Port);
+            Require(!unrestricted.Started, "CreatorLibrary/Enabled without an allowlist: the API doesn't start");
+            Pass("the staged sequence in order: infrastructure (all off), cutover (catalog only), curated, the allowlist alone (nothing new), then the library restricted to the listed account; /api/auth/dev-session answers 404 at every stage; enabling the library before its allowlist doesn't open it to everyone: the API refuses to start, so the allowlist must be set first");
             Console.WriteLine($"FLAGS ALL PASS ({checks})");
             return 0;
         }
@@ -117,7 +139,7 @@ internal static class FlagPrecedence
         }
     }
 
-    private sealed record Result(bool Started, int Worlds, int Library);
+    private sealed record Result(bool Started, int Worlds, int Library, int DevSession = 0);
 
     private static async Task<Result> Probe(string output, Dictionary<string, string> environment, int ssmPort)
     {
@@ -151,7 +173,8 @@ internal static class FlagPrecedence
                     if (!root.IsSuccessStatusCode) { await Task.Delay(500); continue; }
                     using var worlds = await http.GetAsync("/api/worlds");
                     using var library = await http.GetAsync("/api/image-library");
-                    return new Result(true, (int)worlds.StatusCode, (int)library.StatusCode);
+                    using var devSession = await http.GetAsync("/api/auth/dev-session");
+                    return new Result(true, (int)worlds.StatusCode, (int)library.StatusCode, (int)devSession.StatusCode);
                 }
                 catch (HttpRequestException) { await Task.Delay(500); }
                 catch (TaskCanceledException) { await Task.Delay(500); }

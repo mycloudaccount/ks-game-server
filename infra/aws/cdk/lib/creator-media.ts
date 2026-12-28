@@ -44,6 +44,7 @@ export class CreatorMedia extends Construct {
   readonly deadLetters: sqs.Queue;
   readonly worker: lambda.Function;
   readonly sweep: lambda.Function;
+  readonly curatedRelease: iam.Role;
 
   constructor(scope: Construct, id: string, props: CreatorMediaProps) {
     super(scope, id);
@@ -141,6 +142,24 @@ export class CreatorMedia extends Construct {
     const curated = props.curated ?? { prefix: "curated/v1/", catalogSha256: "" };
     if (!/^[a-z0-9-]+(\/[a-z0-9-]+)*\/v[0-9]+\/$/.test(curated.prefix)) throw new Error(`curated.prefix must be a versioned release prefix: ${curated.prefix}`);
     allow(props.api, ["s3:GetObject"], ["curated/"]);
+    // Who writes it: a separate release role, MFA-only, one hour, that may only read and create objects under the
+    // pinned release prefix. The bucket refuses any curated/ write that isn't create-only (If-None-Match: *).
+    this.curatedRelease = new iam.Role(this, "CuratedReleaseRole", {
+      description: `Kingdom Stack ${props.stage}: the curated media release (${curated.prefix}) only (#155)`,
+      assumedBy: new iam.AccountPrincipal(cdk.Stack.of(this).account).withConditions({ Bool: { "aws:MultiFactorAuthPresent": "true" } }),
+      maxSessionDuration: cdk.Duration.hours(1),
+    });
+    this.curatedRelease.addToPolicy(new iam.PolicyStatement({ actions: ["s3:GetObject", "s3:PutObject"], resources: [this.bucket.arnForObjects(`${curated.prefix}*`)] }));
+    this.curatedRelease.addToPolicy(new iam.PolicyStatement({ actions: ["s3:ListBucket"], resources: [this.bucket.bucketArn], conditions: { StringLike: { "s3:prefix": [`${curated.prefix}*`] } } }));
+    this.curatedRelease.addToPolicy(new iam.PolicyStatement({ effect: iam.Effect.DENY, actions: ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutBucketPolicy", "s3:PutLifecycleConfiguration"], resources: ["*"] }));
+    this.bucket.addToResourcePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.DENY,
+      principals: [new iam.AnyPrincipal()],
+      actions: ["s3:PutObject"],
+      resources: [this.bucket.arnForObjects("curated/*")],
+      conditions: { Null: { "s3:if-none-match": "true" } },
+    }));
+    new cdk.CfnOutput(cdk.Stack.of(this), "CuratedReleaseRoleArn", { value: this.curatedRelease.roleArn });
 
     // The API stays OFF: each part appears only when a reviewed activation sets its flag to true through SSM, which
     // the API loads after these environment variables (SSM wins). The defaults here are the rollback state.

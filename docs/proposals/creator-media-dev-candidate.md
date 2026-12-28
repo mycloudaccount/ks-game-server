@@ -34,11 +34,14 @@ Expected impact, to state in the claim:
 | Check | Command | Pass |
 | --- | --- | --- |
 | Deployed | the API workflow run for the merge | green; the deployed SHA is the reviewed one |
-| Outputs | `aws cloudformation describe-stacks --stack-name KingdomStackApiDev --query "Stacks[0].Outputs"` | `ChunksBucketName`, `CatalogTableName`, `CatalogBodiesBucketName`, `CutoverBackupBucketName`, `CutoverOperatorRoleArn`, `FunctionName`, `WorkerQueueUrl`, `MediaBucketName` present |
+| Outputs | `aws cloudformation describe-stacks --stack-name KingdomStackApiDev --query "Stacks[0].Outputs"` | `ChunksBucketName`, `CatalogTableName`, `CatalogBodiesBucketName`, `CutoverBackupBucketName`, `CutoverOperatorRoleArn`, `CuratedReleaseRoleArn`, `FunctionName`, `WorkerQueueUrl`, `MediaBucketName` present |
 | Flags off | `aws lambda get-function-configuration --function-name <OUT:FunctionName> --query "Environment.Variables"` and `aws ssm get-parameters-by-path --path /kingdom-stack/dev/config --recursive --query "Parameters[?contains(Name,'Enabled')]"` | every `*__Enabled` is `false`; no `Enabled` parameter is `true` |
 | Nothing changed for users | open the dev site; `GET /api/worlds`; load a published world | Explorer loads (its `/assets/*` files come from the site bucket); worlds and chunks as before |
-| Operator role (simulate) | `aws iam simulate-principal-policy --policy-source-arn <OUT:CutoverOperatorRoleArn>` with the runner's actions on the stack's resources, and with `s3:DeleteObject`, `dynamodb:DeleteItem`, `ssm:DeleteParameter` and a prod resource | the runner's actions are allowed on exactly the dev resources; every delete and every prod resource is denied |
-| Assume the role | `aws sts assume-role --role-arn <OUT:CutoverOperatorRoleArn> --role-session-name rosie-cutover --serial-number <mfa> --token-code <code>`, then `aws sts get-caller-identity` | an `assumed-role/<role name>/rosie-cutover` session; without MFA it is refused |
+| Operator role (simulate) | `aws iam simulate-principal-policy --policy-source-arn <OUT:CutoverOperatorRoleArn>` with each of the runner's 35 calls on its exact resource (the list `check-creator-plan.mjs` 52 checks offline), and with `s3:DeleteObject`, `dynamodb:DeleteItem`, `ssm:DeleteParameter`, any media-bucket action and a prod resource | all 35 `allowed`; every delete, the media bucket and every prod resource denied |
+| Release role (simulate) | `aws iam simulate-principal-policy --policy-source-arn <OUT:CuratedReleaseRoleArn>` with `s3:ListBucket` (prefix `curated/v1/`), and `s3:GetObject` and `s3:PutObject` on `<OUT:MediaBucketName>/curated/v1/*`; and with `s3:DeleteObject`, `image-library/*`, `quarantine/*` and the data bucket | the three allowed; the rest denied |
+| Create-only release | as the release role, a PUT to `curated/v1/` **without** `If-None-Match: *` | refused (403) by the bucket policy |
+| Assume the roles | `aws sts assume-role --role-arn <OUT:CutoverOperatorRoleArn>` (and `<OUT:CuratedReleaseRoleArn>`) `--role-session-name rosie-cutover --serial-number <mfa> --token-code <code>`, then `aws sts get-caller-identity` | an `assumed-role/<role name>/rosie-cutover` session; without MFA it is refused |
+| No dev auth route | `GET /api/auth/dev-session`, signed in and signed out | not a session: 404 when signed in (the action answers 404 outside Development), 401 when signed out |
 
 Roll back: revert the merge on `dev`. The new buckets and table are RETAIN and empty.
 
@@ -49,7 +52,7 @@ Roll back: revert the merge on `dev`. The new buckets and table are RETAIN and e
    - no finding;
    - the flag is `unset` or `false`, and the reserved concurrency is recorded;
    - the exact phrase is printed.
-2. Run `--curated-release --bucket <OUT:MediaBucketName>` (dry run), then add `--apply`, with KS_CURATED_IMAGES and KS_CONTENT_DIR set. Pass:
+2. **As the release role** (`<OUT:CuratedReleaseRoleArn>`, not the operator role), run `--curated-release --bucket <OUT:MediaBucketName>` (dry run), then add `--apply`, with KS_CURATED_IMAGES and KS_CONTENT_DIR set. Pass:
    - 33 verified;
    - written, then a second run writes nothing;
    - the catalog SHA-256 printed equals `2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f`.
@@ -77,10 +80,12 @@ Roll back: run `--cutover rollback --confirm "roll back kingdom-stack-dev-897154
 ## 4. Restricted creator media (D2–D5, the test identity only)
 Uploads are **restricted by default**: `CreatorLibrary:Enabled=true` refuses to start without `CreatorLibrary:AllowedOwners`, or an explicit `CreatorLibrary:OpenToAll=true`. With the list set, every other account gets 404 from every library route, as if the library were off (deploy-prep 20–21).
 
-1. `aws ssm put-parameter --overwrite --type String` for:
+1. `aws ssm put-parameter --overwrite --type String`, **in this order** (StartupProof `--flags` 5 proves it parameter by parameter):
    - `/kingdom-stack/dev/config/CuratedMedia/Enabled=true`;
-   - `/kingdom-stack/dev/config/CreatorLibrary/AllowedOwners=<test-scope>`;
+   - `/kingdom-stack/dev/config/CreatorLibrary/AllowedOwners=<test-scope>`; on its own it turns nothing on;
    - `/kingdom-stack/dev/config/CreatorLibrary/Enabled=true`.
+
+   Setting `Enabled` without the allowlist never opens uploads to everyone. The API refuses to start instead, so the next new instance would be down: set the allowlist first, and if it ever happens, set `Enabled=false` and force new instances.
 2. Then force new instances with `aws lambda update-function-configuration --function-name <OUT:FunctionName> --description "creator media restricted <date>"`, and wait for `LastUpdateStatus=Successful`.
 3. Check that a second account (not the test identity) gets 404 from `GET /api/image-library`, and the test identity gets 200.
 4. **D2–D5** (rollout §6) with the test identity, in Specter's dev candidate build, using disposable worlds and pictures with unique names:
@@ -92,7 +97,15 @@ Uploads are **restricted by default**: `CreatorLibrary:Enabled=true` refuses to 
 
 Roll back: set `CreatorLibrary/Enabled=false` (and `CuratedMedia/Enabled=false` if needed), then force new instances. Published copies keep serving.
 
-**Not in this scope:** `OpenToAll`, or any wider allowlist. Broad upload activation needs its own approval after D2–D9, with the libexpat mitigation reviewed against the D4 runtime evidence.
+**Not in this scope:** `OpenToAll`, or any wider allowlist.
+
+**`/api/auth/dev-session` is not a deployed session.** At the deployed SHAs (dev `53b3811`, prod `59f50ea`):
+- the route is mapped, but the action returns 404 unless the host is Development;
+- both stacks set `ASPNETCORE_ENVIRONMENT=Production` and `Identity__Mode=Cognito`;
+- the configured-identity mode refuses to start outside Development;
+- `/api/auth/me` is mapped, so Explorer's fallback, which only runs on a 404 from `/me`, isn't reached.
+
+The candidate is the same. StartupProof `--flags` probes the packaged API in Production at every stage, and the route answers 404 at each. Broad upload activation needs its own approval after D2–D9, with the libexpat mitigation reviewed against the D4 runtime evidence.
 
 ## 5. Clean up and release
 1. Delete the disposable worlds and pictures through the API as the test identity: unpublish, then delete.

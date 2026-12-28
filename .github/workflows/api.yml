@@ -251,8 +251,9 @@ jobs:
       - name: Curated release dry run (read only)
         if: inputs.action == 'stage2-release'
         env:
-          KS_CURATED_IMAGES: stage2-inputs/ks-game-editor/docs/concept-art/scene-environments
-          KS_CONTENT_DIR: stage2-inputs/ks-content
+          # Absolute: the tool resolves these against its own working directory (#155 stage 2 run 52382893196).
+          KS_CURATED_IMAGES: ${{ github.workspace }}/stage2-inputs/ks-game-editor/docs/concept-art/scene-environments
+          KS_CONTENT_DIR: ${{ github.workspace }}/stage2-inputs/ks-content
         run: |
           set -o pipefail
           bucket=$(aws cloudformation describe-stacks --stack-name KingdomStackApiDev --query "Stacks[0].Outputs[?OutputKey=='MediaBucketName'].OutputValue" --output text)
@@ -311,8 +312,9 @@ jobs:
         run: node infra/aws/verify/stage2-probe.mjs release
       - name: Curated release (create-only), then a rerun that must write nothing
         env:
-          KS_CURATED_IMAGES: stage2-inputs/ks-game-editor/docs/concept-art/scene-environments
-          KS_CONTENT_DIR: stage2-inputs/ks-content
+          # Absolute: the tool resolves these against its own working directory (#155 stage 2 run 52382893196).
+          KS_CURATED_IMAGES: ${{ github.workspace }}/stage2-inputs/ks-game-editor/docs/concept-art/scene-environments
+          KS_CONTENT_DIR: ${{ github.workspace }}/stage2-inputs/ks-content
         run: |
           set -o pipefail
           bucket=$(aws cloudformation describe-stacks --stack-name KingdomStackApiDev --query "Stacks[0].Outputs[?OutputKey=='MediaBucketName'].OutputValue" --output text)

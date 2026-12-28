@@ -1,5 +1,5 @@
 diff --git a/.github/workflows/api.yml b/.github/workflows/api.yml
-index d6924a1..7640397 100644
+index d6924a1..a2402ee 100644
 --- a/.github/workflows/api.yml
 +++ b/.github/workflows/api.yml
 @@ -10,8 +10,15 @@ on:
@@ -112,12 +112,13 @@ index d6924a1..7640397 100644
        - uses: aws-actions/configure-aws-credentials@v4
          with:
            role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-@@ -97,3 +152,44 @@ jobs:
+@@ -97,3 +152,45 @@ jobs:
        - name: Deploy ${{ env.STACK }}
          working-directory: infra/aws/cdk
          run: npx cdk deploy "$STACK" --require-approval never
++      # Runs after a failed or partial deploy too, so the state is always reported (#153 8140715504 b).
 +      - name: Chain to the CDK lookup role for the postflight (read-only)
-+        if: github.ref_name == 'dev'
++        if: always() && github.ref_name == 'dev'
 +        uses: aws-actions/configure-aws-credentials@v4
 +        with:
 +          role-to-assume: arn:aws:iam::897154406373:role/cdk-hnb659fds-lookup-role-897154406373-us-east-1
@@ -125,7 +126,7 @@ index d6924a1..7640397 100644
 +          role-chaining: true
 +          role-skip-session-tagging: true
 +      - name: Dev postflight (read-only)
-+        if: github.ref_name == 'dev'
++        if: always() && github.ref_name == 'dev'
 +        run: node infra/aws/verify/dev-verify.mjs postflight
 +  # #153 8140272787: one allowlisted read-only check against the fixed dev target, run by hand from the dev branch.
 +  # The dev environment only accepts the dev branch and the deploy role only trusts that environment, so this job can't

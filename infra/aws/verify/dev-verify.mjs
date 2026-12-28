@@ -85,20 +85,65 @@ function functionName(outputs) {
   return api.length === 1 ? api[0].PhysicalResourceId : null;
 }
 
+const time = (s) => Date.parse(String(s ?? "").replace(/([+-]\d\d)(\d\d)$/, "$1:$2"));
+// How long after CloudFormation's last update of the function its LastModified may be (the update call precedes the
+// resource's completion, so normally it is earlier; this only absorbs clock rounding).
+const OUT_OF_BAND_SLACK_MS = 120_000;
+
+/**
+ * The function's environment as CloudFormation deployed it (#153 run 52324857263: the lookup role is denied
+ * kms:Decrypt, so Lambda returns the live environment as an error). Used only when the function provably hasn't been
+ * changed since CloudFormation last updated it: its LastModified is no later than the resource's last update. A flag
+ * that isn't a literal string, a template that can't be read or parsed, or a later change fails closed.
+ */
+function templateEnvironment(name, lastModified, failures) {
+  const res = tryAws(["cloudformation", "describe-stack-resources", "--stack-name", TARGET.stack]);
+  if (!res.ok) { failures.push(`stack resources: ${res.error}`); return null; }
+  const api = res.value.StackResources.filter((x) => x.ResourceType === "AWS::Lambda::Function" && x.PhysicalResourceId === name);
+  if (api.length !== 1) { failures.push("the API function isn't exactly one resource of the stack, so its deployed environment can't be confirmed"); return null; }
+  const deployed = time(api[0].LastUpdatedTimestamp), modified = time(lastModified);
+  if (!Number.isFinite(deployed) || !Number.isFinite(modified)) { failures.push("the function's or its resource's update time can't be read, so its environment can't be confirmed"); return null; }
+  if (modified > deployed + OUT_OF_BAND_SLACK_MS) { failures.push("the API function was changed after CloudFormation last updated it, so its live environment can't be confirmed from the template"); return null; }
+  const t = tryAws(["cloudformation", "get-template", "--stack-name", TARGET.stack, "--template-stage", "Processed"]);
+  if (!t.ok) { failures.push(`stack template: ${t.error}`); return null; }
+  let body = t.value?.TemplateBody;
+  if (typeof body === "string") { try { body = JSON.parse(body); } catch { failures.push("the stack template isn't JSON, so the environment can't be read from it"); return null; } }
+  const vars = body?.Resources?.[api[0].LogicalResourceId]?.Properties?.Environment?.Variables;
+  if (!vars || typeof vars !== "object") { failures.push("the stack template has no environment for the API function"); return null; }
+  const flags = {};
+  for (const [k, v] of Object.entries(vars).filter(([k]) => flagName(k))) {
+    if (typeof v !== "string") failures.push(`template environment ${k} isn't a literal value`);
+    else flags[k] = isTrue(v);
+  }
+  return { flags, names: Object.keys(vars) };
+}
+
 function lambdaFlags(summary, failures, outputs) {
   const name = functionName(outputs);
   if (!name) { failures.push("the API function was not found in the stack"); return; }
   const r = tryAws(["lambda", "get-function-configuration", "--function-name", name]);
   if (!r.ok) { failures.push(`API function configuration: ${r.error}`); return null; }
-  // An environment Lambda can't decrypt for this role comes back as an error instead of variables: fail closed.
-  if (r.value.Environment?.Error) { failures.push(`API function environment unreadable: ${r.value.Environment.Error.ErrorCode ?? "Error"}`); return null; }
-  const env = r.value.Environment?.Variables ?? {};
-  const flags = Object.fromEntries(Object.entries(env).filter(([k]) => flagName(k)).map(([k, v]) => [k, isTrue(v)]).sort());
+  let flags, otherVariables, flagSource = "function";
+  const envError = r.value.Environment?.Error;
+  if (envError) {
+    // The live environment can't be decrypted by this role. Only a denial falls back to the deployed template, and
+    // only for a function unchanged since CloudFormation updated it; anything else fails closed.
+    const code = envError.ErrorCode ?? "Error";
+    const fromTemplate = /AccessDenied/.test(code) ? templateEnvironment(name, r.value.LastModified, failures) : null;
+    if (!fromTemplate) failures.push(`API function environment unreadable: ${code}`);
+    flags = fromTemplate?.flags ?? {};
+    otherVariables = (fromTemplate?.names ?? []).filter((k) => !flagName(k)).sort();
+    flagSource = fromTemplate ? `template (live environment encrypted: ${code}; function unchanged since CloudFormation's last update)` : "unread";
+  } else {
+    const env = r.value.Environment?.Variables ?? {};
+    flags = Object.fromEntries(Object.entries(env).filter(([k]) => flagName(k)).map(([k, v]) => [k, isTrue(v)]));
+    otherVariables = Object.keys(env).filter((k) => !flagName(k)).sort();
+  }
+  flags = Object.fromEntries(Object.entries(flags).sort());
   const c = tryAws(["lambda", "get-function-concurrency", "--function-name", name]);
   summary.function = {
     state: r.value.State, lastUpdateStatus: r.value.LastUpdateStatus, lastModified: r.value.LastModified, codeSha256: r.value.CodeSha256,
-    runtime: r.value.Runtime, architectures: r.value.Architectures, flags,
-    otherVariables: Object.keys(env).filter((k) => !flagName(k)).sort(),
+    runtime: r.value.Runtime, architectures: r.value.Architectures, flags, flagSource, otherVariables,
     reservedConcurrency: c.ok ? (c.value?.ReservedConcurrentExecutions ?? "unreserved") : `unread (${c.error})`,
   };
   for (const [k, v] of Object.entries(flags)) if (v && feature(k)) failures.push(`function environment ${k} is true`);
@@ -193,7 +238,7 @@ export function safeguardCases(fnArn, stackId) {
   const deny = (roleArn, role, action, resource) => ({ roleArn, role, action, resource, expect: "denied" });
   return [
     // Every read the checks make.
-    allow(lookup, "lookup", "cloudformation:DescribeStacks", stackId), allow(lookup, "lookup", "cloudformation:DescribeStackResources", stackId),
+    allow(lookup, "lookup", "cloudformation:DescribeStacks", stackId), allow(lookup, "lookup", "cloudformation:DescribeStackResources", stackId), allow(lookup, "lookup", "cloudformation:GetTemplate", stackId),
     allow(lookup, "lookup", "lambda:GetFunctionConfiguration", fnArn), allow(lookup, "lookup", "lambda:GetFunctionConcurrency", fnArn),
     allow(lookup, "lookup", "ssm:GetParametersByPath", `arn:aws:ssm:${region}:${a}:parameter${TARGET.configPath}`),
     allow(lookup, "lookup", "iam:SimulatePrincipalPolicy", lookup),

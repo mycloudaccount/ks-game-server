@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createOnlyDeny, CURATED, safeguardCases, simulationCases, TARGET, STAGE1_OUTPUTS } from "./dev-verify.mjs";
+import { createOnlyDeny, CURATED, recycleEvidence, safeguardCases, simulationCases, TARGET, STAGE1_OUTPUTS } from "./dev-verify.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, "dev-verify.mjs"), shim = join(here, "dev-verify-shim.mjs");
@@ -26,7 +26,7 @@ const stage1 = {
 };
 const fnArn = `arn:aws:lambda:us-east-1:${TARGET.account}:function:api-fn`;
 const OFF = { PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: "false", CreatorLibrary__Enabled: "false" };
-const fixture = ({ account = TARGET.account, role = TARGET.lookupRole, outputs = { WebBucketName: "web", DistributionId: "D1" }, env = {}, params = [], deny = [], flip, fn = {}, template, resourceUpdated = "2026-12-23T16:01:30.000Z" } = {}) => {
+const fixture = ({ account = TARGET.account, role = TARGET.lookupRole, outputs = { WebBucketName: "web", DistributionId: "D1" }, env = {}, params = [["PublishingCatalog/Enabled", "true"]], deny = [], flip, fn = {}, template, resourceUpdated = "2026-12-23T16:01:30.000Z" } = {}) => {
   const simulate = {};
   for (const c of safeguardCases(fnArn, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
   if (outputs.CutoverOperatorRoleArn) for (const c of simulationCases(outputs, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}${c.prefix ? ` ${c.prefix}` : ""}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
@@ -90,9 +90,9 @@ allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.failures.some((f) => f.includes("CreatorLibrary__Enabled is true")) && r.summary.function.flags.PublishingCatalog__Enabled === false && r.summary.parameters.flags["CuratedMedia/Enabled"] === false,
   "a true flag in the function environment fails the check; false flags read as false");
 check(!r.out.includes(SCOPE) && r.summary.parameters.creatorAllowlistEntries === 1, "the creator allowlist is reported as a count, never its scope keys");
-r = await verify("flags-outputs", fixture({ outputs: stage1, params: [["PublishingCatalog/Enabled", "true"]] }));
+r = await verify("flags-outputs", fixture({ outputs: stage1, params: [["PublishingCatalog/Enabled", "true"], ["CuratedMedia/Enabled", "true"]] }));
 allCalls.push(...r.calls);
-check(r.code === 1 && r.summary.failures.some((f) => f.includes("parameter PublishingCatalog/Enabled is true")), "a true flag in SSM fails the check");
+check(r.code === 1 && r.summary.failures.some((f) => f.includes("parameter CuratedMedia/Enabled is true")) && !r.summary.failures.some((f) => f.includes("parameter PublishingCatalog")), "a media flag true in SSM fails the check; the catalog flag true is the expected post-cutover state");
 
 const CIPHER = "AQICAHciphertextNeverPrinted";
 r = await verify("preflight", fixture({ params: [["CreatorLibrary/Enabled", CIPHER, "SecureString"], ["CuratedMedia/Enabled", "false"]] }));
@@ -305,6 +305,45 @@ r = await verify("curated", refused);
 allCalls.push(...r.calls);
 check(r.code === 0 && r.summary.curated.simulated.withoutIfNoneMatch === "error AccessDenied" && r.summary.curated.simulated.note.includes("limitation, not a pass"),
   "a simulator that refuses the input is recorded as a limitation (no simulated decision), and the statement, object and hash evidence still decide");
+
+// 9b. After the stage 3 cutover (#153 8170087824): the catalog flag on in SSM, exactly "true"; the media flags off; and
+// a function changed only by the cutover's journaled recycle is accepted, anything else still holds.
+for (const [name, params, expect] of [
+  ["absent", [], "parameter PublishingCatalog/Enabled is absent, expected exactly \"true\""],
+  ["false", [["PublishingCatalog/Enabled", "false"]], "parameter PublishingCatalog/Enabled is \"false\", expected exactly \"true\""],
+  ["TRUE", [["PublishingCatalog/Enabled", "TRUE"]], "expected exactly \"true\""],
+]) {
+  r = await verify("preflight", fixture({ params }));
+  allCalls.push(...r.calls);
+  check(r.code === 1 && r.summary.failures.some((f) => f.includes(expect)), `the catalog flag ${name} in SSM fails: after the cutover it must be exactly "true"`);
+}
+r = await verify("preflight", fixture({ params: [["PublishingCatalog/Enabled", "true"], ["CreatorLibrary/Enabled", "true"]] }));
+allCalls.push(...r.calls);
+check(r.code === 1 && r.summary.failures.includes("parameter CreatorLibrary/Enabled is true") && !r.summary.failures.some((f) => f.includes("parameter PublishingCatalog")), "with the catalog on, a media flag on still fails");
+const runId = "0b61a9c107aa01f4";
+const journal = (over = {}) => ({ operation: "apply", runId, phase: "released", targetFlag: "true", previousFlag: null,
+  history: ["2026-12-23T16:04:00.0000000+00:00 fencing", "2026-12-23T16:05:00.1000000+00:00 flag", "2026-12-23T16:05:03.0000000+00:00 recycled", "2026-12-23T16:05:03.5000000+00:00 releasing", "2026-12-23T16:05:04.0000000+00:00 released"], ...over });
+const recycled = { ...encrypted, LastModified: "2026-12-23T16:05:01.000+0000", Description: `apply ${runId} 2026-12-23T16:05:01.2000000+00:00` };
+const postCutover = (fn, j = journal()) => { const fx = fixture({ outputs: stage1, env: OFF, fn, template: tpl(OFF) }); fx.objects = j === null ? {} : { "cutover/journal.json": JSON.stringify(j) }; return fx; };
+r = await verify("postflight", postCutover(recycled));
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.functionChangedAfterDeploy.includes(runId) && r.summary.function.flagSource.includes("only change since CloudFormation's last update is the stage 3 cutover's recycle") && r.summary.function.deployedTemplateFlags.PublishingCatalog__Enabled === false,
+  "a function changed only by the cutover's recycle (journal: released apply to true, flag then recycled then released; description apply <run> <time>; LastModified that second): accepted, reported as such, template flags still literal false");
+for (const [name, fn, j, expect] of [
+  ["no journal", recycled, null, "the cutover journal can't be read"],
+  ["an unfinished journal", recycled, journal({ phase: "recycled" }), "isn't a released apply to true"],
+  ["a rollback's journal", recycled, journal({ operation: "rollback", targetFlag: "false" }), "isn't a released apply to true"],
+  ["another run's description", { ...recycled, Description: `apply ffffffffffffffff 2026-12-23T16:05:01.2000000+00:00` }, journal(), "isn't this cutover's recycle"],
+  ["a description someone else set", { ...recycled, Description: "manual edit" }, journal(), "isn't this cutover's recycle"],
+  ["a change after the recycle", { ...recycled, LastModified: "2026-12-23T17:00:00.000+0000" }, journal(), "a later change"],
+  ["a journal out of order", recycled, journal({ history: ["2026-12-23T16:05:04.0000000+00:00 flag", "2026-12-23T16:05:03.0000000+00:00 recycled", "2026-12-23T16:05:05.0000000+00:00 released"] }), "in order"],
+]) {
+  r = await verify("postflight", postCutover(fn, j));
+  allCalls.push(...r.calls);
+  check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("safe hold") && f.includes(expect)) && !r.out.includes(SECRET), `the hold stands for ${name}`);
+}
+check(recycleEvidence(journal(), recycled.Description, recycled.LastModified) === null && recycleEvidence(journal(), recycled.Description, "2026-12-23T16:05:00.000+0000") !== null,
+  "the function's whole second must contain the recycle's time: a LastModified a second earlier is not the recycle");
 
 // 9. Usage: only the allowlisted check names, nothing else.
 for (const bad of [["deploy"], ["baseline", "--stack-name", "KingdomStackApiProd"], []]) {

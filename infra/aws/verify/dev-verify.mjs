@@ -69,6 +69,10 @@ function tryAws(args) {
 const flagName = (name) => /(^|__|\/)Enabled$/.test(name);
 // The #155 feature flags: any of them true fails a check. Other *Enabled values are reported, not judged.
 export const FEATURE_FLAGS = ["PublishingCatalog", "CuratedMedia", "CreatorLibrary"];
+// #155 after the stage 3 cutover (run 52416079797; #153 8170087824): the catalog is on through SSM, exactly "true".
+// Every other #155 flag must still be off everywhere. The function's own environment keeps PublishingCatalog__Enabled
+// "false" (the CDK rollback default; SSM wins at runtime), so only the SSM parameter is expected on.
+export const EXPECTED_ON = ["PublishingCatalog"];
 const feature = (name) => FEATURE_FLAGS.some((f) => name === `${f}__Enabled` || name === `${f}/Enabled`);
 const isTrue = (v) => String(v).trim().toLowerCase() === "true";
 // A #155 feature flag must be exactly "false" (the pinned CDK plan's literal) or read as true (which fails); anything
@@ -115,7 +119,45 @@ const time = (s) => Date.parse(String(s ?? "").replace(/(\.\d{3})\d+/, "$1").rep
  * changed since CloudFormation last updated it: its LastModified is no later than the resource's last update. A flag
  * that isn't a literal string, a template that can't be read or parsed, or a later change fails closed.
  */
-function templateEnvironment(name, lastModified, failures) {
+/**
+ * Whether the function's only change after CloudFormation's last update is the stage 3 cutover's recycle
+ * (#153 8170087824). The runner's recycle sets Description to "<operation> <run id> <ISO time>" and nothing else, and
+ * journals "recycled" once Lambda reports it Successful. Accepted only when: the backup bucket's cutover/journal.json
+ * is a released apply to "true" whose history has "flag", then "recycled", then "released"; the function's Description
+ * is exactly "apply <that run id> <time>"; and the function's LastModified is that recycle (its whole second contains
+ * the recycle's time, and it is no later than the journaled "recycled"). Anything else returns why it isn't.
+ */
+export function recycleEvidence(journal, description, lastModified) {
+  if (!journal || journal.operation !== "apply" || journal.phase !== "released" || journal.targetFlag !== "true") return "the cutover journal isn't a released apply to true";
+  const at = (phase) => {
+    const e = [...(journal.history ?? [])].reverse().find((h) => typeof h === "string" && h.split(" ")[1] === phase);
+    return e ? time(e.split(" ")[0]) : NaN;
+  };
+  const flagAt = at("flag"), recycledAt = at("recycled"), releasedAt = at("released");
+  if (![flagAt, recycledAt, releasedAt].every(Number.isFinite) || !(flagAt <= recycledAt && recycledAt <= releasedAt)) return "the journal doesn't record flag, recycled and released in order";
+  const m = /^apply ([0-9a-f]{16}) (\S+)$/.exec(String(description ?? ""));
+  if (!m || m[1] !== journal.runId) return "the function's description isn't this cutover's recycle";
+  const setAt = time(m[2]), reported = time(lastModified);
+  const wholeSecond = /\.000([+-]|Z|$)/.test(String(lastModified ?? ""));
+  if (![setAt, reported].every(Number.isFinite)) return "the recycle's or the function's time can't be read";
+  // The update call follows the description's timestamp, and Lambda reports Successful before the journal says recycled.
+  if (!(setAt >= flagAt && reported + (wholeSecond ? 999 : 0) >= setAt && reported <= recycledAt)) return "the function's LastModified isn't this cutover's recycle (a later change)";
+  return null;
+}
+
+function cutoverJournal(outputs) {
+  if (!outputs.CutoverBackupBucketName) return { error: "no CutoverBackupBucketName output" };
+  const dir = mkdtempSync(join(tmpdir(), "ks-journal-"));
+  try {
+    const file = join(dir, "journal.json");
+    const g = tryAws(["s3api", "get-object", "--bucket", outputs.CutoverBackupBucketName, "--key", "cutover/journal.json", file]);
+    if (!g.ok) return { error: g.error };
+    try { return { journal: JSON.parse(readFileSync(file, "utf8")) }; } catch { return { error: "not JSON" }; }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+function templateEnvironment(name, cfg, outputs, failures, summary) {
+  const lastModified = cfg.LastModified;
   const res = tryAws(["cloudformation", "describe-stack-resources", "--stack-name", TARGET.stack]);
   if (!res.ok) { failures.push(`stack resources: ${res.error}`); return null; }
   const api = res.value.StackResources.filter((x) => x.ResourceType === "AWS::Lambda::Function" && x.PhysicalResourceId === name);
@@ -128,7 +170,14 @@ function templateEnvironment(name, lastModified, failures) {
   const modified = /\.000([+-]|Z|$)/.test(String(lastModified ?? "")) ? reported + 999 : reported;
   if (!Number.isFinite(deployed) || !Number.isFinite(modified)) { failures.push("the function's or its resource's update time can't be read, so its environment can't be confirmed"); return null; }
   // CloudFormation's update call sets LastModified before the resource completes, so a deployed function's is earlier.
-  if (!(modified <= deployed)) { failures.push("safe hold: the API function's LastModified is later than CloudFormation's completion of its last update (a possible out-of-band change), so its live environment can't be confirmed from the template"); return null; }
+  let changedBy = null;
+  if (!(modified <= deployed)) {
+    const j = cutoverJournal(outputs);
+    const why = j.journal ? recycleEvidence(j.journal, cfg.Description, lastModified) : `the cutover journal can't be read (${j.error})`;
+    if (why) { failures.push(`safe hold: the API function's LastModified is later than CloudFormation's completion of its last update (a possible out-of-band change), so its live environment can't be confirmed from the template; ${why}`); return null; }
+    changedBy = `the stage 3 cutover's recycle (journal run ${j.journal.runId}, description only)`;
+    summary.functionChangedAfterDeploy = changedBy;
+  }
   const t = tryAws(["cloudformation", "get-template", "--stack-name", TARGET.stack, "--template-stage", "Processed"]);
   if (!t.ok) { failures.push(`stack template: ${t.error}`); return null; }
   let body = t.value?.TemplateBody;
@@ -140,7 +189,7 @@ function templateEnvironment(name, lastModified, failures) {
     if (typeof v !== "string") failures.push(`template environment ${k} isn't a literal value`);
     else { malformedFeature(k, v, "template environment", failures); flags[k] = isTrue(v); }
   }
-  return { flags, names: Object.keys(vars) };
+  return { flags, names: Object.keys(vars), changedBy };
 }
 
 function lambdaFlags(summary, failures, outputs) {
@@ -154,12 +203,12 @@ function lambdaFlags(summary, failures, outputs) {
     // The live environment can't be decrypted by this role. Only a denial falls back to the deployed template, and
     // only for a function unchanged since CloudFormation updated it; anything else fails closed.
     const code = envError.ErrorCode ?? "Error";
-    const fromTemplate = /AccessDenied/.test(code) ? templateEnvironment(name, r.value.LastModified, failures) : null;
+    const fromTemplate = /AccessDenied/.test(code) ? templateEnvironment(name, r.value, outputs, failures, summary) : null;
     if (!fromTemplate) failures.push(`API function environment unreadable: ${code}`);
     flags = fromTemplate?.flags ?? {};
     otherVariables = (fromTemplate?.names ?? []).filter((k) => !flagName(k)).sort();
     flagSource = fromTemplate
-      ? `deployed CloudFormation template, not the live environment (the live environment is encrypted and this role is denied it: ${code}; the function's LastModified is no later than CloudFormation's completion of its last update)`
+      ? `deployed CloudFormation template, not the live environment (the live environment is encrypted and this role is denied it: ${code}; ${fromTemplate.changedBy ? `the function's only change since CloudFormation's last update is ${fromTemplate.changedBy}` : "the function's LastModified is no later than CloudFormation's completion of its last update"})`
       : "unread";
   } else {
     const env = r.value.Environment?.Variables ?? {};
@@ -193,7 +242,11 @@ function parameters(summary, failures) {
     creatorAllowlistEntries: list.filter((p) => /AllowedOwners/.test(p.Name)).reduce((n, p) => n + String(p.Value).split(",").filter((s) => s.trim()).length, 0),
     others: list.filter((p) => !flagName(p.Name) && !/AllowedOwners/.test(p.Name)).map((p) => short(p.Name)).sort(),
   };
-  for (const [k, v] of Object.entries(summary.parameters.flags)) if (v && feature(k)) failures.push(`parameter ${k} is true`);
+  for (const [k, v] of Object.entries(summary.parameters.flags)) if (v && feature(k) && !EXPECTED_ON.includes(k.split("/")[0])) failures.push(`parameter ${k} is true`);
+  for (const f of EXPECTED_ON) {
+    const p = list.find((x) => x.Name === `${TARGET.configPath}/${f}/Enabled`);
+    if (!p || (p.Type ?? "String") !== "String" || p.Value !== "true") failures.push(`parameter ${f}/Enabled is ${p ? JSON.stringify(p.Value) : "absent"}, expected exactly "true" after the cutover`);
+  }
   for (const p of list) if (flagName(p.Name) && (p.Type ?? "String") === "String") malformedFeature(short(p.Name), p.Value, "parameter", failures);
   // A SecureString (or StringList) flag reads back as ciphertext or a list without decryption (the lookup role denies
   // kms:Decrypt), so its value can't be judged: report the type and fail closed (#153 8140715504 a).

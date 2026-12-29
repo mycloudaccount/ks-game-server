@@ -32,8 +32,8 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   creatorMedia: {
     workerCodePath: placeholder("worker"),
     studioOrigins: ["https://dn2b9xiqserj6.cloudfront.net"],
-    // The v1 release: the exact bytes of tools/PlacementHttp/curated/curated-media-v1.json.
-    curated: { prefix: "curated/v1/", catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f" },
+    // The v1 release: the exact bytes of tools/PlacementHttp/curated/curated-media-v1.json. Stage A: on, as bin/app.ts.
+    curated: { prefix: "curated/v1/", catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f", enabled: true },
   },
   publishingCatalog: true,
   cutoverOps: true,

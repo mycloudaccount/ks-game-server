@@ -81,8 +81,8 @@ check(json(env.CreatorLibrary__QueueUrl).includes(queueId), "the API is told the
 const sqsGrants = statementsOf("ApiServiceRole").filter((s) => actionsOf(s).some((a) => a.startsWith("sqs:")));
 check(sqsGrants.length === 1 && json(actionsOf(sqsGrants[0])) === json(["sqs:GetQueueAttributes"]) && json(sqsGrants[0].Resource).includes(queueId) && !json(sqsGrants[0].Resource).includes("DeadLetters"),
   "the API may only read the worker queue's attributes (no send, receive or delete)");
-check(env.CuratedMedia__Enabled === "false" && json(env.CuratedMedia__Bucket).includes(bucketId) && env.CuratedMedia__Prefix === "curated/v1/" && /^[0-9a-f]{64}$/.test(env.CuratedMedia__CatalogSha256 ?? ""),
-  "the API is pinned to the curated release (curated/v1/ and its catalog's SHA-256) but keeps it OFF");
+check(env.CuratedMedia__Enabled === "true" && env.CreatorLibrary__Enabled === "false" && json(env.CuratedMedia__Bucket).includes(bucketId) && env.CuratedMedia__Prefix === "curated/v1/" && /^[0-9a-f]{64}$/.test(env.CuratedMedia__CatalogSha256 ?? ""),
+  "Stage A: the API is pinned to the curated release (curated/v1/ and its catalog's SHA-256) and has it ON by the template literal true; the creator library stays false");
 check(apiFn.MemorySize === 1024 && apiFn.Handler === "KingdomStackServer.Api", "the API function itself is unchanged (1024 MB, same handler)");
 
 const distribution = byType("AWS::CloudFront::Distribution").map(([, r]) => r.Properties.DistributionConfig)[0];

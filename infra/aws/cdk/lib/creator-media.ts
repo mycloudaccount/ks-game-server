@@ -35,7 +35,7 @@ export interface CreatorMediaProps {
   /** Most worker invocations at once: bounds cost and the account's concurrency pool. */
   workerConcurrency?: number;
   /** The curated release the API reads (read-only), pinned by its versioned prefix and its catalog's SHA-256. */
-  curated?: { prefix: string; catalogSha256: string };
+  curated?: { prefix: string; catalogSha256: string; enabled?: boolean };
 }
 
 export class CreatorMedia extends Construct {
@@ -161,12 +161,16 @@ export class CreatorMedia extends Construct {
     }));
     new cdk.CfnOutput(cdk.Stack.of(this), "CuratedReleaseRoleArn", { value: this.curatedRelease.roleArn });
 
-    // The API stays OFF: each part appears only when a reviewed activation sets its flag to true through SSM, which
-    // the API loads after these environment variables (SSM wins). The defaults here are the rollback state.
+    // The creator library stays OFF here: it appears only through a separately reviewed activation. The API loads SSM
+    // after these environment variables (SSM wins), so no media value may exist in SSM (the dev verifier fails on one).
+    // The "false" defaults are the rollback state.
     props.api.addEnvironment("CreatorLibrary__Enabled", "false");
     props.api.addEnvironment("CreatorLibrary__Bucket", this.bucket.bucketName);
     props.api.addEnvironment("CreatorLibrary__QueueUrl", this.queue.queueUrl);
-    props.api.addEnvironment("CuratedMedia__Enabled", "false");
+    // #155 Stage A (#153 8191956720): the curated release alone may be switched on here, by a reviewed template
+    // change on the dev stage only (no SSM value). Its rollback is the reviewed flag-off change, back to "false".
+    if (curated.enabled && !curated.catalogSha256) throw new Error("curated.enabled needs the release's catalogSha256");
+    props.api.addEnvironment("CuratedMedia__Enabled", curated.enabled ? "true" : "false");
     props.api.addEnvironment("CuratedMedia__Bucket", this.bucket.bucketName);
     props.api.addEnvironment("CuratedMedia__Prefix", curated.prefix);
     if (curated.catalogSha256) props.api.addEnvironment("CuratedMedia__CatalogSha256", curated.catalogSha256);

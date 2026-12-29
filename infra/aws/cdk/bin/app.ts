@@ -29,11 +29,15 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   publicOrigin: "https://dn2b9xiqserj6.cloudfront.net",
   tags: { app: "kingdom-stack", env: "dev" },
   // #155 (dev only, reviewed rollout stage 1): the media bucket, worker queue and DLQ, worker and sweep, catalog table
-  // and private bodies, and the /assets/{version}/* behavior. Every API flag stays false here; activation is SSM.
+  // and private bodies, and the /assets/{version}/* behavior. The catalog flag is SSM (PublishingCatalog/Enabled=true).
+  // Stage A (#153 8191956720): the curated release is ON by this reviewed template value; the creator library stays
+  // "false" with no allowlist, and neither media flag has an SSM value. Roll back with the reviewed flag-off change
+  // (enabled: false here and TEMPLATE_ON = [] in the dev verifier), not a plain revert: its preflight must still
+  // accept this "true" as the state before the rollback (PREFLIGHT_EITHER).
   creatorMedia: {
     workerCodePath: path.join(repoRoot, "artifacts", "lambda-creator-worker"),
     studioOrigins: ["https://dn2b9xiqserj6.cloudfront.net"],
-    curated: { prefix: "curated/v1/", catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f" },
+    curated: { prefix: "curated/v1/", catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f", enabled: true },
   },
   publishingCatalog: true,
   // The cutover's backup bucket and its MFA-only operator role, bound to this stack's resources (#71 review).

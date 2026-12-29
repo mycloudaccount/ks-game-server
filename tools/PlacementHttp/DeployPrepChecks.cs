@@ -47,6 +47,7 @@ internal static class DeployPrepChecks
         await LatePut();
         await Flags();
         await WholeDev();
+        await CuratedRollback();
         Console.WriteLine($"DEPLOY-PREP ALL PASS ({passed})");
     }
 
@@ -847,5 +848,102 @@ internal static class DeployPrepChecks
         }
         finally { await off.DisposeAsync(); }
         Pass("creator library rollback: turned off (catalog and curated still on), its routes are gone, and the already published revision's manifest and creator variant still read; the world stays published");
+    }
+
+    /// <summary>Every bytesHash a published manifest pins (images' variants and sounds).</summary>
+    private static List<string> Hashes(JsonNode? node)
+    {
+        var found = new List<string>();
+        void Walk(JsonNode? n)
+        {
+            if (n is JsonObject o) foreach (var (k, v) in o) { if (k == "bytesHash" && v is JsonValue s) found.Add(s.GetValue<string>()); else Walk(v); }
+            else if (n is JsonArray a) foreach (var v in a) Walk(v);
+        }
+        Walk(node);
+        return found.Distinct().ToList();
+    }
+
+    /// <summary>
+    /// #155 Stage A (#153 8191956720): the curated release on by the template value alone (creator library off, no
+    /// allowlist), then its rollback (the template back to "false"), then its re-activation, over the same stores.
+    /// </summary>
+    private static async Task CuratedRollback()
+    {
+        var s3 = new RecordingS3();
+        await Released(s3);
+        var table = new FakeCatalog();
+        // The dev template's values: the release pinned, the creator library known but "false".
+        Dictionary<string, string> Template(bool curated) => new()
+        {
+            ["CuratedMedia:Enabled"] = curated ? "true" : "false", ["CuratedMedia:Bucket"] = "media-dev", ["CuratedMedia:Prefix"] = CuratedRelease.Prefix, ["CuratedMedia:CatalogSha256"] = CatalogSha,
+            ["CreatorLibrary:Enabled"] = "false", ["CreatorLibrary:Bucket"] = "media-dev", ["CreatorLibrary:QueueUrl"] = "https://sqs.invalid/worker",
+        };
+        string version;
+        byte[] manifestBytes, chunkBytes;
+        var pinned = new Dictionary<string, byte[]>();
+        async Task<(int Status, string Body)> Publish(HttpClient client, string id, string op)
+        {
+            var preview = await Send(client.PostAsJsonAsync("/api/worlds/preview-chunks", new { gameId = id, sceneId = "valley", cx = new[] { 0 } }));
+            var ticket = preview.Status == 200 ? JsonNode.Parse(preview.Body)!["placementTicket"]?.GetValue<string>() : null;
+            if (ticket is null) return (preview.Status, preview.Body);
+            var published = await Send(client.PostAsJsonAsync("/api/worlds/publish", new { gameId = id, operationId = op, placementTicket = ticket }));
+            return (published.Status, published.Body);
+        }
+
+        // 1. Stage A on: curated media resolves, the creator library doesn't exist.
+        var on = Composed(s3, table, Template(true), Sqs);
+        try
+        {
+            Require(on.Services.GetRequiredService<WorldRegistry>().Verified!.Media is ICuratedPreload && on.Services.GetService<CreatorLibrary>() is null, "Stage A: the registry's media is the S3 release and no creator library is composed");
+            using var owner = on.Client("owner");
+            using var guest = on.Client(null);
+            Require((await owner.GetAsync("/api/image-library")).StatusCode == HttpStatusCode.NotFound && (await guest.GetAsync("/api/image-library")).StatusCode == HttpStatusCode.NotFound, "Stage A: the creator library's route answers 404, signed in or not");
+            Require((await Send(owner.PostAsJsonAsync("/api/games", new { gameId = "stagea", name = "stagea", document = Batch11Checks.RealStoryGame("stagea") }))).Status is >= 200 and < 300, "Stage A: a world on curated pictures and sounds saves");
+            var published = await Publish(owner, "stagea", "a-1");
+            Require(published.Status == 200, $"Stage A: and publishes from the release: {published.Status} {published.Body}");
+            version = JsonNode.Parse(published.Body)!["version"]!.GetValue<string>();
+            manifestBytes = await guest.GetByteArrayAsync($"/assets/{version}/manifest.json");
+            var manifest = JsonNode.Parse(manifestBytes)!;
+            Require(manifest["images"]!.AsArray().Count > 0 && manifest["images"]!.AsArray().All(i => i!["library"]!.GetValue<string>() == "curated") && manifest["sounds"]!.AsArray().Count == 3, "Stage A: its manifest pins curated pictures only and the three curated sounds");
+            foreach (var hash in Hashes(manifest)) pinned[hash] = await guest.GetByteArrayAsync($"/assets/{version}/{hash}");
+            chunkBytes = await guest.GetByteArrayAsync($"/chunks/{version}/valley/0.json");
+        }
+        finally { await on.DisposeAsync(); }
+        Pass($"Stage A on (template CuratedMedia true, CreatorLibrary false, no allowlist): /api/image-library answers 404 signed in and out; a world on curated media saves and publishes, its manifest pins curated pictures only and 3 sounds ({pinned.Count} pinned files read by a player)");
+
+        // 2. Rollback (template back to "false"): the published copy keeps serving the same bytes; nothing new resolves curated media.
+        var off = Composed(s3, table, Template(false), Sqs);
+        try
+        {
+            Require(off.Services.GetRequiredService<WorldRegistry>().Verified!.Media is null && off.Services.GetService<S3CuratedFiles>() is null, "rolled back: no curated release is composed");
+            using var owner = off.Client("owner");
+            using var guest = off.Client(null);
+            Require((await guest.GetByteArrayAsync($"/assets/{version}/manifest.json")).AsSpan().SequenceEqual(manifestBytes), "rolled back: the published manifest serves the same bytes");
+            foreach (var (hash, bytes) in pinned) Require((await guest.GetByteArrayAsync($"/assets/{version}/{hash}")).AsSpan().SequenceEqual(bytes), $"rolled back: pinned file {hash} serves the same bytes");
+            Require((await guest.GetByteArrayAsync($"/chunks/{version}/valley/0.json")).AsSpan().SequenceEqual(chunkBytes), "rolled back: the published chunk serves the same bytes");
+            Require((await owner.GetAsync("/api/worlds/published-game/stagea")).IsSuccessStatusCode, "rolled back: the world stays published");
+            var again = await Publish(owner, "stagea", "a-2");
+            Require(again.Status == 400, $"rolled back: publishing the curated world again is refused (400): {again.Status} {again.Body}");
+            var saved = await Send(owner.PostAsJsonAsync("/api/games", new { gameId = "stagea-new", name = "stagea-new", document = Batch11Checks.RealStoryGame("stagea-new") }));
+            var fresh = saved.Status is >= 200 and < 300 ? await Publish(owner, "stagea-new", "n-1") : (saved.Status, saved.Body);
+            Require(saved.Status is >= 200 and < 300 && fresh.Status == 400, $"rolled back: a new world on curated media saves (Studio keeps its choices) but doesn't publish (400): save {saved.Status}, publish {fresh.Status}");
+            Require((await guest.GetByteArrayAsync($"/assets/{version}/manifest.json")).AsSpan().SequenceEqual(manifestBytes), "rolled back: the refused publishes left the published copy unchanged");
+            Console.WriteLine($"  rollback refusals: republish {again.Status}; new world save {saved.Status}, publish {fresh.Status}");
+        }
+        finally { await off.DisposeAsync(); }
+        Pass($"Stage A rollback (template CuratedMedia false): the published manifest, all {pinned.Count} pinned files and the chunk serve byte-identical and the world stays published; a republish and a new curated world's publish are refused (400; the save itself is kept) and change nothing");
+
+        // 3. Re-activation (the reviewed change applied again): the same copy still serves and curated publishing works again.
+        var back = Composed(s3, table, Template(true), Sqs);
+        try
+        {
+            using var owner = back.Client("owner");
+            using var guest = back.Client(null);
+            Require((await guest.GetByteArrayAsync($"/assets/{version}/manifest.json")).AsSpan().SequenceEqual(manifestBytes), "re-activated: the first published copy is unchanged");
+            var republished = await Publish(owner, "stagea", "a-3");
+            Require(republished.Status == 200, $"re-activated: the curated world publishes again: {republished.Status} {republished.Body}");
+        }
+        finally { await back.DisposeAsync(); }
+        Pass("Stage A re-activation: the first published copy is unchanged and the curated world publishes again");
     }
 }

@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createOnlyDeny, CURATED, recycleEvidence, safeguardCases, simulationCases, TARGET, STAGE1_OUTPUTS } from "./dev-verify.mjs";
+import { createOnlyDeny, CURATED, recycleEvidence, safeguardCases, simulationCases, TARGET, STAGE1_OUTPUTS, TEMPLATE_ON, PREFLIGHT_EITHER } from "./dev-verify.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, "dev-verify.mjs"), shim = join(here, "dev-verify-shim.mjs");
@@ -26,6 +26,10 @@ const stage1 = {
 };
 const fnArn = `arn:aws:lambda:us-east-1:${TARGET.account}:function:api-fn`;
 const OFF = { PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: "false", CreatorLibrary__Enabled: "false" };
+// #155 Stage A: the committed expectation (TEMPLATE_ON: the curated release on by the template literal "true" after
+// activation, [] after the flag-off rollback); everything else "false". CURATED_ON is the activated state itself.
+const ON = { ...OFF, ...Object.fromEntries(TEMPLATE_ON.map((f) => [`${f}__Enabled`, "true"])) };
+const CURATED_ON = { ...OFF, CuratedMedia__Enabled: "true" };
 const fixture = ({ account = TARGET.account, role = TARGET.lookupRole, outputs = { WebBucketName: "web", DistributionId: "D1" }, env = {}, params = [["PublishingCatalog/Enabled", "true"]], deny = [], flip, fn = {}, template, resourceUpdated = "2026-12-23T16:01:30.000Z" } = {}) => {
   const simulate = {};
   for (const c of safeguardCases(fnArn, stackId)) simulate[`${c.roleArn} ${c.action} ${c.resource}`] = c.expect === "allowed" ? "allowed" : "implicitDeny";
@@ -101,9 +105,9 @@ check(r.code === 1 && r.summary.parameters.unreadableFlags["CreatorLibrary/Enabl
   "a flag stored as a SecureString (unreadable without kms:Decrypt) fails closed with its type reported, never read as false, and its ciphertext is never printed");
 
 // 3. Outputs: after stage 1 every new output must be there.
-r = await verify("flags-outputs", fixture({ outputs: stage1, env: OFF }));
+r = await verify("flags-outputs", fixture({ outputs: stage1, env: ON }));
 allCalls.push(...r.calls);
-check(r.code === 0 && r.summary.stage1Outputs.missing.length === 0, `flags-outputs passes with all ${STAGE1_OUTPUTS.length} stage 1 outputs and every flag off`);
+check(r.code === 0 && r.summary.stage1Outputs.missing.length === 0 && r.summary.expectedTemplateOn.join() === TEMPLATE_ON.join(), `flags-outputs passes with all ${STAGE1_OUTPUTS.length} stage 1 outputs and every flag explicitly as committed (on: ${TEMPLATE_ON.join(", ") || "none"})`);
 const { MediaBucketName, ...withoutMedia } = stage1;
 r = await verify("flags-outputs", fixture({ outputs: withoutMedia }));
 allCalls.push(...r.calls);
@@ -126,9 +130,9 @@ allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.iam.ran === false, "iam before stage 1 reports that the roles aren't deployed (no simulation)");
 
 // 5. Postflight: everything together.
-r = await verify("postflight", fixture({ outputs: stage1, env: { PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: "false", CreatorLibrary__Enabled: "false" } }));
+r = await verify("postflight", fixture({ outputs: stage1, env: ON }));
 allCalls.push(...r.calls);
-check(r.code === 0 && r.summary.result === "PASS" && r.summary.iam.ran && r.summary.stage1Outputs.missing.length === 0 && r.summary.smoke.worlds === 200, "postflight passes: outputs, flags off, IAM, smoke");
+check(r.code === 0 && r.summary.result === "PASS" && r.summary.iam.ran && r.summary.stage1Outputs.missing.length === 0 && r.summary.smoke.worlds === 200, "postflight passes: outputs, Stage A flags (curated on, the rest off), IAM, smoke");
 site.devSession = 200;
 r = await verify("postflight", fixture({ outputs: stage1 }));
 site.devSession = 404;
@@ -217,12 +221,12 @@ check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("safe hold")),
 r = await verify("postflight", fixture({ outputs: stage1, env: { PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: "false" } }));
 allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.failures.includes("function environment CreatorLibrary__Enabled is absent, not explicitly false"), "postflight fails when a new flag is absent from the function (not explicitly false)");
-r = await verify("postflight", fixture({ outputs: stage1, fn: encrypted, template: tpl(OFF) }));
+r = await verify("postflight", fixture({ outputs: stage1, fn: encrypted, template: tpl(ON) }));
 allCalls.push(...r.calls);
-check(r.code === 0 && r.summary.function.deployedTemplateFlags.CreatorLibrary__Enabled === false && r.summary.iam.ran, "postflight with an encrypted environment passes on the deployed template's explicit false flags, reported as template evidence");
-r = await verify("postflight", fixture({ outputs: stage1, fn: encrypted, template: tpl({ PublishingCatalog__Enabled: "false" }) }));
+check(r.code === 0 && r.summary.function.deployedTemplateFlags.CreatorLibrary__Enabled === false && r.summary.function.deployedTemplateFlags.CuratedMedia__Enabled === TEMPLATE_ON.includes("CuratedMedia") && r.summary.iam.ran, "postflight with an encrypted environment passes on the deployed template's explicit committed flags, reported as template evidence");
+r = await verify("postflight", fixture({ outputs: stage1, fn: encrypted, template: tpl({ PublishingCatalog__Enabled: "false", CuratedMedia__Enabled: ON.CuratedMedia__Enabled }) }));
 allCalls.push(...r.calls);
-check(r.code === 1 && r.summary.failures.includes("deployed template CuratedMedia__Enabled is absent, not explicitly false"), "postflight fails when the deployed template lacks an explicit false flag");
+check(r.code === 1 && r.summary.failures.includes("deployed template CreatorLibrary__Enabled is absent, not explicitly false"), "postflight fails when the deployed template lacks an explicit false flag");
 r = await verify("postflight", fixture({ outputs: stage1, env: OFF, params: [["CuratedMedia/Enabled", "true"]] }));
 allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.failures.includes("parameter CuratedMedia/Enabled is true"), "postflight still fails on an SSM override set to true");
@@ -259,7 +263,7 @@ for (const outcome of ["failure", "cancelled", "skipped", ""]) {
   check(r.code === 1 && r.summary.deployOutcome === (outcome || "unknown") && r.summary.failures[0].includes("not a success") && r.summary.iam.ran && r.summary.stage1Outputs,
     `postflight after a deploy step "${outcome || "(empty)"}" still reports the full state but fails as a report`);
 }
-r = await verify("postflight", fixture({ outputs: stage1, env: OFF }), { KS_VERIFY_DEPLOY_OUTCOME: "success" });
+r = await verify("postflight", fixture({ outputs: stage1, env: ON }), { KS_VERIFY_DEPLOY_OUTCOME: "success" });
 allCalls.push(...r.calls);
 check(r.code === 0 && r.summary.deployOutcome === "success", "postflight after a successful deploy step passes");
 
@@ -324,7 +328,7 @@ const runId = "0b61a9c107aa01f4";
 const journal = (over = {}) => ({ operation: "apply", runId, phase: "released", targetFlag: "true", previousFlag: null,
   history: ["2026-12-23T16:04:00.0000000+00:00 fencing", "2026-12-23T16:05:00.1000000+00:00 flag", "2026-12-23T16:05:03.0000000+00:00 recycled", "2026-12-23T16:05:03.5000000+00:00 releasing", "2026-12-23T16:05:04.0000000+00:00 released"], ...over });
 const recycled = { ...encrypted, LastModified: "2026-12-23T16:05:01.000+0000", Description: `apply ${runId} 2026-12-23T16:05:01.2000000+00:00` };
-const postCutover = (fn, j = journal()) => { const fx = fixture({ outputs: stage1, env: OFF, fn, template: tpl(OFF) }); fx.objects = j === null ? {} : { "cutover/journal.json": JSON.stringify(j) }; return fx; };
+const postCutover = (fn, j = journal()) => { const fx = fixture({ outputs: stage1, env: ON, fn, template: tpl(ON) }); fx.objects = j === null ? {} : { "cutover/journal.json": JSON.stringify(j) }; return fx; };
 r = await verify("postflight", postCutover(recycled));
 allCalls.push(...r.calls);
 check(r.code === 0 && r.summary.functionChangedAfterDeploy.includes(runId) && r.summary.function.flagSource.includes("only change since CloudFormation's last update is the stage 3 cutover's recycle") && r.summary.function.deployedTemplateFlags.PublishingCatalog__Enabled === false,
@@ -344,6 +348,49 @@ for (const [name, fn, j, expect] of [
 }
 check(recycleEvidence(journal(), recycled.Description, recycled.LastModified) === null && recycleEvidence(journal(), recycled.Description, "2026-12-23T16:05:00.000+0000") !== null,
   "the function's whole second must contain the recycle's time: a LastModified a second earlier is not the recycle");
+
+// 9c. #155 Stage A (#153 8191956720): CuratedMedia on only by the reviewed template literal; CreatorLibrary off with no
+// allowlist; no media value in SSM. The preflight sees the state before its deploy, so for CuratedMedia it accepts
+// either literal (activation and rollback); every other check requires the committed TEMPLATE_ON exactly.
+check(PREFLIGHT_EITHER.join() === "CuratedMedia" && TEMPLATE_ON.every((f) => PREFLIGHT_EITHER.includes(f)), "Stage A: the preflight's either-state allowance is exactly the curated flag, and covers every committed on flag");
+for (const [name, vars] of [["before activation (curated false)", OFF], ["before a rollback (curated true)", CURATED_ON]]) {
+  r = await verify("preflight", fixture({ fn: encrypted, template: tpl(vars) }));
+  allCalls.push(...r.calls);
+  check(r.code === 0 && r.summary.result === "PASS", `Stage A: the preflight passes ${name}`);
+}
+for (const [name, vars, expect] of [
+  ["the creator library true", { ...CURATED_ON, CreatorLibrary__Enabled: "true" }, "function environment CreatorLibrary__Enabled is true"],
+  ["the catalog's environment flag true (it is SSM's)", { ...CURATED_ON, PublishingCatalog__Enabled: "true" }, "function environment PublishingCatalog__Enabled is true"],
+  ["a creator allowlist in the environment", { ...CURATED_ON, CreatorLibrary__AllowedOwners: SCOPE }, "function environment has CreatorLibrary__AllowedOwners"],
+  ["OpenToAll in the environment", { ...CURATED_ON, CreatorLibrary__OpenToAll: "false" }, "function environment has CreatorLibrary__OpenToAll"],
+]) {
+  r = await verify("preflight", fixture({ fn: encrypted, template: tpl(vars) }));
+  allCalls.push(...r.calls);
+  check(r.code === 1 && r.summary.failures.some((f) => f.startsWith(expect)) && !r.out.includes(SCOPE), `Stage A: the preflight fails with ${name}`);
+}
+// The state other than the committed one (before the deploy that applies it) fails every check but the preflight.
+const other = TEMPLATE_ON.includes("CuratedMedia") ? OFF : CURATED_ON, want = TEMPLATE_ON.includes("CuratedMedia");
+for (const checkName of ["postflight", "baseline", "flags-outputs"]) {
+  r = await verify(checkName, fixture({ outputs: stage1, fn: encrypted, template: tpl(other) }));
+  allCalls.push(...r.calls);
+  check(r.code === 1 && r.summary.failures.includes(`deployed template CuratedMedia__Enabled is ${!want}, not explicitly ${want}`), `Stage A: ${checkName} fails while the deployed template still has the curated flag ${!want} (the committed state is required)`);
+}
+r = await verify("baseline", fixture({ fn: encrypted, template: tpl(ON) }));
+allCalls.push(...r.calls);
+check(r.code === 0 && r.summary.expectedTemplateOn.join() === TEMPLATE_ON.join() && r.summary.function.deployedTemplateFlags.CuratedMedia__Enabled === want, `Stage A: the baseline passes on the committed state (catalog true in SSM, curated ${want} and creator false in the template)`);
+for (const [name, param] of [
+  ["CuratedMedia/Enabled false (it would mask the template)", ["CuratedMedia/Enabled", "false"]],
+  ["CuratedMedia/Enabled true (it would bypass review)", ["CuratedMedia/Enabled", "true"]],
+  ["CreatorLibrary/Enabled false", ["CreatorLibrary/Enabled", "false"]],
+  ["a creator allowlist", ["CreatorLibrary/AllowedOwners", SCOPE]],
+  ["CreatorLibrary/OpenToAll", ["CreatorLibrary/OpenToAll", "false"]],
+]) {
+  for (const checkName of ["preflight", "baseline"]) {
+    r = await verify(checkName, fixture({ fn: encrypted, template: tpl(checkName === "baseline" ? ON : CURATED_ON), params: [["PublishingCatalog/Enabled", "true"], param] }));
+    allCalls.push(...r.calls);
+    check(r.code === 1 && r.summary.failures.includes(`parameter ${param[0]} exists: the media flags are set only by the reviewed template, so it must be absent`) && !r.out.includes(SCOPE), `Stage A: ${checkName} fails on an SSM ${name}`);
+  }
+}
 
 // 9. Usage: only the allowlisted check names, nothing else.
 for (const bad of [["deploy"], ["baseline", "--stack-name", "KingdomStackApiProd"], []]) {

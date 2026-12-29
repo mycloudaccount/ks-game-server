@@ -121,6 +121,41 @@ internal static class DraftPreviewChecks
         }
         finally { await off.DisposeAsync(); }
         Pass("with the catalog off, the draft route doesn't exist (the startup proof's forbidden list stays true)");
+
+        // 6. The local catalog host (--serve's ApiHost, draftPreviews: true) maps the same subset, so local UI proofs run
+        // against the real endpoint code; mapping it doesn't turn the registry's 4 MB request gate on before the host's
+        // first world read (the inline upload transport's 8 MB refusals depend on that, as before).
+        var local = new ApiHost(new FakePublication(), catalog: true, creatorLibrary: true, draftPreviews: true);
+        try
+        {
+            using var owner = local.Client("owner");
+            using (var big = new HttpRequestMessage(HttpMethod.Post, "/api/image-library/uploads") { Content = new ByteArrayContent(new byte[5 * 1024 * 1024]) { Headers = { ContentType = new("image/png") } } })
+            {
+                big.Headers.Add("Idempotency-Key", "big-1");
+                big.Headers.Add("X-Ks-Image-Name", "Big");
+                using var r = await owner.SendAsync(big);
+                var body = await r.Content.ReadAsStringAsync();
+                Require(body.Length > 0 && (int)r.StatusCode != 413, $"a 5 MB inline upload before any world read reaches the library, not the 4 MB gate: {(int)r.StatusCode} [{body}]");
+            }
+            var created = await Draft(owner, "local", World("local", 7), null);
+            Require(created.Status == 200, $"the local host creates a draft: {created.Status} {created.Body}");
+            var preview = await Preview(owner, "local", Token(created.Body));
+            Require(preview.Status == 200, $"and previews through it: {preview.Status}");
+            Require((await Post(owner, Drafts + "/cancel", new { gameId = "local", draftToken = Token(created.Body), editEpoch = 1 })).Status == 204, "and cancels it (204)");
+            var promote = await Post(owner, Drafts + "/promote", new { gameId = "local", draftToken = Token(created.Body), editEpoch = 1 });
+            Require(promote.Status is 404 or 405, $"promote stays unmapped on the local host ({promote.Status})");
+        }
+        finally { await local.DisposeAsync(); }
+        // And a catalog host that didn't ask for it (every other check) maps nothing extra.
+        var plain = new ApiHost(new FakePublication(), catalog: true);
+        try
+        {
+            using var owner = plain.Client("owner");
+            var r = await Draft(owner, "plain", World("plain", 3), null);
+            Require(r.Status is 404 or 405, $"a catalog host without draftPreviews maps no draft route ({r.Status})");
+        }
+        finally { await plain.DisposeAsync(); }
+        Pass("the local catalog host (--serve, --serve-async) maps the production create and cancel subset only, with CatalogComposition's endpoint class, without turning the 4 MB request gate on early; other harness hosts are unchanged");
         Console.WriteLine($"DRAFT PREVIEWS ALL PASS ({passed})");
     }
 }

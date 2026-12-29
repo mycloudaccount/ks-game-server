@@ -31,7 +31,7 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   // #155 (dev only, reviewed rollout stage 1): the media bucket, worker queue and DLQ, worker and sweep, catalog table
   // and private bodies, and the /assets/{version}/* behavior. The catalog flag is SSM (PublishingCatalog/Enabled=true).
   creatorMedia: {
-    restrictedCreator: true,
+    restrictedCreator: false,
     workerCodePath: path.join(repoRoot, "artifacts", "lambda-creator-worker"),
     studioOrigins: ["https://dn2b9xiqserj6.cloudfront.net"],
     curated: { prefix: "curated/v1/", catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f", enabled: true },

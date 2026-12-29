@@ -77,7 +77,7 @@ export const EXPECTED_ON = ["PublishingCatalog"];
 // never by SSM. Postflight, baseline and flags-outputs require the deployed template to be exactly this; every other
 // flag stays the literal "false". The rollback is the reviewed flag-off change: [] here and "false" in bin/app.ts,
 // keeping PREFLIGHT_EITHER, so the rollback's own preflight still accepts the "true" it is turning off.
-export const TEMPLATE_ON = ["CuratedMedia"];
+export const TEMPLATE_ON = [];
 // A preflight sees the state BEFORE the deploy it guards, so for these flags it accepts either literal: "false"
 // before Stage A's activation, "true" before its rollback. Every other check requires TEMPLATE_ON exactly.
 export const PREFLIGHT_EITHER = ["CuratedMedia"];

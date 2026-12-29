@@ -37,7 +37,8 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   creatorMedia: {
     workerCodePath: path.join(repoRoot, "artifacts", "lambda-creator-worker"),
     studioOrigins: ["https://dn2b9xiqserj6.cloudfront.net"],
-    curated: { prefix: "curated/v1/", catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f", enabled: true },
+    // Stage A rolled back (flag-off): the curated release is pinned but "false" again.
+    curated: { prefix: "curated/v1/", catalogSha256: "2cb0ae51742619ca9d7510bf221712d6436a8a92be5b7c6e65cd611bd8cd9b3f", enabled: false },
   },
   publishingCatalog: true,
   // The cutover's backup bucket and its MFA-only operator role, bound to this stack's resources (#71 review).

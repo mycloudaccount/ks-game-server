@@ -61,9 +61,17 @@ internal static class CatalogComposition
         services.AddSingleton(sp => new WorldRegistry(sp.GetRequiredService<IAmazonS3>(), sp.GetRequiredService<IOptions<WorldRegistryOptions>>(),
             sp.GetRequiredService<ILogger<WorldRegistry>>()) { Verified = sp.GetRequiredService<ConditionalRegistry>() });
         services.AddTransient<IStartupFilter, RegistryGate>();
+        // #155 stage 4 (proposed): unsaved terrain / Scene Forge previews through the draft contract's preview subset.
+        services.AddSingleton<IOptionalEndpoints>(sp => new DraftPreviewEndpoints(sp.GetRequiredService<ConditionalRegistry>()));
     }
 
-    /// <summary>The registry's request gate and error mapping in front of every route (bounded bodies, permits, 503s).</summary>
+    /// <summary>The draft contract's preview subset (create and cancel; no promote, resolve or receipts).</summary>
+internal sealed class DraftPreviewEndpoints(ConditionalRegistry registry) : IOptionalEndpoints
+{
+    public IEndpointConventionBuilder Map(IEndpointRouteBuilder app) => registry.MapDraftPreviews(app);
+}
+
+/// <summary>The registry's request gate and error mapping in front of every route (bounded bodies, permits, 503s).</summary>
     private sealed class RegistryGate : IStartupFilter
     {
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>

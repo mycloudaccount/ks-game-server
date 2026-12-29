@@ -73,6 +73,11 @@ if (args is ["--cutover", _, ..])
     Environment.ExitCode = await CutoverAws.RunAsync(args);
     return;
 }
+if (args is ["--draft-previews"])
+{
+    await DraftPreviewChecks.Run();
+    return;
+}
 if (args is ["--studio-fields"])
 {
     await StudioFieldsChecks.Run();

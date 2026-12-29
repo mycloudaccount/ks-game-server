@@ -26,7 +26,7 @@ internal sealed partial class ConditionalRegistry
 
     private static string DraftKey(string owner, string token) => "draft/" + PublicationIndex.Id(owner, "draft", token);
 
-    // Mapped explicitly by the isolated host only. No production routes or save handlers.
+    // The full contract: mapped explicitly by the isolated host only. Production maps only MapDraftPreviews (below).
     internal void MapDrafts(WebApplication app)
     {
         var group = app.MapGroup("/api/worlds/placement-drafts").RequireAuthorization();
@@ -78,8 +78,74 @@ internal sealed partial class ConditionalRegistry
             return Results.Ok(new { source.Revision, source.PrivateOnly, document });
         });
         group.MapPost("", async (DraftInput input, IUserContextProvider users, CancellationToken ct) =>
+            CreateDraft(input, (await users.GetUserContextAsync(ct)).ScopeKey, ct));
+        group.MapPost("/cancel", async (DraftAction action, IUserContextProvider users, CancellationToken ct) =>
+            CancelDraft(action, (await users.GetUserContextAsync(ct)).ScopeKey, ct));
+        // Resolve an ambiguous promotion. Closing an open row uses the same conditional
+        // write as promotion, so an older request cannot commit after a negative answer.
+        group.MapPost("/resolve", async (DraftAction action, IUserContextProvider users, CancellationToken ct) =>
         {
             var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
+            var state = Index();
+            var key = DraftKey(owner, action.DraftToken);
+            var row = state.Get<Manifest>(key);
+            if (row == null || row.Game != action.GameId || row.EditEpoch != action.EditEpoch)
+                return Results.NotFound();
+            if (!row.Closed)
+            {
+                var write = state.Write();
+                state.Put(write, key, row with { Closed = true });
+                Commit(write, ct);
+            }
+            return Results.Ok(new { revision = row.SavedRevision, row.EditEpoch });
+        });
+        group.MapPost("/promote", async (DraftAction action, IUserContextProvider users, CancellationToken ct) =>
+        {
+            var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
+            return Promote(owner, action, ct);
+        });
+    }
+
+    /// <summary>
+    /// #155 stage 4 (#153 8184909385, proposed): the production subset of the draft contract, mapped by the catalog
+    /// composition only (PublishingCatalog on). It restores Studio's preview of UNSAVED terrain and Scene Forge scenes:
+    /// create a full world draft from the unsaved document, preview its chunks through /api/worlds/preview-chunks with
+    /// the draft token, cancel it. It writes no save and no publication: promote, resolve and the publication-receipt
+    /// routes stay test-host only, so the save path (and its X-Ks-Studio-Fields guard) is still the only way a world is
+    /// saved. Private-only drafts (which only promote uses) and library overlays are refused. Ownership and fencing are
+    /// the draft contract's own: the token is bound to the caller's scope, expires after 10 minutes, and any save,
+    /// publish or library change behind its fences makes it stale (409).
+    /// </summary>
+    internal RouteGroupBuilder MapDraftPreviews(IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/worlds/placement-drafts").RequireAuthorization();
+        group.AddEndpointFilter(async (ctx, next) =>
+        {
+            ctx.HttpContext.Response.Headers.CacheControl = "private, no-store";
+            return await next(ctx);
+        });
+        group.MapPost("", async (DraftInput input, IUserContextProvider users, CancellationToken ct) =>
+            input.PrivateOnly
+                ? Results.UnprocessableEntity(new { message = "Private drafts aren't available here; save the world instead." })
+                : CreateDraft(input, (await users.GetUserContextAsync(ct)).ScopeKey, ct));
+        group.MapPost("/cancel", async (DraftAction action, IUserContextProvider users, CancellationToken ct) =>
+            CancelDraft(action, (await users.GetUserContextAsync(ct)).ScopeKey, ct));
+        return group;
+    }
+
+    private IResult CancelDraft(DraftAction action, string owner, CancellationToken ct)
+    {
+        var state = Index();
+        var row = Lookup(state, owner, action.GameId, action.DraftToken, action.EditEpoch);
+        var write = state.Write();
+        state.Put(write, DraftKey(owner, action.DraftToken), row with { Closed = true });
+        Commit(write, ct);
+        return Results.NoContent();
+    }
+
+    private IResult CreateDraft(DraftInput input, string owner, CancellationToken ct)
+    {
+        {
             if (input.LibraryOverlays.HasValue)
                 return Results.UnprocessableEntity(new { message = "Only saved library references are supported." });
             if (!Canonical(input)) return Results.BadRequest();
@@ -120,40 +186,7 @@ internal sealed partial class ConditionalRegistry
             write.Add(DraftKey(owner, token), null, JsonSerializer.Serialize(row));
             Commit(write, ct);
             return Results.Ok(new { draftToken = token, row.Expires, input.EditEpoch, preview.Revision.Issues, preview.Warnings });
-        });
-        group.MapPost("/cancel", async (DraftAction action, IUserContextProvider users, CancellationToken ct) =>
-        {
-            var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
-            var state = Index();
-            var row = Lookup(state, owner, action.GameId, action.DraftToken, action.EditEpoch);
-            var write = state.Write();
-            state.Put(write, DraftKey(owner, action.DraftToken), row with { Closed = true });
-            Commit(write, ct);
-            return Results.NoContent();
-        });
-        // Resolve an ambiguous promotion. Closing an open row uses the same conditional
-        // write as promotion, so an older request cannot commit after a negative answer.
-        group.MapPost("/resolve", async (DraftAction action, IUserContextProvider users, CancellationToken ct) =>
-        {
-            var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
-            var state = Index();
-            var key = DraftKey(owner, action.DraftToken);
-            var row = state.Get<Manifest>(key);
-            if (row == null || row.Game != action.GameId || row.EditEpoch != action.EditEpoch)
-                return Results.NotFound();
-            if (!row.Closed)
-            {
-                var write = state.Write();
-                state.Put(write, key, row with { Closed = true });
-                Commit(write, ct);
-            }
-            return Results.Ok(new { revision = row.SavedRevision, row.EditEpoch });
-        });
-        group.MapPost("/promote", async (DraftAction action, IUserContextProvider users, CancellationToken ct) =>
-        {
-            var owner = (await users.GetUserContextAsync(ct)).ScopeKey;
-            return Promote(owner, action, ct);
-        });
+        }
     }
 
     private static bool Canonical(DraftInput input)

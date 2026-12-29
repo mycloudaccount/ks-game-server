@@ -217,7 +217,7 @@ internal sealed partial class CreatorLibrary
     /// <summary>The owner's uploads still under way or rejected and not dismissed, for recovery after a reload.</summary>
     internal async Task<IReadOnlyList<UploadSummaryDto>> ListUploadsAsync(string owner, CancellationToken ct)
     {
-        var (index, _) = await LoadAsync(owner, ct);
+        var index = await ReadListIndexAsync(owner, ct);
         return [.. index.Uploads.Where(u => u.Status != "ready").OrderBy(u => u.CreatedAt)
             .Select(u => new UploadSummaryDto(u.UploadId, u.Name, u.Status, u.ExpiresAt, u.Status == "rejected" ? null : u.ImageId, u.Code, u.Message))];
     }

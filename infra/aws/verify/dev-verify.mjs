@@ -76,7 +76,7 @@ export const FEATURE_FLAGS = ["PublishingCatalog", "CuratedMedia", "CreatorLibra
 export const EXPECTED_ON = ["PublishingCatalog"];
 // Fixed reviewed target. Only the flag-off build can return to normal dev operation
 // after the operator removes BOTH the SSM list and the independent dev secret.
-export const RESTRICTED = false;
+export const RESTRICTED = true;
 export const TEMPLATE_ON = RESTRICTED ? ["CuratedMedia", "CreatorLibrary"] : ["CuratedMedia"];
 function stageBPhase(check, pin) {
   if (!RESTRICTED && !pin) return "restored";

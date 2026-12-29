@@ -60,6 +60,8 @@ export interface KingdomStackApiStackProps extends cdk.StackProps {
    * repository. The human MFA roles are unchanged. Needs `cutoverOps` and `creatorMedia`.
    */
   stage2Ci?: boolean;
+  /** #155 stage 3 (#153 8166494004, proposed; dev only): the cutover workflow's role, the operator's exact policy. */
+  stage3Ci?: boolean;
 }
 
 /**
@@ -220,8 +222,10 @@ function handler(event) {
         flagParameterArn: parameterArn(`${configPath}/PublishingCatalog/Enabled`),
         mediaFlagParameterArns: ["CuratedMedia", "CreatorLibrary"].map((s) => parameterArn(`${configPath}/${s}/Enabled`)),
         workerQueue: creatorMedia?.queue,
+        stage3Ci: props.stage3Ci,
       });
     }
+    if (props.stage3Ci && !props.cutoverOps) throw new Error("stage3Ci needs cutoverOps");
     if (props.stage2Ci) {
       if (!cutover || !catalog || !creatorMedia) throw new Error("stage2Ci needs cutoverOps, publishingCatalog and creatorMedia");
       new Stage2Ci(this, "Stage2Ci", {

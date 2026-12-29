@@ -43,7 +43,9 @@ export const CURATED = Object.freeze({
 export const STAGE1_OUTPUTS = ["ChunksBucketName", "CatalogTableName", "CatalogBodiesBucketName", "CutoverBackupBucketName", "CutoverOperatorRoleArn",
   "CuratedReleaseRoleArn", "FunctionName", "WorkerQueueUrl", "MediaBucketName",
   // #155 stage 2 (#153 8160452763): the workflow's read-only plan role and create-only release role.
-  "Stage2PlanRoleArn", "Stage2ReleaseRoleArn"];
+  "Stage2PlanRoleArn", "Stage2ReleaseRoleArn",
+  // #155 stage 3 (#153 8166494004): the cutover workflow's role.
+  "Stage3CutoverRoleArn"];
 
 const awsCommand = () => process.env.KS_VERIFY_AWS_SHIM ? [process.execPath, [process.env.KS_VERIFY_AWS_SHIM]] : ["aws", []];
 
@@ -277,7 +279,8 @@ export function simulationCases(outputs, stackId) {
     allow("ci-release", "cloudformation:DescribeStacks", stackId),
     deny("ci-release", "s3:DeleteObject", s3(media, "curated/v1/probe")), deny("ci-release", "s3:PutObject", s3(media, "image-library/probe")),
     deny("ci-release", "s3:GetObject", s3(data, "worlds/probe")), deny("ci-release", "ssm:PutParameter", flag("CuratedMedia")), deny("ci-release", "s3:PutObject", s3(backup, "cutover/probe")),
-  ].map((c) => ({ ...c, roleArn: { operator: op, release: rel, plan: outputs.Stage2PlanRoleArn, "ci-release": outputs.Stage2ReleaseRoleArn }[c.role] }));
+  ].flatMap((c) => (c.role === "operator" ? [c, { ...c, role: "stage3" }] : [c]))
+    .map((c) => ({ ...c, roleArn: { operator: op, release: rel, plan: outputs.Stage2PlanRoleArn, "ci-release": outputs.Stage2ReleaseRoleArn, stage3: outputs.Stage3CutoverRoleArn }[c.role] }));
 }
 
 /** Whether a bucket policy statement denies, to everyone, a curated/ PUT that carries no If-None-Match. */
@@ -403,7 +406,7 @@ function safeguards(summary, failures, fnArn, stackId) {
 }
 
 function iam(summary, failures, outputs, stackId) {
-  if (!outputs.CutoverOperatorRoleArn || !outputs.CuratedReleaseRoleArn || !outputs.Stage2PlanRoleArn || !outputs.Stage2ReleaseRoleArn) { failures.push("iam: the operator, release and stage 2 roles are not all deployed"); summary.iam = { ran: false }; return; }
+  if (!outputs.CutoverOperatorRoleArn || !outputs.CuratedReleaseRoleArn || !outputs.Stage2PlanRoleArn || !outputs.Stage2ReleaseRoleArn || !outputs.Stage3CutoverRoleArn) { failures.push("iam: the operator, release, stage 2 and stage 3 roles are not all deployed"); summary.iam = { ran: false }; return; }
   const cases = simulationCases(outputs, stackId);
   const wrong = simulate(cases);
   summary.iam = { ran: true, cases: cases.length, allowedExpected: cases.filter((c) => c.expect === "allowed").length, deniedExpected: cases.filter((c) => c.expect === "denied").length, wrong };

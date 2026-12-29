@@ -10,7 +10,9 @@ export const REPO = "mycloudaccount/ks-game-server";
 // #153 8162422589: Morgan's human identity is the release's only approver; the agents act as the machine account
 // `kingdomstack`, so the account that starts a release run is never the one that can approve it.
 export const RELEASE_REVIEWER = "mycloudaccount";
-export const ENVIRONMENTS = { "dev-stage2-plan": { reviewers: false }, "dev-stage2-release": { reviewers: true } };
+export const ENVIRONMENTS = { "dev-stage2-plan": { reviewers: false }, "dev-stage2-release": { reviewers: true }, "dev-stage3-cutover": { reviewers: true } };
+// Without arguments, the stage 2 pair; the stage 3 jobs name theirs (#155 stage 3, #153 8166494004).
+export const DEFAULT_ENVIRONMENTS = ["dev-stage2-plan", "dev-stage2-release"];
 
 /** The problems with one environment, from its REST representation and its branch policies. */
 /** @param triggeringActor the run's github.triggering_actor, when known: it must not be able to approve the release. */
@@ -44,10 +46,10 @@ async function get(path) {
   return r.status === 200 ? r.json() : null;
 }
 
-export async function check() {
+export async function check(names = DEFAULT_ENVIRONMENTS) {
   const summary = { environments: {}, triggeringActor: process.env.KS_TRIGGERING_ACTOR || "(not given)" };
   const problems = [];
-  for (const name of Object.keys(ENVIRONMENTS)) {
+  for (const name of names) {
     const environment = await get(`environments/${name}`);
     const policies = environment ? await get(`environments/${name}/deployment-branch-policies`) : null;
     const p = judge(name, environment, policies, process.env.KS_TRIGGERING_ACTOR || undefined);
@@ -60,8 +62,9 @@ export async function check() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (process.argv.length !== 2) { console.error("usage: stage2-environments.mjs"); process.exit(2); }
-  const summary = await check();
+  const names = process.argv.slice(2);
+  if (names.some((n) => !(n in ENVIRONMENTS)) || new Set(names).size !== names.length) { console.error(`usage: stage2-environments.mjs [${Object.keys(ENVIRONMENTS).join("|")} ...]`); process.exit(2); }
+  const summary = await check(names.length ? names : DEFAULT_ENVIRONMENTS);
   console.log(JSON.stringify(summary, null, 2));
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Stage 2 environments: ${summary.result}\n\n\`\`\`json\n${JSON.stringify(summary, null, 2)}\n\`\`\`\n`);
   process.exit(summary.result === "PASS" ? 0 : 1);

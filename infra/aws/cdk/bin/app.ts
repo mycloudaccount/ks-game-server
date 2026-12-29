@@ -41,6 +41,9 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   // Stage 2's GitHub Actions identities (read-only plan, create-only curated release), each bound to one GitHub
   // environment of this repository (#153 8160452763). The human MFA roles above are unchanged.
   stage2Ci: true,
+  // Stage 3's GitHub Actions identity: the cutover runner's exact operator policy, bound to the reviewed
+  // dev-stage3-cutover environment (#153 8166494004). The human MFA operator role is unchanged.
+  stage3Ci: true,
 });
 
 new KingdomStackApiStack(app, "KingdomStackApiProd", {

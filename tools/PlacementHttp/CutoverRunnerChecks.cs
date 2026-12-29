@@ -246,11 +246,28 @@ internal static class CutoverRunnerChecks
         Require((await Runner(rig, identity: planSession).PlanAsync(default)).Outcome == CutoverOutcome.Refused, "without the stack's Stage2PlanRoleArn output, a plan-role session is refused the plan too");
         foreach (var bad in new[] { "arn:aws:iam::897154406373:role/KingdomStackApiProd-Stage2CiPlanRole", "arn:aws:iam::111111111111:role/KingdomStackApiDev-Stage2CiPlanRole", Outputs["CutoverOperatorRoleArn"] })
             Require(CutoverTarget.FromOutputs(new Dictionary<string, string>(Outputs) { ["Stage2PlanRoleArn"] = bad }, CutoverTarget.DevAccount, CutoverTarget.DevRegion, new Dictionary<string, string?>()).Target is null, $"a plan role output {bad} is refused");
+        // #155 stage 3: the workflow's role with the operator's policy runs every command; only from the stack's own output.
+        var withCi = new Dictionary<string, string>(withPlan) { ["Stage3CutoverRoleArn"] = "arn:aws:iam::897154406373:role/KingdomStackApiDev-Stage3Cutover" };
+        var devCi = CutoverTarget.FromOutputs(withCi, CutoverTarget.DevAccount, CutoverTarget.DevRegion, new Dictionary<string, string?>()).Target!;
+        var ciSession = new Identity(arn: "arn:aws:sts::897154406373:assumed-role/KingdomStackApiDev-Stage3Cutover/GitHubActions");
+        var ciPlan = await Runner(rig, devCi, ciSession).PlanAsync(default);
+        var ciCheck = await Runner(rig, devCi, ciSession).RollbackCheckAsync(default);
+        var ciWrongPhrase = await Runner(rig, devCi, ciSession).ApplyAsync("cut over please", default);
+        Require(ciPlan.Ok && ciPlan.Lines.Any(l => l.StartsWith("caller: ") && l.Contains("Stage3Cutover")) && ciCheck.Lines.Any(l => l.StartsWith("caller: ") && l.Contains("Stage3Cutover"))
+            && ciWrongPhrase.Outcome == CutoverOutcome.Refused && ciWrongPhrase.Lines.Any(l => l.Contains("confirmation must be exactly")),
+            "the stage 3 role is accepted like the operator (plan, rollback-check), and its apply still needs the exact phrase: " + Show(ciPlan));
+        Require((await Runner(rig, devPlan, ciSession).ApplyAsync(devPlan.Phrase, default)).Outcome == CutoverOutcome.Refused, "without the stack's Stage3CutoverRoleArn output, a stage 3 session is refused");
+        foreach (var bad in new[] { "arn:aws:iam::897154406373:role/KingdomStackApiProd-Stage3Cutover", Outputs["CutoverOperatorRoleArn"], withPlan["Stage2PlanRoleArn"] })
+            Require(CutoverTarget.FromOutputs(new Dictionary<string, string>(withPlan) { ["Stage3CutoverRoleArn"] = bad }, CutoverTarget.DevAccount, CutoverTarget.DevRegion, new Dictionary<string, string?>()).Target is null, $"a stage 3 role output {bad} is refused");
+        Require(CutoverRunner.Redact("VERIFY mismatch save/owner-scope-123/world: bytes differ") == "VERIFY mismatch (details redacted)"
+            && CutoverRunner.Redact("  #42 op-1: save/owner-scope-123/a, receipt/x") == "  #42 (keys redacted)"
+            && CutoverRunner.Redact("HELD: a legacy write during the cutover (games/users/owner-scope-123/saves/x.json). The fence stays on") == "HELD: a legacy write during the cutover (games/users/<redacted>/saves/x.json). The fence stays on",
+            "verification problems, rollback-check's change listing and any users/<scope> path redact for a public log");
         Require(CutoverRunner.Redact("FINDING duplicate-id owner-scope-123 save my/world.json: two saves claim it") == "FINDING duplicate-id (details redacted)"
             && CutoverRunner.Redact("FINDING unclassified: games/users/owner-scope-123/x") == "FINDING unclassified (details redacted)"
             && CutoverRunner.Redact("legacy: 10 objects") == "legacy: 10 objects", "findings are redacted to their code for a public log; other lines are unchanged");
         Require(Writes(rig.S3) == before && rig.Fence.Sets == 0 && rig.Flags.Puts == 0, "nothing written, nothing fenced");
-        Pass("scope: the target comes from the dev stack's exact outputs (a different name, a missing output or another account is refused); the prod data bucket, a prod table, another region, the data bucket as backup and a prod operator role are refused before any call; only a session of the stack's own operator role may run it (the API's role, an IAM user and a look-alike role are refused); the stage 2 workflow's read-only role (only from the stack's own Stage2PlanRoleArn output) may run the plan and is refused every other command; findings redact to their code for a public log; nothing is written or fenced");
+        Pass("scope: the target comes from the dev stack's exact outputs (a different name, a missing output or another account is refused); the prod data bucket, a prod table, another region, the data bucket as backup and a prod operator role are refused before any call; only a session of the stack's own operator role may run it (the API's role, an IAM user and a look-alike role are refused); the stage 2 workflow's read-only role (only from the stack's own Stage2PlanRoleArn output) may run the plan and is refused every other command; the stage 3 workflow role (only from the stack's own Stage3CutoverRoleArn output) is accepted like the operator and still needs the exact phrase; findings, verification problems, change listings and users/ paths redact for a public log; nothing is written or fenced");
     }
 
     private static async Task Preflight()

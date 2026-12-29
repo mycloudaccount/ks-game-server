@@ -42,7 +42,7 @@ export interface KingdomStackApiStackProps extends cdk.StackProps {
     workerMemoryMb?: number;
     workerConcurrency?: number;
     /** The curated release the API is pinned to: its versioned prefix in the media bucket and its catalog's SHA-256. */
-    curated?: { prefix: string; catalogSha256: string };
+    curated?: { prefix: string; catalogSha256: string; enabled?: boolean };
   };
   /**
    * #155 verified catalog registry storage (prepared offline; no stage sets it in bin/app.ts): the DynamoDB table and

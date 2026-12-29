@@ -2,6 +2,7 @@
 // logs every call, and a local server stands in for the dev site.
 // Run: node infra/aws/verify/dev-verify.test.mjs
 import { spawn, spawnSync } from "node:child_process";
+import "./stage-b-readiness.test.mjs";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";

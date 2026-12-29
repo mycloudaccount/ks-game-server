@@ -533,6 +533,8 @@ internal static class CatalogWriterChecks
                     if (registry is not null && creatorLibrary) registry.Creator = sp.GetRequiredService<KingdomStackServer.Api.Publishing.Creator.CreatorLibrary>();
                     return new WorldRegistry(S3.Client, Options.Create(new WorldRegistryOptions { BucketName = worldsBucket ?? string.Empty }), NullLogger<WorldRegistry>.Instance) { Verified = registry };
                 });
+                // The production draft-preview subset (create and cancel), registered exactly as CatalogComposition does, so --serve maps it too.
+                if (withRegistry && !composed) services.AddSingleton<IOptionalEndpoints>(sp => new CatalogComposition.DraftPreviewEndpoints(sp.GetRequiredService<WorldRegistry>().Verified!));
                 if (catalog)
                     services.AddSingleton(sp => new CatalogSources(new AsyncCatalog(Transport, catalogOptions ?? new CatalogOptions
                     {

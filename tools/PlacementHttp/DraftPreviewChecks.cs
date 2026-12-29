@@ -121,6 +121,22 @@ internal static class DraftPreviewChecks
         }
         finally { await off.DisposeAsync(); }
         Pass("with the catalog off, the draft route doesn't exist (the startup proof's forbidden list stays true)");
+
+        // 6. The local catalog host (--serve's ApiHost) maps the same subset, so local UI proofs run against the real endpoint code.
+        var local = new ApiHost(new FakePublication(), catalog: true);
+        try
+        {
+            using var owner = local.Client("owner");
+            var created = await Draft(owner, "local", World("local", 7), null);
+            Require(created.Status == 200, $"the local host creates a draft: {created.Status} {created.Body}");
+            var preview = await Preview(owner, "local", Token(created.Body));
+            Require(preview.Status == 200, $"and previews through it: {preview.Status}");
+            Require((await Post(owner, Drafts + "/cancel", new { gameId = "local", draftToken = Token(created.Body), editEpoch = 1 })).Status == 204, "and cancels it (204)");
+            var promote = await Post(owner, Drafts + "/promote", new { gameId = "local", draftToken = Token(created.Body), editEpoch = 1 });
+            Require(promote.Status is 404 or 405, $"promote stays unmapped on the local host ({promote.Status})");
+        }
+        finally { await local.DisposeAsync(); }
+        Pass("the local catalog host (--serve) maps the production create and cancel subset only, registered as CatalogComposition does");
         Console.WriteLine($"DRAFT PREVIEWS ALL PASS ({passed})");
     }
 }

@@ -440,13 +440,32 @@ internal static class CatalogWriterChecks
         private readonly IReadOnlyDictionary<string, string>? settings;
         internal ConditionalRegistry? Registry => registry;
         private readonly Action<IServiceCollection>? extraServices;
-        private readonly bool composed;
+        private readonly bool composed, draftPreviews;
+        // The registry's request gate (DispatchFilter) turns on when the host first resolves its WorldRegistry, as before
+        // the draft-preview registration existed; mapping the draft routes at startup must not turn it on earlier (it bounds
+        // every POST body to 4 MB, which the inline upload transport's own 8 MB refusals rely on not happening).
+        private volatile bool gateOn;
+        private readonly object building = new();
+        private ConditionalRegistry? Shared(IServiceProvider sp)
+        {
+            lock (building)
+            {
+                if (registry is null && withRegistry)
+                {
+                    registry = new ConditionalRegistry(storage) { Media = media };
+                    if (creatorLibrary) registry.Creator = sp.GetRequiredService<KingdomStackServer.Api.Publishing.Creator.CreatorLibrary>();
+                }
+                return registry;
+            }
+        }
         internal ApiHost(FakePublication storage, bool catalog, bool registry = true, CatalogOptions? options = null, RecordingS3? s3 = null, string? worldsBucket = null, bool requireRevision = false, IAuthoritativeMedia? media = null, bool deferStart = false,
             bool creatorLibrary = false, KingdomStackServer.Api.Publishing.Creator.CreatorLibraryOptions? creatorOptions = null,
-            string storageOrigin = "http://storage.local", bool creatorWorker = true, IReadOnlyDictionary<string, string>? settings = null, Action<IServiceCollection>? extraServices = null, bool composed = false)
+            string storageOrigin = "http://storage.local", bool creatorWorker = true, IReadOnlyDictionary<string, string>? settings = null, Action<IServiceCollection>? extraServices = null, bool composed = false,
+            bool draftPreviews = false)
         {
             this.extraServices = extraServices;
             this.composed = composed;
+            this.draftPreviews = draftPreviews;
             this.storageOrigin = storageOrigin;
             this.settings = settings;
             this.creatorWorker = creatorWorker;
@@ -529,12 +548,13 @@ internal static class CatalogWriterChecks
                 // A production composition under test (composed: true) keeps its own registry.
                 if (!composed) services.AddSingleton(sp =>
                 {
-                    if (withRegistry) registry = new ConditionalRegistry(storage) { Media = media };
-                    if (registry is not null && creatorLibrary) registry.Creator = sp.GetRequiredService<KingdomStackServer.Api.Publishing.Creator.CreatorLibrary>();
-                    return new WorldRegistry(S3.Client, Options.Create(new WorldRegistryOptions { BucketName = worldsBucket ?? string.Empty }), NullLogger<WorldRegistry>.Instance) { Verified = registry };
+                    var verified = Shared(sp);
+                    gateOn = true;
+                    return new WorldRegistry(S3.Client, Options.Create(new WorldRegistryOptions { BucketName = worldsBucket ?? string.Empty }), NullLogger<WorldRegistry>.Instance) { Verified = verified };
                 });
-                // The production draft-preview subset (create and cancel), registered exactly as CatalogComposition does, so --serve maps it too.
-                if (withRegistry && !composed) services.AddSingleton<IOptionalEndpoints>(sp => new CatalogComposition.DraftPreviewEndpoints(sp.GetRequiredService<WorldRegistry>().Verified!));
+                // The local hosts (--serve, --serve-async; draftPreviews: true) map the production draft-preview subset (create
+                // and cancel) over the same registry, with the same endpoint class CatalogComposition registers.
+                if (draftPreviews && withRegistry && !composed) services.AddSingleton<IOptionalEndpoints>(sp => new CatalogComposition.DraftPreviewEndpoints(Shared(sp)!));
                 if (catalog)
                     services.AddSingleton(sp => new CatalogSources(new AsyncCatalog(Transport, catalogOptions ?? new CatalogOptions
                     {
@@ -559,7 +579,7 @@ internal static class CatalogWriterChecks
                         RequireRevision = requireRevision,
                     });
                 // The registry's own request gate and error mapping, as the separately reviewed composition would add it.
-                services.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter>(_ => new DispatchFilter(() => registry));
+                services.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter>(_ => new DispatchFilter(() => gateOn ? registry : null));
                 // A composition under test may replace services (for example the cloud clients) after the test host's own.
                 extraServices?.Invoke(services);
                 services.AddAuthentication().AddScheme<AuthenticationSchemeOptions, HeaderAuth>(HeaderAuth.Scheme, _ => { });

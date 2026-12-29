@@ -1,6 +1,7 @@
 // #155 batch 14 (Rosie): checks the offline creator-media plan (cdk.out.creator-plan) against the reviewed design,
 // property by property. No AWS call. Run after `npx tsx bin/creator-media-plan.ts`.
 import fs from "node:fs";
+import { RESTRICTED } from "../../verify/dev-verify.mjs";
 
 const template = JSON.parse(fs.readFileSync("cdk.out.creator-plan/KingdomStackApiDev.template.json", "utf8"));
 const resources = Object.entries(template.Resources);
@@ -75,14 +76,15 @@ check(allStatements.filter((s) => s.Effect === "Allow").every((s) => !actionsOf(
 
 const apiFn = functions.find(([id]) => id.startsWith("Api") && !id.includes("CreatorMedia"))?.[1];
 const env = apiFn.Environment.Variables;
-check(env.CreatorLibrary__Enabled === "false" && json(env.CreatorLibrary__Bucket).includes(bucketId), "the API knows the bucket but keeps the library OFF (CreatorLibrary__Enabled=false)");
+check(env.CreatorLibrary__Enabled === String(RESTRICTED) && json(env.CreatorLibrary__Bucket).includes(bucketId), "the API knows the bucket and matches the reviewed creator target");
 const queueId = resources.find(([id, r]) => id.startsWith("CreatorMediaWorkerQueue") && r.Type === "AWS::SQS::Queue")[0];
 check(json(env.CreatorLibrary__QueueUrl).includes(queueId), "the API is told the worker queue, whose depth is the global backlog");
 const sqsGrants = statementsOf("ApiServiceRole").filter((s) => actionsOf(s).some((a) => a.startsWith("sqs:")));
 check(sqsGrants.length === 1 && json(actionsOf(sqsGrants[0])) === json(["sqs:GetQueueAttributes"]) && json(sqsGrants[0].Resource).includes(queueId) && !json(sqsGrants[0].Resource).includes("DeadLetters"),
   "the API may only read the worker queue's attributes (no send, receive or delete)");
-check(env.CuratedMedia__Enabled === "true" && env.CreatorLibrary__Enabled === "false" && json(env.CuratedMedia__Bucket).includes(bucketId) && env.CuratedMedia__Prefix === "curated/v1/" && /^[0-9a-f]{64}$/.test(env.CuratedMedia__CatalogSha256 ?? ""),
-  "Stage A: the API is pinned to the curated release (curated/v1/ and its catalog's SHA-256) and has it ON by the template literal true; the creator library stays false");
+check(env.CuratedMedia__Enabled === "true" && env.CreatorLibrary__Enabled === String(RESTRICTED) && json(env.CuratedMedia__Bucket).includes(bucketId) && env.CuratedMedia__Prefix === "curated/v1/" && /^[0-9a-f]{64}$/.test(env.CuratedMedia__CatalogSha256 ?? ""),
+  "Stage B retains the pinned curated release and reviewed creator target");
+check(!Object.keys(env).some(k => /^CreatorLibrary__(AllowedOwners|OpenToAll)$/i.test(k)), "no owner data or public access switch in the template");
 check(apiFn.MemorySize === 1024 && apiFn.Handler === "KingdomStackServer.Api", "the API function itself is unchanged (1024 MB, same handler)");
 
 const distribution = byType("AWS::CloudFront::Distribution").map(([, r]) => r.Properties.DistributionConfig)[0];

@@ -11,11 +11,8 @@ import * as s3n from "aws-cdk-lib/aws-s3-notifications";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import { Construct } from "constructs";
 
-// #155 batch 14 (Rosie): the creator image library's AWS side, PREPARED OFFLINE. It is only in a stack whose props
-// set `creatorMedia`, and bin/app.ts sets it for no stage, so `cdk synth` of the real app is unchanged. The plan
-// (bin/creator-media-plan.ts) synthesizes it for review without any AWS call. Deploying it needs separate approval;
-// even deployed, the API keeps CreatorLibrary__Enabled=false until a reviewed activation flips it.
-//
+// Only dev opts into creator media infrastructure. Activation requires the reviewed
+// template value and the private pair verified in the dev workflow.
 // Shape (docs/proposals/creator-media-deployment.md):
 //   browser --signed PUT (exact length, type, SHA-256, If-None-Match)--> media bucket quarantine/
 //   media bucket --ObjectCreated quarantine/ and jobs/variants/--> SQS (DLQ after 5) --> worker Lambda (batch 1)
@@ -34,6 +31,7 @@ export interface CreatorMediaProps {
   workerMemoryMb?: number;
   /** Most worker invocations at once: bounds cost and the account's concurrency pool. */
   workerConcurrency?: number;
+  restrictedCreator?: boolean;
   /** The curated release the API reads (read-only), pinned by its versioned prefix and its catalog's SHA-256. */
   curated?: { prefix: string; catalogSha256: string; enabled?: boolean };
 }
@@ -161,13 +159,14 @@ export class CreatorMedia extends Construct {
     }));
     new cdk.CfnOutput(cdk.Stack.of(this), "CuratedReleaseRoleArn", { value: this.curatedRelease.roleArn });
 
-    // The creator library stays OFF here: it appears only through a separately reviewed activation. The API loads SSM
-    // after these environment variables (SSM wins), so no media value may exist in SSM (the dev verifier fails on one).
-    // The "false" defaults are the rollback state.
-    props.api.addEnvironment("CreatorLibrary__Enabled", "false");
+    // Dev only. The two owner scopes come from the private config path, never the template.
+    // Both directions validate the list against the independent pin before and after deploy.
+    if (props.restrictedCreator && (props.stage !== "dev" || !curated.enabled))
+      throw new Error("Restricted creator requires dev with curated media");
+    props.api.addEnvironment("CreatorLibrary__Enabled", props.restrictedCreator ? "true" : "false");
     props.api.addEnvironment("CreatorLibrary__Bucket", this.bucket.bucketName);
     props.api.addEnvironment("CreatorLibrary__QueueUrl", this.queue.queueUrl);
-    // #155 Stage A (#153 8191956720): the curated release alone may be switched on here, by a reviewed template
+    // #155 Stage A (#153 8191956720): the curated release is enabled here, by a reviewed template
     // change on the dev stage only (no SSM value). Its rollback is the reviewed flag-off change, back to "false".
     if (curated.enabled && !curated.catalogSha256) throw new Error("curated.enabled needs the release's catalogSha256");
     props.api.addEnvironment("CuratedMedia__Enabled", curated.enabled ? "true" : "false");

@@ -41,6 +41,7 @@ export interface KingdomStackApiStackProps extends cdk.StackProps {
     studioOrigins: string[];
     workerMemoryMb?: number;
     workerConcurrency?: number;
+    restrictedCreator?: boolean;
     /** The curated release the API is pinned to: its versioned prefix in the media bucket and its catalog's SHA-256. */
     curated?: { prefix: string; catalogSha256: string; enabled?: boolean };
   };

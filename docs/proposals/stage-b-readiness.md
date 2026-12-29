@@ -1,10 +1,10 @@
 # Restricted creator images on dev
 
-[Offline integration scope](https://github.com/mycloudaccount/ks-game-editor/issues/153#issuecomment-8197672070). No live approval. Start from server d617de5 and editor 216bb0b. The forward PR includes the readiness work. Do not merge the old readiness PR separately. Both draft PRs target dev for build-only CI. The reverse head is one commit on top of the forward head. Hold it until the forward merge (preserve ancestry with a merge commit), then recheck the reduced diff, exact head and CI before any approved flag-off merge. No plain revert.
+Offline retry only. Start from restored server 7ec3815 and editor 216bb0b. Both heads include [#87](https://github.com/mycloudaccount/ks-game-server/pull/87) at d374845. Do not merge it separately. Both draft PRs target dev for build-only CI. The reverse head is one commit on top of the forward head. Hold it until the forward merge (preserve ancestry with a merge commit), then recheck the reduced diff, exact head and CI before any approved flag-off merge. No plain revert.
 
 ## Private operator preparation
 
-Morgan approved two dedicated accounts and the visibility of their scopes to existing dev config readers. One isolated smoke profile was found. After separate authorization, Morgan or the designated dev Cognito administrator creates a second ordinary dev user without privileged groups. Use the same approved first-login process as the existing tester, with a new dedicated Edge user-data directory, sync off, no personal session. Complete the first login and any required password change privately. Verify Cognito via /api/auth/me after restarting each profile. Compare each userId against its own local studio-sub.sha256 marker and confirm the two are distinct. Never share credentials, IDs, URLs with signatures, the pin or local profile data in logs/issues.
+Reuse the two existing isolated dev profiles with sync off. Create no new accounts. In the approved window recheck /api/auth/me against each local studio-sub.sha256 marker and confirm distinct testers. Never share credentials, IDs, signed URLs, the pin or local profile data in logs/issues.
 
 Only Morgan or the authorized operator performs the following writes in the approved window. No agent write grant is required.
 
@@ -23,6 +23,12 @@ Check both queues, prior release, exact PR heads and approval before CLAIM dev. 
 | Off after both inputs removed | restored, creator off and no list | restored, creator off and no list |
 
 Missing just one input always fails. The forward build never accepts a missing pin. The off build with no pin requires the restored state on every check. Keep catalog true via SSM, curated true in the template, creator library unavailable before and after. Preserve existing public revisions. Allow in-flight processing to settle and previously signed links to expire. Release with actual runs and remaining retention.
+
+## Retry gate before any fixture
+
+After active verification, require HTTP 200 with valid empty lists on both GET /api/image-library and GET /api/image-library/uploads for each verified tester. Check quotas, no pending uploads or disposable saves, anonymous denial and the five control revisions. Do not reuse a previous run's success. If any check fails, stop before uploading and use the reviewed shutdown. Record UTC time, route and status. An operator with existing access may correlate only exception type, operation and status/error code. The missing-index AccessDenied was reproduced offline but remains a hypothesis for the original live 500s.
+
+The first authorized list GET can conditionally create one empty index per tester. A competing create requires readback and a genuine denial must fail. Report possible index retention at release. Flag-off removes route access and leaves those indexes intact. Do not delete index objects to reset the test.
 
 ## Evidence and acceptance
 

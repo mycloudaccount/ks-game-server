@@ -30,7 +30,7 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   publicOrigin: "https://dn2b9xiqserj6.cloudfront.net",
   tags: { app: "kingdom-stack", env: "dev" },
   creatorMedia: {
-    restrictedCreator: false,
+    restrictedCreator: true,
     workerCodePath: placeholder("worker"),
     studioOrigins: ["https://dn2b9xiqserj6.cloudfront.net"],
     // The v1 release: the exact bytes of tools/PlacementHttp/curated/curated-media-v1.json. Stage A: on, as bin/app.ts.

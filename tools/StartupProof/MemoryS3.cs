@@ -13,6 +13,7 @@ public class MemoryS3 : DispatchProxy
     internal readonly List<string> UnknownCalls = new();
     /// <summary>Bucket of every read (get, metadata, list).</summary>
     internal readonly List<string> Reads = new();
+    internal Func<string, string, bool, bool>? DenyGet;
 
     internal static IAmazonS3 Create() => Create<IAmazonS3, MemoryS3>();
 
@@ -74,7 +75,10 @@ public class MemoryS3 : DispatchProxy
                 {
                     var (bucket, key) = args[0] is GetObjectRequest g ? (g.BucketName, g.Key) : ((string)args[0]!, (string)args[1]!);
                     Reads.Add(bucket);
-                    if (!items.TryGetValue((bucket, key), out var item)) throw Missing();
+                    var found = items.TryGetValue((bucket, key), out var item);
+                    if (DenyGet?.Invoke(bucket, key, found) == true)
+                        throw new AmazonS3Exception("Access denied") { StatusCode = System.Net.HttpStatusCode.Forbidden, ErrorCode = "AccessDenied" };
+                    if (item is null) throw Missing();
                     var response = new GetObjectResponse
                     {
                         BucketName = bucket, Key = key, ETag = item.ETag, ContentLength = item.Bytes.Length,

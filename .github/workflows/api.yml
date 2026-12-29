@@ -45,6 +45,8 @@ jobs:
 
       - name: Build API
         run: dotnet build KingdomStackServer.Api/KingdomStackServer.Api.csproj -c Release
+      - name: Restricted creator first read (in-memory S3)
+        run: dotnet run -c Release --project tools/PlacementHttp -- --creator-first-read
       - name: World tests (golden chunks, determinism, seams)
         run: dotnet test KingdomStack.World.Tests/KingdomStack.World.Tests.csproj -c Release
 

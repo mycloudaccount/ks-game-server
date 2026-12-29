@@ -245,9 +245,30 @@ internal sealed partial class CreatorLibrary(
         name is null || name.Trim().Length < 1 || name.Length > CreatorLimits.MaxNameLength || Control.IsMatch(name)
             ? $"An image name must be 1 to {CreatorLimits.MaxNameLength} characters on one line." : null;
 
+    // The restricted API can GetObject but cannot ListBucket. S3 reports AccessDenied for a
+    // missing index as well as a forbidden one. Only the two list routes may initialize it.
+    // A conditional create cannot replace an existing index. Always read back the winner:
+    // a persistent denial must fail, never masquerade as an empty library.
+    private async Task<LibraryIndex> ReadListIndexAsync(string owner, CancellationToken ct)
+    {
+        try { return (await LoadAsync(owner, ct)).Index; }
+        catch (Amazon.S3.AmazonS3Exception e) when (e.StatusCode == System.Net.HttpStatusCode.Forbidden &&
+            e.ErrorCode == "AccessDenied" && store is S3BlobStore && limits.AllowedOwners?.Contains(owner) == true)
+        {
+            using var empty = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(new LibraryIndex(), Json));
+            try
+            {
+                await store.UploadAsync(Folder(owner) + "/index.json", empty,
+                    new BlobWriteOptions("application/json", null, BlobWriteCondition.IfNotExists), ct);
+            }
+            catch (BlobConditionFailedException) { /* Another request may have initialized it. */ }
+            return (await LoadAsync(owner, ct)).Index;
+        }
+    }
+
     internal async Task<LibraryListDto> ListAsync(string owner, CancellationToken ct)
     {
-        var (index, _) = await LoadAsync(owner, ct);
+        var index = await ReadListIndexAsync(owner, ct);
         return new LibraryListDto([.. index.Images.OrderBy(i => i.CreatedAt).ThenBy(i => i.Id, StringComparer.Ordinal).Select(Dto)], Quota(index));
     }
 

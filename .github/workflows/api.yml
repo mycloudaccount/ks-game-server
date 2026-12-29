@@ -144,6 +144,8 @@ jobs:
       - name: Dev preflight (read-only; stops the deploy on any failure)
         id: preflight
         if: github.ref_name == 'dev'
+        env:
+          KS_STAGE_B_PAIR_PIN: ${{ secrets.KS_STAGE_B_PAIR_PIN }}
         run: node infra/aws/verify/dev-verify.mjs preflight
       - uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -183,6 +185,7 @@ jobs:
       - name: Dev postflight (read-only; fails unless the deploy succeeded and every check passes)
         if: always() && github.ref_name == 'dev' && steps.post-chain.outcome == 'success'
         env:
+          KS_STAGE_B_PAIR_PIN: ${{ secrets.KS_STAGE_B_PAIR_PIN }}
           KS_VERIFY_DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
         run: node infra/aws/verify/dev-verify.mjs postflight
   # #155 stage 2 (#153 8160452763, PROPOSED): the dev stage 2 operator workflow, run by hand from the dev branch only.
@@ -470,5 +473,6 @@ jobs:
           role-skip-session-tagging: true
       - name: Verify (${{ inputs.action }})
         env:
+          KS_STAGE_B_PAIR_PIN: ${{ secrets.KS_STAGE_B_PAIR_PIN }}
           CHECK: ${{ inputs.action }}
         run: node infra/aws/verify/dev-verify.mjs "${CHECK#verify-}"

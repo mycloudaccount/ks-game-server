@@ -1,7 +1,7 @@
 // Read-only verification of the dev API stack (#153 8140261591, 8140272787). One fixed target (KingdomStackApiDev in
 // 897154406373, us-east-1), a few allowlisted checks, and a redacted structured summary. It takes no command, ARN,
 // stack or bucket input: only the check name. Every AWS call is a describe, get, list or IAM simulation; nothing is
-// written. Values are never printed except *Enabled flags (true/false; only the #155 feature flags being true fails) and output names; the creator allowlist is
+// written. Values are never printed except *Enabled flags (true/false; reviewed states only) and output names; the creator allowlist is
 // reported as a count, other environment variables and parameters by name only.
 //
 // It runs only as the CDK lookup role (any other session fails before a stack call); preflight and postflight also
@@ -11,6 +11,7 @@
 //   node infra/aws/verify/dev-verify.mjs <baseline|flags-outputs|iam|preflight|postflight>
 // Exit 0 when every assertion of the check holds, 1 otherwise, 2 on a usage error. The summary is JSON on stdout and,
 // in Actions, Markdown in the step summary.
+import { stageBReady } from "./stage-b-readiness.mjs";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -67,22 +68,21 @@ function tryAws(args) {
 }
 
 const flagName = (name) => /(^|__|\/)Enabled$/.test(name);
-// The #155 feature flags: any of them true fails a check. Other *Enabled values are reported, not judged.
+// The #155 feature flags: require the reviewed transition. Other *Enabled values are reported, not judged.
 export const FEATURE_FLAGS = ["PublishingCatalog", "CuratedMedia", "CreatorLibrary"];
 // #155 after the stage 3 cutover (run 52416079797; #153 8170087824): the catalog is on through SSM, exactly "true".
-// Every other #155 flag must still be off everywhere. The function's own environment keeps PublishingCatalog__Enabled
+// No media activation flags may come from SSM. The function's own environment keeps PublishingCatalog__Enabled
 // "false" (the CDK rollback default; SSM wins at runtime), so only the SSM parameter is expected on.
 export const EXPECTED_ON = ["PublishingCatalog"];
-// #155 Stage A (#153 8191956720): the curated release is on by the reviewed dev template literal "true" (bin/app.ts),
-// never by SSM. Postflight, baseline and flags-outputs require the deployed template to be exactly this; every other
-// flag stays the literal "false". The rollback is the reviewed flag-off change: [] here and "false" in bin/app.ts,
-// keeping PREFLIGHT_EITHER, so the rollback's own preflight still accepts the "true" it is turning off.
-export const TEMPLATE_ON = ["CuratedMedia"];
-// A preflight sees the state BEFORE the deploy it guards, so for these flags it accepts either literal: "false"
-// before Stage A's activation, "true" before its rollback. Every other check requires TEMPLATE_ON exactly.
-export const PREFLIGHT_EITHER = ["CuratedMedia"];
-// The media flags are never set through SSM: a "true" would bypass review and a "false" would silently mask the
-// template, so any Enabled, AllowedOwners or OpenToAll parameter for them fails.
+// Fixed reviewed target. Only the flag-off build can return to normal dev operation
+// after the operator removes BOTH the SSM list and the independent dev secret.
+export const RESTRICTED = true;
+export const TEMPLATE_ON = RESTRICTED ? ["CuratedMedia", "CreatorLibrary"] : ["CuratedMedia"];
+function stageBPhase(check, pin) {
+  if (!RESTRICTED && !pin) return "restored";
+  if (check === "preflight") return RESTRICTED ? "staged" : "active";
+  return RESTRICTED ? "active" : "staged";
+}
 export const MEDIA_SSM_ABSENT = ["CuratedMedia", "CreatorLibrary"];
 const feature = (name) => FEATURE_FLAGS.some((f) => name === `${f}__Enabled` || name === `${f}/Enabled`);
 const isTrue = (v) => String(v).trim().toLowerCase() === "true";
@@ -200,10 +200,10 @@ function templateEnvironment(name, cfg, outputs, failures, summary) {
     if (typeof v !== "string") failures.push(`template environment ${k} isn't a literal value`);
     else { malformedFeature(k, v, "template environment", failures); flags[k] = isTrue(v); }
   }
-  return { flags, names: Object.keys(vars), changedBy };
+  return { flags, vars, changedBy };
 }
 
-function lambdaFlags(summary, failures, outputs, check) {
+function lambdaFlags(summary, failures, outputs, observed) {
   let variableNames = [];
   const name = functionName(outputs);
   if (!name) { failures.push("the API function was not found in the stack"); return; }
@@ -218,8 +218,9 @@ function lambdaFlags(summary, failures, outputs, check) {
     const fromTemplate = /AccessDenied/.test(code) ? templateEnvironment(name, r.value, outputs, failures, summary) : null;
     if (!fromTemplate) failures.push(`API function environment unreadable: ${code}`);
     flags = fromTemplate?.flags ?? {};
-    variableNames = fromTemplate?.names ?? [];
-    otherVariables = (fromTemplate?.names ?? []).filter((k) => !flagName(k)).sort();
+    observed.env = fromTemplate?.vars;
+    variableNames = Object.keys(observed.env ?? {});
+    otherVariables = variableNames.filter((k) => !flagName(k)).sort();
     flagSource = fromTemplate
       ? `deployed CloudFormation template, not the live environment (the live environment is encrypted and this role is denied it: ${code}; ${fromTemplate.changedBy ? `the function's only change since CloudFormation's last update is ${fromTemplate.changedBy}` : "the function's LastModified is no later than CloudFormation's completion of its last update"})`
       : "unread";
@@ -227,6 +228,7 @@ function lambdaFlags(summary, failures, outputs, check) {
     const env = r.value.Environment?.Variables ?? {};
     for (const [k, v] of Object.entries(env)) if (flagName(k)) malformedFeature(k, v, "function environment", failures);
     flags = Object.fromEntries(Object.entries(env).filter(([k]) => flagName(k)).map(([k, v]) => [k, isTrue(v)]));
+    observed.env = env;
     variableNames = Object.keys(env);
     otherVariables = Object.keys(env).filter((k) => !flagName(k)).sort();
   }
@@ -243,7 +245,7 @@ function lambdaFlags(summary, failures, outputs, check) {
   for (const [k, v] of Object.entries(flags)) {
     if (!v || !feature(k)) continue;
     const f = k.slice(0, -"__Enabled".length);
-    if (!TEMPLATE_ON.includes(f) && !(check === "preflight" && PREFLIGHT_EITHER.includes(f))) failures.push(`function environment ${k} is true`);
+    if (f === "PublishingCatalog") failures.push(`function environment ${k} is true`);
   }
   for (const k of variableNames.filter((k) => /^CreatorLibrary__(AllowedOwners|OpenToAll)$/.test(k))) failures.push(`function environment has ${k}: no creator allowlist or OpenToAll is allowed`);
   if (!c.ok) failures.push(`API function concurrency: ${c.error}`);
@@ -251,10 +253,11 @@ function lambdaFlags(summary, failures, outputs, check) {
   return `arn:aws:lambda:${TARGET.region}:${TARGET.account}:function:${name}`;
 }
 
-function parameters(summary, failures) {
+function parameters(summary, failures, observed) {
   const r = tryAws(["ssm", "get-parameters-by-path", "--path", TARGET.configPath, "--recursive"]);
   if (!r.ok) { failures.push(`parameters under ${TARGET.configPath}: ${r.error}`); return; }
   const list = r.value.Parameters ?? [];
+  observed.params = list;
   const short = (n) => n.slice(TARGET.configPath.length + 1);
   summary.parameters = {
     flags: Object.fromEntries(list.filter((p) => flagName(p.Name) && (p.Type ?? "String") === "String").map((p) => [short(p.Name), isTrue(p.Value)]).sort()),
@@ -264,12 +267,12 @@ function parameters(summary, failures) {
   for (const [k, v] of Object.entries(summary.parameters.flags)) if (v && feature(k) && !EXPECTED_ON.includes(k.split("/")[0])) failures.push(`parameter ${k} is true`);
   for (const f of EXPECTED_ON) {
     const p = list.find((x) => x.Name === `${TARGET.configPath}/${f}/Enabled`);
-    if (!p || (p.Type ?? "String") !== "String" || p.Value !== "true") failures.push(`parameter ${f}/Enabled is ${p ? JSON.stringify(p.Value) : "absent"}, expected exactly "true" after the cutover`);
+    if (!p || (p.Type ?? "String") !== "String" || p.Value !== "true") failures.push(`parameter ${f}/Enabled is ${p ? "invalid" : "absent"}, expected exactly "true" after the cutover`);
   }
   for (const p of list) if (flagName(p.Name) && (p.Type ?? "String") === "String") malformedFeature(short(p.Name), p.Value, "parameter", failures);
   for (const p of list) {
     const name = short(p.Name);
-    if (MEDIA_SSM_ABSENT.includes(name.split("/")[0]) && /^[^/]+\/(Enabled|AllowedOwners|OpenToAll)$/.test(name))
+    if (name !== "CreatorLibrary/AllowedOwners" && MEDIA_SSM_ABSENT.includes(name.split("/")[0]) && /^[^/]+\/(Enabled|AllowedOwners|OpenToAll)$/.test(name))
       failures.push(`parameter ${name} exists: the media flags are set only by the reviewed template, so it must be absent`);
   }
   // A SecureString (or StringList) flag reads back as ciphertext or a list without decryption (the lookup role denies
@@ -296,7 +299,7 @@ async function smoke(summary, failures) {
 
 /**
  * After stage 1 each new flag must be present and explicit in the function's configuration (#153 8155371166): true
- * exactly for TEMPLATE_ON (#155 Stage A), false for every other.
+ * exactly for TEMPLATE_ON (#155 Stage B), false for every other.
  */
 function explicitFlags(summary, failures) {
   const flags = summary.function?.flags ?? summary.function?.deployedTemplateFlags;
@@ -510,7 +513,16 @@ export async function run(check) {
     const s = stack(summary, failures);
     if (s) {
       let fnArn = null;
-      if (["baseline", "flags-outputs", "preflight", "postflight"].includes(check)) { fnArn = lambdaFlags(summary, failures, s.outputs, check); parameters(summary, failures); }
+      if (["baseline", "flags-outputs", "preflight", "postflight"].includes(check)) {
+        // Raw inputs never reach either output format.
+        const observed = {};
+        fnArn = lambdaFlags(summary, failures, s.outputs, observed);
+        parameters(summary, failures, observed);
+        const pin = process.env.KS_STAGE_B_PAIR_PIN;
+        summary.creatorPhase = stageBPhase(check, pin);
+        if (!stageBReady(summary.creatorPhase, observed.env, observed.params, pin))
+          failures.push("Stage B: unexpected flags, owner list or independent pair pin");
+      }
       if (["preflight", "postflight"].includes(check)) safeguards(summary, failures, fnArn, s.id);
       if (["baseline", "preflight", "postflight"].includes(check)) await smoke(summary, failures);
       if (["flags-outputs", "postflight"].includes(check)) outputsCheck(summary, failures, s.outputs);

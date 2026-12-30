@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.3" />
     <ProjectReference Include="../../KingdomStackServer.Api/KingdomStackServer.Api.csproj" />
     <Compile Include="../StartupProof/MemoryS3.cs" Link="MemoryS3.cs" />
   </ItemGroup>

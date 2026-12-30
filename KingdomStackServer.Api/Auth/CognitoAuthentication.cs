@@ -117,6 +117,19 @@ public static class CognitoAuthentication
                 oidc.CorrelationCookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
                 oidc.NonceCookie.SameSite = SameSiteMode.Lax;
                 oidc.NonceCookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+                // #195: mark the sign-in (time and a random login ID) for the Admin step-up; with the Admin pilot on,
+                // record the verified account in its private directory (from the validated token, never the client).
+                oidc.Events.OnTicketReceived = async context =>
+                {
+                    if (context.Properties != null) KingdomStackServer.Api.Admin.AdminLogin.Mark(context.Properties);
+                    var directory = context.HttpContext.RequestServices.GetService<KingdomStackServer.Api.Admin.AdminDirectory>();
+                    var principal = context.Principal;
+                    if (directory != null && principal?.FindFirstValue("sub") is { } sub && principal.FindFirstValue("email") is { } email)
+                    {
+                        try { await directory.Register(sub, email, principal.FindFirstValue("email_verified") == "true", CancellationToken.None); }
+                        catch (Exception e) when (e is ArgumentException or IOException or InvalidDataException) { /* never blocks sign-in */ }
+                    }
+                };
                 oidc.Events.OnRedirectToIdentityProvider = context =>
                 {
                     // The API sits behind a proxy (Vite locally, CloudFront in production), so build the

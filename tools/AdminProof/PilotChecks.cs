@@ -39,6 +39,8 @@ internal static class PilotChecks
             builder.AddAdminPilot();
             if (map)
             {
+                // Without the registered verifier (PasskeyStepUp), mapping must refuse.
+                foreach (var d in builder.Services.Where(d => d.ServiceType == typeof(IAdminStepUp)).ToList()) builder.Services.Remove(d);
                 builder.Services.AddSingleton<IAmazonS3>(MemoryS3.Create());
                 var app = builder.Build();
                 app.MapAdminPilot();
@@ -78,8 +80,11 @@ internal static class PilotChecks
             ("AzureBlobProxy:UserGamesStorageBaseUrl", "s3://synthetic-admin-private", "when the private bucket is also a player-data bucket"),
         })
             Check(Refusal(With(key, value)) is { } message && message.Contains("Refusing to start"), "enabled, refuses to start " + label);
-        Check(Refusal(Valid) == null && Refusal(Valid, map: true) is { } noVerifier && noVerifier.Contains("step-up verifier"),
-            "a valid dev configuration still refuses to start without an operator step-up verifier");
+        var composed = Builder(Valid);
+        composed.AddAdminPilot();
+        Check(Refusal(Valid) == null && composed.Services.Any(d => d.ServiceType == typeof(IAdminStepUp) && d.ImplementationType == typeof(PasskeyStepUp)) &&
+            Refusal(Valid, map: true) is { } noVerifier && noVerifier.Contains("step-up verifier"),
+            "a valid dev configuration composes the passkey verifier, and refuses to start if no verifier is registered");
 
         // 2. The read-only pilot host (the reviewed routes, dev pins, fake private store).
         const string origin = AdminComposition.DevOrigin;
@@ -113,7 +118,7 @@ internal static class PilotChecks
         Check((await copy.GetAsync(path)).IsSuccessStatusCode, "a copied operator cookie works before sign-out");
         await original.GetAsync("/api/auth/logout");
         var after = await members.Read();
-        Check((int)(await copy.GetAsync(path)).StatusCode == 403 && (int)(await copy.GetAsync("/admin/")).StatusCode == 403 &&
+        Check((int)(await copy.GetAsync(path)).StatusCode == 403 && (int)(await copy.GetAsync(path + "/" + target.Id)).StatusCode == 403 &&
             after.Events.Any(e => e.Action == "session-end"), "after sign-out the copied cookie no longer opens Admin (session ended and audited)");
         Check((await copy.GetAsync("/api/worlds/forest/memory")).IsSuccessStatusCode,
             "ordinary play with that cookie is unchanged (provider-side revocation stays out of scope)");

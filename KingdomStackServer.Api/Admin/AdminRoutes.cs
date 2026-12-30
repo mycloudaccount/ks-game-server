@@ -41,14 +41,21 @@ public static class AdminRoutes
         var protector = app.Services.GetRequiredService<IDataProtectionProvider>()
             .CreateProtector("KS.Admin.v1", directory.Realm).ToTimeLimitedDataProtector();
 
-        async ValueTask<object?> Authorize(EndpointFilterInvocationContext call, EndpointFilterDelegate next, bool admin)
+        // admin: a stamped, listed step-up proof for this login. shell: a current verified Admin grant only, so the
+        // operator can load the page and verify. Neither: any directory member (profile).
+        async ValueTask<object?> Authorize(EndpointFilterInvocationContext call, EndpointFilterDelegate next, bool admin, bool shell = false)
         {
             var c = call.HttpContext;
             c.Response.Headers.CacheControl = "private, no-store";
             c.Response.Headers.ContentSecurityPolicy = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
             c.Response.Headers.XContentTypeOptions = "nosniff";
             if (c.User.Identity?.IsAuthenticated != true || c.User.FindFirst("sub")?.Value is not string id)
+            {
+                // A browser opening /admin/ while signed out goes to the hosted sign-in and comes back.
+                if (shell && HttpMethods.IsGet(c.Request.Method) && c.Request.Headers["Sec-Fetch-Mode"] == "navigate")
+                    return Results.Redirect("/api/auth/login?post_login_redirect_uri=%2Fadmin%2F");
                 return Results.Unauthorized();
+            }
             if (!AdminSession.Bound(c.User, directory.Realm, id)) return Results.Unauthorized();
             var expectedOrigin = directory.Realm == "fixture" ? "http://" + c.Request.Host : origin;
             if (!HttpMethods.IsGet(c.Request.Method) && (!c.Request.HasJsonContentType()
@@ -58,24 +65,29 @@ public static class AdminRoutes
             if (!snapshot.Members.TryGetValue(id, out var actor)) return Results.StatusCode(403);
             var ticket = await c.AuthenticateAsync();
             var proof = AdminSession.Read(ticket.Properties, directory.Realm, actor);
-            if (proof != null && !snapshot.SessionActive(actor.Id, proof.Session)) proof = null;
+            if (proof != null && (!snapshot.SessionActive(actor.Id, proof.Session) || proof.Login != AdminLogin.Read(ticket.Properties).Id))
+                proof = null;
+            if (shell && (!actor.Admin || !actor.Verified)) return Results.StatusCode(403);
             if (admin && (!actor.Admin || !actor.Verified || proof == null))
             {
-                if (actor.Admin) await directory.Denied(id, id, "step-up", c.RequestAborted);
-                return Results.StatusCode(403);
+                if (!actor.Admin) return Results.StatusCode(403);
+                await directory.Denied(id, id, "step-up", c.RequestAborted);
+                return Results.Json(new { stepUp = true, message = "Verify with your passkey." }, statusCode: 403);
             }
             c.Items[typeof(Access)] = new Access(actor, snapshot, proof);
             return await next(call);
         }
 
         var routes = app.MapGroup("").AddEndpointFilter((call, next) => Authorize(call, next, true));
-        routes.MapGet("/admin/{**route}", (string? route, CancellationToken ct) => asset(route, ct));
+        app.MapGet("/admin/{**route}", (string? route, CancellationToken ct) => asset(route, ct))
+            .AddEndpointFilter((call, next) => Authorize(call, next, false, shell: true));
         IResult? ReadOnly() => readOnly
             ? Results.Json(new { message = "The Admin pilot is read-only. Changes need a separate approval." }, statusCode: 403)
             : null;
         const string path = "/api/admin/users";
         routes.MapGet(path, (HttpContext c) => Results.Ok(new {
             environment = directory.Realm == "dev" ? "DEV" : "DEV · FIXTURE",
+            readOnly,
             users = Current(c).Directory.Members.Values
         }));
         routes.MapGet(path + "/{id}", async (HttpContext c, string id, CancellationToken ct) =>

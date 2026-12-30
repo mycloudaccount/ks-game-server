@@ -9,9 +9,18 @@ public sealed record Member(string Id, string Email, bool Verified, string? Shor
     bool Admin = false, bool Test = false, long Version = 0);
 public sealed record DirectoryEvent(DateTimeOffset At, string Actor, string Target, string Action,
     string? World, string Outcome, Guid Operation);
+public sealed record PasskeyCredential(string Id, byte[] PublicKey, uint SignCount, DateTimeOffset Added);
+public sealed record PendingEnrollment(Guid Id, long Grant, DateTimeOffset Expires);
+public sealed record PendingChallenge(Guid Id, string Purpose, string Options, string Login, long Grant, DateTimeOffset Expires);
 public sealed record DirectoryState(string Realm, Guid Revision, Dictionary<string, Member> Members,
-    List<DirectoryEvent> Events, Dictionary<string, Guid[]>? Sessions = null)
+    List<DirectoryEvent> Events, Dictionary<string, Guid[]>? Sessions = null,
+    Dictionary<string, PasskeyCredential[]>? Passkeys = null, Dictionary<string, PendingEnrollment>? Enrollments = null,
+    Dictionary<string, PendingChallenge>? Challenges = null)
 {
+    // An owner-issued enrollment for this operator that is unexpired and still for the current grant.
+    public bool EnrollmentOpen(Member actor) =>
+        Enrollments?.GetValueOrDefault(actor.Id) is { } e && e.Grant == actor.Version && e.Expires > DateTimeOffset.UtcNow;
+
     // #195 pilot: a privileged proof only counts while its session is listed here. Sign-out, revoke and regrant
     // remove it, so a copied cookie stops working for Admin even though the ticket itself is still valid.
     public bool SessionActive(string subject, Guid session) =>
@@ -21,16 +30,18 @@ public sealed record DirectoryState(string Realm, Guid Revision, Dictionary<stri
 public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerNames
 {
     private const string Key = "directory/v1.json";
+    private static readonly DirectoryEvent Quiet = new(DateTimeOffset.MinValue, "", "", "quiet", null, "quiet", Guid.Empty);
     public string Realm { get; } = realm is "dev" or "fixture" ? realm : throw new ArgumentException("Unsupported realm.");
 
     private async Task<(DirectoryState State, string? ETag)> Load(CancellationToken ct)
     {
         var blob = await store.DownloadAsync(Key, ct);
-        if (blob == null) return (new(Realm, Guid.Empty, [], [], []), null);
+        if (blob == null) return (new(Realm, Guid.Empty, [], [], [], [], [], []), null);
         var state = blob.Content.ToObjectFromJson<DirectoryState>() ?? throw new InvalidDataException();
         if (state.Realm != Realm || state.Revision == Guid.Empty || string.IsNullOrWhiteSpace(blob.Properties.ETag))
             throw new InvalidDataException("Directory binding mismatch.");
-        return (state.Sessions == null ? state with { Sessions = [] } : state, blob.Properties.ETag);
+        return (state with { Sessions = state.Sessions ?? [], Passkeys = state.Passkeys ?? [],
+            Enrollments = state.Enrollments ?? [], Challenges = state.Challenges ?? [] }, blob.Properties.ETag);
     }
 
     public async Task<DirectoryState> Read(CancellationToken ct = default) => (await Load(ct)).State;
@@ -46,7 +57,7 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
             var audit = change(state);
             if (audit == null) return false;
             state.Events.RemoveAll(e => e.At < DateTimeOffset.UtcNow.AddDays(-30) && e.Outcome != "started");
-            state.Events.Add(audit);
+            if (!ReferenceEquals(audit, Quiet)) state.Events.Add(audit);
             var json = JsonSerializer.Serialize(state with { Revision = Guid.NewGuid() });
             try
             {
@@ -76,6 +87,8 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
             m.Admin == grant || (grant && (!m.Verified || m.Test))) return null;
         s.Members[subject] = m with { Admin = grant, Version = m.Version + 1 };
         s.Sessions?.Remove(subject);
+        s.Enrollments?.Remove(subject);
+        s.Challenges?.Remove(subject);
         return new(DateTimeOffset.UtcNow, ownerId, subject, grant ? "grant" : "revoke", null, "ok", Guid.NewGuid());
     }, ct);
 
@@ -123,6 +136,72 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
         if (current == null || !current.Contains(session)) return null;
         s.Sessions![subject] = current.Where(x => x != session).ToArray();
         return new(DateTimeOffset.UtcNow, subject, subject, "session-end", null, "ok", session);
+    }, ct);
+
+    // Owner tooling only (never a browser route): lets this operator enroll one passkey within 30 minutes. With
+    // replaceExisting (lost device), every enrolled passkey and session of the operator is removed first.
+    public Task<bool> IssueEnrollment(string ownerId, string expectedRealm, string subject, long expectedVersion,
+        bool replaceExisting, CancellationToken ct = default) => Update(s =>
+    {
+        if (string.IsNullOrWhiteSpace(ownerId) || ownerId == subject || expectedRealm != Realm ||
+            !s.Members.TryGetValue(subject, out var m) || !m.Admin || !m.Verified || m.Version != expectedVersion) return null;
+        if (replaceExisting)
+        {
+            s.Passkeys!.Remove(subject);
+            s.Sessions!.Remove(subject);
+        }
+        s.Enrollments![subject] = new(Guid.NewGuid(), m.Version, DateTimeOffset.UtcNow.AddMinutes(30));
+        return new(DateTimeOffset.UtcNow, ownerId, subject, replaceExisting ? "enrollment-replace" : "enrollment-issue", null, "ok", Guid.NewGuid());
+    }, ct);
+
+    // One pending challenge per operator: a new one replaces the previous one. No audit for routine challenges.
+    internal Task<bool> StoreChallenge(string subject, PendingChallenge challenge, CancellationToken ct) => Update(s =>
+    {
+        if (!s.Members.TryGetValue(subject, out var m) || !m.Admin || !m.Verified || m.Version != challenge.Grant) return null;
+        s.Challenges![subject] = challenge;
+        return Quiet;
+    }, ct);
+
+    // Removes and returns the operator's pending challenge (one use, even if verification then fails).
+    internal async Task<PendingChallenge?> TakeChallenge(string subject, CancellationToken ct)
+    {
+        PendingChallenge? taken = null;
+        await Update(s =>
+        {
+            taken = null;
+            if (!s.Challenges!.Remove(subject, out var c)) return null;
+            taken = c;
+            return Quiet;
+        }, ct);
+        return taken;
+    }
+
+    internal Task<bool> AddPasskey(Member actor, PasskeyCredential key, bool viaVerifiedSession, CancellationToken ct) => Update(s =>
+    {
+        if (s.Members.GetValueOrDefault(actor.Id) != actor || !actor.Admin || !actor.Verified) return null;
+        var keys = s.Passkeys!.GetValueOrDefault(actor.Id) ?? [];
+        if (keys.Length >= PasskeyStepUp.MaxPasskeys || s.Passkeys.Values.SelectMany(k => k).Any(k => k.Id == key.Id)) return null;
+        if (!viaVerifiedSession)
+        {
+            if (!s.EnrollmentOpen(actor)) return null;
+            s.Enrollments!.Remove(actor.Id);
+        }
+        s.Passkeys[actor.Id] = [.. keys, key];
+        return new(DateTimeOffset.UtcNow, actor.Id, actor.Id, viaVerifiedSession ? "passkey-add" : "passkey-enroll", null, "ok", Guid.NewGuid());
+    }, ct);
+
+    // A verified assertion: the stored counter must still be the one checked (a racing or cloned use loses), and it
+    // only increases. Then the session is listed, at most eight per operator.
+    internal Task<bool> CompleteStepUp(AdminSession proof, string keyId, uint checkedCount, uint newCount, CancellationToken ct) => Update(s =>
+    {
+        if (!s.Members.TryGetValue(proof.Subject, out var m) || !m.Admin || !m.Verified || !proof.ValidFor(Realm, m)) return null;
+        var keys = s.Passkeys!.GetValueOrDefault(proof.Subject) ?? [];
+        var index = Array.FindIndex(keys, k => k.Id == keyId);
+        if (index < 0 || keys[index].SignCount != checkedCount || (newCount != 0 && newCount <= checkedCount)) return null;
+        keys[index] = keys[index] with { SignCount = newCount };
+        var current = s.Sessions!.GetValueOrDefault(proof.Subject) ?? [];
+        s.Sessions[proof.Subject] = [.. current.TakeLast(7), proof.Session];
+        return new(DateTimeOffset.UtcNow, proof.Subject, proof.Subject, "step-up", null, "ok", proof.Session);
     }, ct);
 
     internal async Task Backup(Guid operation, byte[] protectedMemory, CancellationToken ct)

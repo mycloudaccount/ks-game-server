@@ -47,8 +47,10 @@ internal static class DurableChecks
             probe.DefaultRequestHeaders.Add("Cookie", "fixture_session=" + operatorCookie(scenario));
             probe.DefaultRequestHeaders.Add("X-Admin-MFA", "true");
             var expected = scenario is "foreign" or "other-client" or "access" ? 401 : 403;
+            // #195 pilot: the shell (no data) loads for a verified operator grant so the operator can step up; every
+            // API answer still needs the exact realm and a current, listed step-up proof.
             Check((int)(await probe.GetAsync(path)).StatusCode == expected &&
-                (int)(await probe.GetAsync("/admin/users/any")).StatusCode == expected, "reject " + scenario + " on API and deep link");
+                (int)(await probe.GetAsync("/admin/users/any")).StatusCode == (expected == 401 ? 401 : 200), "reject " + scenario + " on API (deep link shell only)");
         }
         Check((int)(await Act(new("reset", "forest"))).StatusCode == 403, "unmarked reset denied");
         using var forged = client(admin);

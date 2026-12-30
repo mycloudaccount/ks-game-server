@@ -9,7 +9,7 @@ namespace KingdomStackServer.Api.Admin;
 /// <summary>
 /// The server-side seam a privileged step-up verifier implements (#195; a server-verified passkey is proposed). After
 /// verifying the operator's second factor for the current login it stamps an AdminSession on the cookie and calls
-/// AdminDirectory.StartSession. No implementation exists yet, so the pilot refuses to start without one.
+/// AdminDirectory.StartSession. The pilot registers PasskeyStepUp; without a verifier it refuses to start.
 /// </summary>
 public interface IAdminStepUp
 {
@@ -58,6 +58,7 @@ public static class AdminComposition
         Require(others.Length == 0, $"AdminPilot:Bucket is also used by {string.Join(", ", others)}.");
         builder.Services.AddSingleton(sp => new AdminDirectory(new S3BlobStore(sp.GetRequiredService<IAmazonS3>(), bucket!, null), "dev"));
         builder.Services.AddSingleton<IPlayerNames>(sp => sp.GetRequiredService<AdminDirectory>());
+        builder.Services.AddSingleton<IAdminStepUp, PasskeyStepUp>();
         builder.Services.AddSingleton<IAdminWorlds>(sp =>
             new PublishedAdminWorlds(sp.GetRequiredService<WorldRegistry>(), sp.GetRequiredService<AzureBlobProxyService>()));
     }
@@ -79,12 +80,14 @@ public static class AdminComposition
     // authorized route above. Only these file names are served; everything else gets the shell.
     private static async Task<IResult> Bundle(IAmazonS3 s3, string bucket, string? route, CancellationToken ct)
     {
-        var file = route != null && System.Text.RegularExpressions.Regex.IsMatch(route, @"\Aassets/[A-Za-z0-9_-]+\.(js|css)\z")
-            ? route : "index.html";
+        var file = route != null && System.Text.RegularExpressions.Regex.IsMatch(route, @"\Aassets/[A-Za-z0-9_-]+\.(js|css|ttf|woff2)\z",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase) ? route : "index.html";
         var blob = await new S3BlobStore(s3, bucket, null).DownloadAsync(BundlePrefix + file, ct);
         if (blob == null) return Results.NotFound();
-        var type = file.EndsWith(".js", StringComparison.Ordinal) ? "text/javascript"
-            : file.EndsWith(".css", StringComparison.Ordinal) ? "text/css" : "text/html";
+        var type = Path.GetExtension(file).ToLowerInvariant() switch
+        {
+            ".js" => "text/javascript", ".css" => "text/css", ".ttf" => "font/ttf", ".woff2" => "font/woff2", _ => "text/html",
+        };
         return Results.Bytes(blob.Content.ToArray(), type);
     }
 }

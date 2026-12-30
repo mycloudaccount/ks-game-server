@@ -11,7 +11,13 @@ using System.Security.Claims;
 using System.Diagnostics;
 using System.Text.Json;
 
-if (args is not (["--verify"] or ["--durable"] or ["--pilot"] or ["--browser", _])) throw new ArgumentException("Use --verify, --durable, --pilot or --browser <admin directory>");
+if (args is ["--oidc"])
+{
+    await OidcChecks.Run();
+    return;
+}
+if (args is not (["--verify"] or ["--durable"] or ["--pilot"] or ["--passkey"] or ["--browser", _] or ["--browser-passkey", _]))
+    throw new ArgumentException("Use --verify, --durable, --pilot, --passkey, --browser <admin directory> or --browser-passkey <admin directory>");
 var legacy = args[0] == "--verify";
 var directory = new DirectoryFixture();
 var admin = directory.Register("warden@example.invalid");
@@ -41,8 +47,9 @@ builder.Services.AddSingleton<IUserContextProvider, CognitoUserContextProvider>(
 var privateStore = new S3BlobStore(MemoryS3.Create(), "synthetic-private", null);
 // Exercise dev pins with synthetic credentials. Only the Origin header and claims
 // carry deployment strings. The destination remains loopback and storage stays fake.
-var devPins = args[0] is "--durable" or "--pilot";
-var pilot = args[0] == "--pilot";
+var devPins = args[0] is "--durable" or "--pilot" or "--passkey";
+var pilot = args[0] is "--pilot" or "--passkey" or "--browser-passkey";
+var passkeyBrowser = args[0] == "--browser-passkey";
 const string devOrigin = "https://dn2b9xiqserj6.cloudfront.net";
 var members = new AdminDirectory(privateStore, devPins ? "dev" : "fixture");
 if (!legacy)
@@ -134,10 +141,14 @@ if (legacy)
     app.MapGet("/api/profile", (HttpContext c) => Results.Ok(new { label = PlayerNames.Label(((Account)c.Items["actor"]!).ShortName) }));
     app.MapGet("/admin/{**route}", (string? route) => Results.Content("Fixture admin", "text/plain"));
 }
-else app.MapAdmin(members, new FixtureWorlds(directory), devPins ? devOrigin : "fixture", (route, _) => Task.FromResult(Asset(route)), readOnly: pilot);
+else
+{
+    app.MapAdmin(members, new FixtureWorlds(directory), devPins ? devOrigin : "fixture", (route, _) => Task.FromResult(Asset(route)), readOnly: pilot);
+    new PasskeyStepUp().Map(app, members);
+}
 IResult Asset(string? route)
 {
-    if (args[0] != "--browser") return Results.Content("Fixture admin", "text/plain");
+    if (args[0] is not ("--browser" or "--browser-passkey")) return Results.Content("Fixture admin", "text/plain");
     var file = route != null && System.Text.RegularExpressions.Regex.IsMatch(route, @"\Aassets/[A-Za-z0-9_-]+\.(js|css|ttf)\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
         ? route : "index.html";
     var type = Path.GetExtension(file).ToLowerInvariant() switch
@@ -159,11 +170,18 @@ string Cookie(Account user, string scenario = "normal")
         new Claim("token_use", scenario == "access" ? "access" : "id")], "fixture"));
     var ticket = new AuthenticationTicket(principal, new AuthenticationProperties
         { ExpiresUtc = DateTimeOffset.UtcNow.AddMinutes(10) }, "fixture");
-    if (!legacy && user == admin && scenario != "ordinary")
+    // A real sign-in marks the login (time and ID); "stale-login" is 20 minutes old and "no-login" predates the marker.
+    var loginId = Guid.NewGuid().ToString("N");
+    if (scenario != "no-login")
+    {
+        ticket.Properties.Items[AdminLogin.AtKey] = DateTimeOffset.UtcNow.AddMinutes(scenario == "stale-login" ? -20 : 0).ToString("O");
+        ticket.Properties.Items[AdminLogin.IdKey] = loginId;
+    }
+    if (!legacy && user == admin && scenario is not ("ordinary" or "login-only" or "stale-login" or "no-login"))
     {
         var proof = new AdminSession(scenario == "wrong-realm" ? "prod" : members.Realm,
             scenario == "wrong-sub" ? player.Id : user.Id, scenario == "regrant" ? 4 : 2,
-            Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(scenario == "expired" ? -11 : 0));
+            Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(scenario == "expired" ? -11 : 0), loginId);
         proof.Stamp(ticket.Properties);
         // The trusted verifier lists the session server-side. "unregistered" is a stamp no verifier issued.
         if (scenario != "unregistered") members.StartSession(proof).GetAwaiter().GetResult();
@@ -181,15 +199,20 @@ HttpClient Client(Account? account)
 try
 {
     if (legacy) await RecoveryChecks.Run(directory, admin, player, creator, ordinary, Client);
-    else if (pilot) await PilotChecks.Run(admin, player, ordinary, Client, members, scenario => Cookie(admin, scenario));
+    else if (args[0] == "--passkey") await PasskeyChecks.Run(admin, ordinary, Client, members, Cookie);
+    else if (args[0] == "--pilot") await PilotChecks.Run(admin, player, ordinary, Client, members, scenario => Cookie(admin, scenario));
     else if (args[0] == "--durable") await DurableChecks.Run(privateStore, admin, player, creator, ordinary, Client,
         app.Services.GetRequiredService<IDataProtectionProvider>(), scenario => Cookie(admin, scenario));
     else
     {
         var start = new ProcessStartInfo("node") { RedirectStandardInput = true, UseShellExecute = false };
-        start.ArgumentList.Add(Path.Combine(Path.GetFullPath(args[1]), "proof.mjs"));
+        start.ArgumentList.Add(Path.Combine(Path.GetFullPath(args[1]), passkeyBrowser ? "proof-passkey.mjs" : "proof.mjs"));
         using var process = Process.Start(start)!;
-        await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { origin, operatorCookie = Cookie(admin), userCookie = Cookie(player) }));
+        // The passkey browser run starts from a plain, fresh operator sign-in with an owner-issued enrollment.
+        if (passkeyBrowser && !await members.IssueEnrollment("fixture-owner", "fixture", admin.Id, (await members.Read()).Members[admin.Id].Version, false))
+            throw new InvalidOperationException("enrollment");
+        await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { origin = passkeyBrowser ? origin.Replace("127.0.0.1", "localhost") : origin,
+            operatorCookie = Cookie(admin, passkeyBrowser ? "login-only" : "normal"), userCookie = Cookie(player) }));
         process.StandardInput.Close();
         await process.WaitForExitAsync();
         if (process.ExitCode != 0) throw new InvalidOperationException("Browser proof failed.");

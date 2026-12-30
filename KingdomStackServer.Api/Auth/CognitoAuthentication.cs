@@ -103,6 +103,10 @@ public static class CognitoAuthentication
                 oidc.SaveTokens = false;
                 oidc.GetClaimsFromUserInfoEndpoint = false;
                 oidc.MapInboundClaims = false;
+                // Default claim actions strip these after OnTokenValidated. Keep the
+                // validated realm on the ticket for subsequent cookie requests.
+                oidc.ClaimActions.Remove("iss");
+                oidc.ClaimActions.Remove("aud");
                 oidc.TokenValidationParameters.NameClaimType = "email";
                 oidc.Scope.Clear();
                 oidc.Scope.Add("openid");

@@ -39,7 +39,11 @@ builder.WebHost.ConfigureKestrel(k => k.Listen(System.Net.IPAddress.Loopback, 0)
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<IUserContextProvider, CognitoUserContextProvider>();
 var privateStore = new S3BlobStore(MemoryS3.Create(), "synthetic-private", null);
-var members = new AdminDirectory(privateStore, "fixture");
+// Exercise dev pins with synthetic credentials. Only the Origin header and claims
+// carry deployment strings. The destination remains loopback and storage stays fake.
+var devPins = args[0] == "--durable";
+const string devOrigin = "https://dn2b9xiqserj6.cloudfront.net";
+var members = new AdminDirectory(privateStore, devPins ? "dev" : "fixture");
 if (!legacy)
 {
     foreach (var a in directory.Accounts.Values)
@@ -47,7 +51,7 @@ if (!legacy)
         await members.Register(a.Id, a.Email, a.Verified);
         if (a.ShortName != null) await members.Choose(a.Id, a.ShortName);
     }
-    if (!await members.Provision("fixture-owner", "fixture", admin.Id, 1, true)) throw new InvalidOperationException();
+    if (!await members.Provision("fixture-owner", members.Realm, admin.Id, 1, true)) throw new InvalidOperationException();
 }
 builder.Services.AddSingleton<IPlayerNames>(legacy ? directory : members);
 builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
@@ -126,7 +130,7 @@ if (legacy)
     app.MapGet("/api/profile", (HttpContext c) => Results.Ok(new { label = PlayerNames.Label(((Account)c.Items["actor"]!).ShortName) }));
     app.MapGet("/admin/{**route}", (string? route) => Results.Content("Fixture admin", "text/plain"));
 }
-else app.MapAdmin(members, new FixtureWorlds(directory), "fixture", route =>
+else app.MapAdmin(members, new FixtureWorlds(directory), devPins ? devOrigin : "fixture", route =>
 {
     if (args[0] != "--browser") return Results.Content("Fixture admin", "text/plain");
     var file = route != null && System.Text.RegularExpressions.Regex.IsMatch(route, @"\Aassets/[A-Za-z0-9_-]+\.(js|css|ttf)\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
@@ -140,11 +144,23 @@ else app.MapAdmin(members, new FixtureWorlds(directory), "fixture", route =>
 await app.StartAsync();
 var origin = app.Urls.Single();
 var options = app.Services.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>().Get("fixture");
-string Cookie(Account user)
+string Cookie(Account user, string scenario = "normal")
 {
-    var principal = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", user.Id)], "fixture"));
+    var principal = new ClaimsPrincipal(new ClaimsIdentity([
+        new Claim("sub", user.Id),
+        new Claim("iss", scenario == "foreign" ? "https://foreign.invalid" :
+            devPins ? "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_1mHZH5Kn6" : "https://fixture.invalid"),
+        new Claim("aud", scenario == "other-client" ? "wrong" : devPins ? "4v0ndv46h41s4gojcbfou39njl" : "fixture-client"),
+        new Claim("token_use", scenario == "access" ? "access" : "id")], "fixture"));
     var ticket = new AuthenticationTicket(principal, new AuthenticationProperties
         { ExpiresUtc = DateTimeOffset.UtcNow.AddMinutes(10) }, "fixture");
+    if (!legacy && user == admin && scenario != "ordinary")
+    {
+        var proof = new AdminSession(scenario == "wrong-realm" ? "prod" : members.Realm,
+            scenario == "wrong-sub" ? player.Id : user.Id, scenario == "regrant" ? 4 : 2,
+            Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(scenario == "expired" ? -11 : 0));
+        proof.Stamp(ticket.Properties);
+    }
     return options.TicketDataFormat.Protect(ticket);
 }
 HttpClient Client(Account? account)
@@ -159,7 +175,7 @@ try
 {
     if (legacy) await RecoveryChecks.Run(directory, admin, player, creator, ordinary, Client);
     else if (args[0] == "--durable") await DurableChecks.Run(privateStore, admin, player, creator, ordinary, Client,
-        app.Services.GetRequiredService<IDataProtectionProvider>());
+        app.Services.GetRequiredService<IDataProtectionProvider>(), scenario => Cookie(admin, scenario));
     else
     {
         var start = new ProcessStartInfo("node") { RedirectStandardInput = true, UseShellExecute = false };

@@ -81,10 +81,14 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
         return new(DateTimeOffset.UtcNow, subject, subject, "choose-name", null, "ok", Guid.NewGuid());
     }, ct);
 
-    internal Task<bool> Admit(Member actor, Member target, string action, string? world, Guid operation,
+    internal Task<bool> Denied(string actor, string target, string reason, CancellationToken ct) =>
+        Update(s => s.Members.ContainsKey(actor) && s.Members.ContainsKey(target)
+            ? new(DateTimeOffset.UtcNow, actor, target, reason, null, "denied", Guid.NewGuid()) : null, ct);
+
+    internal Task<bool> Admit(Member actor, AdminSession proof, Member target, string action, string? world, Guid operation,
         CancellationToken ct) => Update(s =>
     {
-        if (!actor.Admin || target.Admin || actor.Id == target.Id ||
+        if (!actor.Admin || !actor.Verified || !proof.ValidFor(Realm, actor) || target.Admin || actor.Id == target.Id ||
             s.Members.GetValueOrDefault(actor.Id) != actor || s.Members.GetValueOrDefault(target.Id) != target ||
             action is not ("mark" or "unmark" or "reset") || (action == "mark" ? target.Test : !target.Test) ||
             s.Events.Any(e => e.Outcome == "started" && e.Target == target.Id) ||

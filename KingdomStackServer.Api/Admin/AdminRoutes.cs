@@ -5,6 +5,7 @@ using KingdomStackServer.Api.Chunks;
 using KingdomStackServer.Api.Publishing;
 using KingdomStackServer.Api.Storage;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Authentication;
 
 namespace KingdomStackServer.Api.Admin;
 
@@ -27,9 +28,9 @@ public static class AdminRoutes
 {
     public sealed record Command(string Action, string? World, string? Ticket, string? Confirm);
     public sealed record NameRequest(string ShortName);
-    private sealed record Plan(string Actor, long Grant, string Target, long Version, string Action,
+    private sealed record Plan(string Actor, long Grant, Guid Session, string Target, long Version, string Action,
         string? World, string? Publication, string? ETag);
-    private sealed record Access(Member Actor, DirectoryState Directory);
+    private sealed record Access(Member Actor, DirectoryState Directory, AdminSession? Proof);
     private static Access Current(HttpContext c) => (Access)c.Items[typeof(Access)]!;
 
     public static void MapAdmin(this WebApplication app, AdminDirectory directory, IAdminWorlds worlds,
@@ -48,16 +49,21 @@ public static class AdminRoutes
             c.Response.Headers.XContentTypeOptions = "nosniff";
             if (c.User.Identity?.IsAuthenticated != true || c.User.FindFirst("sub")?.Value is not string id)
                 return Results.Unauthorized();
-            if (directory.Realm == "dev" && (c.User.FindFirst("iss")?.Value != "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_1mHZH5Kn6"
-                || c.User.FindFirst("aud")?.Value != "4v0ndv46h41s4gojcbfou39njl")) return Results.Unauthorized();
+            if (!AdminSession.Bound(c.User, directory.Realm, id)) return Results.Unauthorized();
             var expectedOrigin = directory.Realm == "fixture" ? "http://" + c.Request.Host : origin;
             if (!HttpMethods.IsGet(c.Request.Method) && (!c.Request.HasJsonContentType()
                 || c.Request.Headers["X-KS-Action"] != "1" || c.Request.Headers.Origin != expectedOrigin))
                 return Results.StatusCode(403);
             var snapshot = await directory.Read(c.RequestAborted);
-            if (!snapshot.Members.TryGetValue(id, out var actor) || (admin && !actor.Admin))
+            if (!snapshot.Members.TryGetValue(id, out var actor)) return Results.StatusCode(403);
+            var ticket = await c.AuthenticateAsync();
+            var proof = AdminSession.Read(ticket.Properties, directory.Realm, actor);
+            if (admin && (!actor.Admin || !actor.Verified || proof == null))
+            {
+                if (actor.Admin) await directory.Denied(id, id, "step-up", c.RequestAborted);
                 return Results.StatusCode(403);
-            c.Items[typeof(Access)] = new Access(actor, snapshot);
+            }
+            c.Items[typeof(Access)] = new Access(actor, snapshot, proof);
             return await next(call);
         }
 
@@ -85,10 +91,14 @@ public static class AdminRoutes
         });
         routes.MapPost(path + "/{id}", async (HttpContext c, string id, Command input, CancellationToken ct) =>
         {
-            var (actor, state) = Current(c);
+            var (actor, state, proof) = Current(c);
             if (!state.Members.TryGetValue(id, out var target)) return Results.NotFound();
             if (target.Admin || actor.Id == id || input.Action is not ("mark" or "unmark" or "reset") ||
-                (input.Action == "mark" ? target.Test : !target.Test)) return Results.StatusCode(403);
+                (input.Action == "mark" ? target.Test : !target.Test))
+            {
+                await directory.Denied(actor.Id, target.Id, "eligibility", ct);
+                return Results.StatusCode(403);
+            }
             if ((input.Action == "reset") != (input.World != null)) return Results.BadRequest();
             StoredBlob? blob = null;
             AdminWorld? world = null;
@@ -102,7 +112,7 @@ public static class AdminRoutes
                 blob = await memory.Store.DownloadAsync(memory.Path, ct);
                 if (blob == null) return Results.Conflict();
             }
-            var plan = new Plan(actor.Id, actor.Version, id, target.Version, input.Action, input.World,
+            var plan = new Plan(actor.Id, actor.Version, proof!.Session, id, target.Version, input.Action, input.World,
                 world?.Version, blob?.Properties.ETag);
             var phrase = input.Action.ToUpperInvariant();
             if (input.Ticket == null)
@@ -110,14 +120,16 @@ public static class AdminRoutes
                 var ticket = protector.Protect(JsonSerializer.Serialize(plan), TimeSpan.FromMinutes(2));
                 return Results.Ok(new { ticket, phrase, progress = Describe(blob) });
             }
-            try
+            Plan? preview;
+            try { preview = JsonSerializer.Deserialize<Plan>(protector.Unprotect(input.Ticket)); }
+            catch (CryptographicException) { preview = null; }
+            if (input.Confirm != phrase || preview != plan)
             {
-                if (input.Confirm != phrase || JsonSerializer.Deserialize<Plan>(protector.Unprotect(input.Ticket)) != plan)
-                    return Results.Conflict(new { message = "Target changed. Review again." });
+                await directory.Denied(actor.Id, target.Id, "confirmation", ct);
+                return Results.Conflict(new { message = "Target or session changed. Review again." });
             }
-            catch (CryptographicException) { return Results.Conflict(); }
             var operation = Guid.NewGuid();
-            if (!await directory.Admit(actor, target, input.Action, input.World, operation, ct)) return Results.Conflict();
+            if (!await directory.Admit(actor, proof, target, input.Action, input.World, operation, ct)) return Results.Conflict();
             if (world == null) return Results.NoContent();
             // Admission consumes the target version before I/O. On ambiguous failure keep
             // the durable started record for reconciliation. Never retry against a new ETag.

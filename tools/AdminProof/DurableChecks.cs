@@ -9,7 +9,7 @@ namespace AdminProof;
 internal static class DurableChecks
 {
     internal static async Task Run(IBlobStore store, Account admin, Account target, Account creator, Account guest,
-        Func<Account?, HttpClient> client, IDataProtectionProvider keys)
+        Func<Account?, HttpClient> client, IDataProtectionProvider keys, Func<string, string> operatorCookie)
     {
         var count = 0;
         void Check(bool ok, string label)
@@ -17,7 +17,7 @@ internal static class DurableChecks
             if (!ok) throw new InvalidOperationException(label);
             Console.WriteLine($"ok {++count} {label}");
         }
-        AdminDirectory Reopen() => new(store, "fixture");
+        AdminDirectory Reopen() => new(store, "dev");
         using var op = client(admin);
         using var player = client(target);
         using var ordinary = client(guest);
@@ -26,7 +26,8 @@ internal static class DurableChecks
         const string path = "/api/admin/users";
         const string forest = "/api/worlds/forest/memory";
         string user = path + "/" + target.Id;
-        var origin = op.BaseAddress!.GetLeftPart(UriPartial.Authority);
+        const string origin = "https://dn2b9xiqserj6.cloudfront.net";
+        Check(op.BaseAddress!.IsLoopback, "only loopback transport");
         op.DefaultRequestHeaders.Add("Origin", origin);
         ordinary.DefaultRequestHeaders.Add("Origin", origin);
         Task<HttpResponseMessage> Act(Command cmd) => op.PostAsJsonAsync(user, cmd);
@@ -40,6 +41,15 @@ internal static class DurableChecks
         Check((int)(await anon.GetAsync("/admin/users/id")).StatusCode == 401 &&
             (int)(await ordinary.GetAsync("/admin/assets/app.js")).StatusCode == 403, "private shell and bundle");
         Check((int)(await ordinary.PostAsJsonAsync(user, new Command("mark"))).StatusCode == 403, "no self escalation");
+        foreach (var scenario in new[] { "foreign", "other-client", "access", "ordinary", "expired", "wrong-sub", "wrong-realm" })
+        {
+            using var probe = client(null);
+            probe.DefaultRequestHeaders.Add("Cookie", "fixture_session=" + operatorCookie(scenario));
+            probe.DefaultRequestHeaders.Add("X-Admin-MFA", "true");
+            var expected = scenario is "foreign" or "other-client" or "access" ? 401 : 403;
+            Check((int)(await probe.GetAsync(path)).StatusCode == expected &&
+                (int)(await probe.GetAsync("/admin/users/any")).StatusCode == expected, "reject " + scenario + " on API and deep link");
+        }
         Check((int)(await Act(new("reset", "forest"))).StatusCode == 403, "unmarked reset denied");
         using var forged = client(admin);
         forged.DefaultRequestHeaders.Add("Origin", "https://foreign.invalid");
@@ -47,21 +57,34 @@ internal static class DurableChecks
         Check(!await Reopen().Provision("owner", "prod", guest.Id, 0, true), "wrong bootstrap realm denied");
         var unverified = Guid.NewGuid().ToString();
         await Reopen().Register(unverified, "unverified@example.invalid", false);
-        Check(!await Reopen().Provision("owner", "fixture", unverified, 0, true), "unverified bootstrap denied");
+        Check(!await Reopen().Provision("owner", "dev", unverified, 0, true), "unverified bootstrap denied");
         var mismatch = false;
-        try { await new AdminDirectory(store, "dev").Read(); } catch (InvalidDataException) { mismatch = true; }
+        try { await new AdminDirectory(store, "fixture").Read(); } catch (InvalidDataException) { mismatch = true; }
         Check(mismatch, "wrong private store rejected");
         var competitor = Guid.NewGuid().ToString();
+        var regular = new Account(Guid.NewGuid().ToString(), "regular@example.invalid");
+        await Reopen().Register(regular.Id, regular.Email, true);
+        using var profile = client(regular);
+        profile.DefaultRequestHeaders.Add("Origin", origin);
+        Check((await profile.PostAsJsonAsync("/api/profile/short-name", new { shortName = "TrailFox" })).IsSuccessStatusCode &&
+            (await Reopen().Read()).Members[regular.Id] is { ShortName: "TrailFox", Admin: false, Test: false } &&
+            (int)(await profile.GetAsync(path)).StatusCode == 403, "ordinary profile needs no step-up and gains no admin rights");
         await Reopen().Register(competitor, "test@example.invalid", true);
         var attempts = await Task.WhenAll(Task.Run(() => Reopen().Choose(guest.Id, "Skyward")),
             Task.Run(() => Reopen().Choose(competitor, "skyWARD")));
         Check(attempts.Count(v => v) == 1 && (await Reopen().Read()).Members.Values.Count(
             x => PlayerNames.Normalize(x.ShortName) == "skyward") == 1, "two independent name writers, one reservation");
         var mark = await Preview("mark");
-        Check(await Reopen().Provision("owner", "fixture", admin.Id, 2, false) &&
+        using var otherSession = client(admin);
+        otherSession.DefaultRequestHeaders.Add("Origin", origin);
+        Check((int)(await otherSession.PostAsJsonAsync(user, mark)).StatusCode == 409, "different operator session cannot confirm");
+        Check(await Reopen().Provision("owner", "dev", admin.Id, 2, false) &&
             (int)(await op.GetAsync(path)).StatusCode == 403, "persisted revocation immediately enforced");
-        Check(await Reopen().Provision("owner", "fixture", admin.Id, 3, true) &&
-            (int)(await Act(mark)).StatusCode == 409, "stale grant cannot commit");
+        Check(await Reopen().Provision("owner", "dev", admin.Id, 3, true) &&
+            (int)(await Act(mark)).StatusCode == 403, "old operator session stays blocked on regrant");
+        op.DefaultRequestHeaders.Remove("Cookie");
+        op.DefaultRequestHeaders.Add("Cookie", "fixture_session=" + operatorCookie("regrant"));
+        Check((int)(await Act(mark)).StatusCode == 409, "fresh step-up cannot revive stale preview");
         var shared = await Preview("mark");
         var race = await Task.WhenAll(Act(shared), Act(shared));
         Check(race.Count(r => r.IsSuccessStatusCode) == 1 && (await Reopen().Read()).Members[target.Id].Test,
@@ -97,11 +120,13 @@ internal static class DurableChecks
         Check((await Act(await Preview("unmark"))).IsSuccessStatusCode && (int)(await Act(outdated)).StatusCode == 403,
             "unmark fences outstanding reset");
         var after = await Reopen().Read();
+        Check(new[] { "step-up", "eligibility", "confirmation" }.All(action =>
+            after.Events.Any(e => e.Action == action && e.Outcome == "denied")), "persist redacted privileged denials");
         Check(!after.Members[target.Id].Test && after.Events.Count(e => e.Action == "reset" && e.Outcome == "ok") == 1
             && !JsonSerializer.Serialize(after.Events).Contains('@'), "audit and unmark persisted without email in audit");
         var operation = after.Events.Single(e => e.Action == "reset").Operation;
         var backup = await store.DownloadAsync($"recovery/{operation:N}", default) ?? throw new InvalidOperationException();
-        var restore = keys.CreateProtector("KS.Admin.Recovery.v1", "fixture", target.Id, "forest", operation.ToString("N"))
+        var restore = keys.CreateProtector("KS.Admin.Recovery.v1", "dev", target.Id, "forest", operation.ToString("N"))
             .ToTimeLimitedDataProtector().Unprotect(backup.Content.ToArray(), out var expiry);
         using var recovered = JsonDocument.Parse(restore);
         Check(recovered.RootElement.GetProperty("place").GetProperty("scene").GetString() == "cave" &&

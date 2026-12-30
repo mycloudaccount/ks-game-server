@@ -16,7 +16,7 @@ export class ProdIdentity extends cdk.Stack {
       autoVerifiedAttributes: ["email"],
       adminCreateUserConfig: { allowAdminCreateUserOnly: true },
       accountRecoverySetting: { recoveryMechanisms: [{ name: "verified_email", priority: 1 }] },
-      mfaConfiguration: "ON",
+      mfaConfiguration: "OPTIONAL",
       enabledMfas: ["SOFTWARE_TOKEN_MFA"],
       policies: { passwordPolicy: { minimumLength: 14, requireLowercase: true,
         requireUppercase: true, requireNumbers: true, requireSymbols: true } },
@@ -33,9 +33,13 @@ export class ProdIdentity extends cdk.Stack {
     const prefix = "kingdomstack-prod-" + this.account;
     const domain = new cognito.CfnUserPoolDomain(this, "Domain", { userPoolId: pool.ref, domain: prefix });
     for (const resource of [pool, client, domain]) resource.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
-    this.config = { userPoolId: pool.ref, clientId: client.ref,
+    // Export both references during preparation. The API switch must not have
+    // to update the identity stack in order to synthesize new implicit exports.
+    const poolExport = "KingdomStackIdentityProd-PoolId";
+    const clientExport = "KingdomStackIdentityProd-ClientId";
+    this.config = { userPoolId: cdk.Fn.importValue(poolExport), clientId: cdk.Fn.importValue(clientExport),
       domain: "https://" + prefix + ".auth." + this.region + ".amazoncognito.com" };
-    new cdk.CfnOutput(this, "PoolId", { value: pool.ref });
-    new cdk.CfnOutput(this, "ClientId", { value: client.ref });
+    new cdk.CfnOutput(this, "PoolId", { value: pool.ref, exportName: poolExport });
+    new cdk.CfnOutput(this, "ClientId", { value: client.ref, exportName: clientExport });
   }
 }

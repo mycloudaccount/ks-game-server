@@ -3,6 +3,9 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as cdk from "aws-cdk-lib";
 import { KingdomStackApiStack } from "../lib/api-stack.js";
+import { ProdIdentity } from "../lib/prod-identity.js";
+import { readFileSync } from "node:fs";
+import { identityMode } from "../lib/identity-mode.js";
 
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -47,8 +50,13 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   stage3Ci: true,
 });
 
+const release = JSON.parse(readFileSync(new URL("../identity93-release.json", import.meta.url), "utf8"));
+const mode = identityMode(release.phase, app.node.tryGetContext("identity93"));
+const identity = mode ? new ProdIdentity(app, { env: shared.env, synthesizer: new cdk.BootstraplessSynthesizer(),
+  tags: { app: "kingdom-stack", env: "prod" } }) : undefined;
 new KingdomStackApiStack(app, "KingdomStackApiProd", {
   ...shared,
+  isolatedIdentity: mode === "isolated" ? identity : undefined,
   stage: "prod",
   bucketName: "kingdom-stack-prod-897154406373",
   // Sign-in only works on this address; the d12ch69blsir6f.cloudfront.net address still serves the site.

@@ -12,6 +12,7 @@ import { CreatorMedia } from "./creator-media.js";
 import { PublishingCatalog } from "./publishing-catalog.js";
 import { CutoverOps } from "./cutover-ops.js";
 import { Stage2Ci } from "./stage2-ci.js";
+import type { ProdIdentity } from "./prod-identity.js";
 
 export interface KingdomStackApiStackProps extends cdk.StackProps {
   /** "dev" or "prod"; used in SSM parameter paths. */
@@ -21,6 +22,7 @@ export interface KingdomStackApiStackProps extends cdk.StackProps {
   /** Output of `dotnet publish -r linux-arm64` for KingdomStackServer.Api. */
   codePath: string;
   cognito: { userPoolId: string; clientId: string; domain: string };
+  isolatedIdentity?: ProdIdentity;
   /**
    * Origin the browser sees (the CloudFront address or custom domain). It can't be read from the
    * distribution inside this stack without a dependency cycle, so set it after the first deploy.
@@ -77,8 +79,13 @@ export class KingdomStackApiStack extends cdk.Stack {
     super(scope, id, props);
 
     const bucket = s3.Bucket.fromBucketName(this, "Data", props.bucketName);
-    const configPath = `/kingdom-stack/${props.stage}/config`;
-    const dataProtectionPath = `/kingdom-stack/${props.stage}/data-protection`;
+    const isolated = props.isolatedIdentity;
+    if (isolated && (props.stage !== "prod" || props.publicOrigin !== "https://kingdomstack.org"))
+      throw Error("Invalid isolated identity target");
+    const identity = isolated?.config ?? props.cognito;
+    const root = `/kingdom-stack/${props.stage}` + (isolated ? "/identity-v2" : "");
+    const configPath = root + "/config";
+    const dataProtectionPath = root + "/data-protection";
     const s3Url = (prefix: string) => `s3://${props.bucketName}/${prefix}`;
     const parameterArn = (pathPattern: string) =>
       this.formatArn({
@@ -97,9 +104,10 @@ export class KingdomStackApiStack extends cdk.Stack {
       KS_SSM_CONFIG_PATH: configPath,
       DataProtection__SsmPath: dataProtectionPath,
       Identity__Mode: "Cognito",
-      Cognito__Authority: `https://cognito-idp.${this.region}.amazonaws.com/${props.cognito.userPoolId}`,
-      Cognito__ClientId: props.cognito.clientId,
-      Cognito__Domain: props.cognito.domain,
+      Cognito__Authority: `https://cognito-idp.${this.region}.amazonaws.com/${identity.userPoolId}`,
+      Cognito__ClientId: identity.clientId,
+      Cognito__Domain: identity.domain,
+      ...(isolated ? { KS_IDENTITY_REALM: "prod-v2" } : {}),
       AzureBlobProxy__StorageBaseUrl: s3Url("game-assets"),
       AzureBlobProxy__UserGamesStorageBaseUrl: s3Url("user-games"),
       AzureBlobProxy__UserPreferencesStorageBaseUrl: s3Url("user-preferences"),

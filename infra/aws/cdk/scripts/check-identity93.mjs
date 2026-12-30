@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 
 function synth(identity93) {
   const out = mkdtempSync(join(tmpdir(), "ks93-"));
@@ -22,7 +23,10 @@ assert.equal(base.identity, null);
 assert.deepEqual(base.dev, prepare.dev);
 assert.deepEqual(base.dev, split.dev);
 assert.deepEqual(base.prod, prepare.prod);
-assert.deepEqual(prepare.identity.Resources, split.identity.Resources);
+assert.deepEqual(prepare.identity, split.identity);
+const standalone = execFileSync(process.execPath, ["--import", "tsx", "bin/prepare93.ts"]);
+assert.deepEqual(JSON.parse(standalone), prepare.identity);
+console.log("Standalone identity template SHA256", createHash("sha256").update(standalone).digest("hex"));
 const resources = Object.values(split.identity.Resources);
 const get = type => resources.find(r => r.Type === "AWS::Cognito::" + type);
 for (const type of ["UserPool", "UserPoolClient", "UserPoolDomain"]) {
@@ -30,6 +34,11 @@ for (const type of ["UserPool", "UserPoolClient", "UserPoolDomain"]) {
   assert.equal(get(type).UpdateReplacePolicy, "Retain");
 }
 assert.equal(get("UserPool").Properties.DeletionProtection, "ACTIVE");
+assert.equal(get("UserPool").Properties.MfaConfiguration, "OPTIONAL");
+assert.equal(get("UserPool").Properties.AdminCreateUserConfig.AllowAdminCreateUserOnly, true);
+assert.equal(resources.length, 3);
+assert.deepEqual(Object.values(split.identity.Outputs).map(o => o.Export.Name).sort(),
+  ["KingdomStackIdentityProd-ClientId", "KingdomStackIdentityProd-PoolId"]);
 const client = get("UserPoolClient").Properties;
 assert.deepEqual(client.CallbackURLs, ["https://kingdomstack.org/api/auth/callback"]);
 assert.deepEqual(client.LogoutURLs, ["https://kingdomstack.org/"]);

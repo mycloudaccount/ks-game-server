@@ -38,7 +38,8 @@ internal sealed class DirectoryFixture : IPlayerNames
     private readonly Dictionary<string, string> reservations = [];
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
     internal static string PathFor(string subject, string world) => $"preferences/users/{subject}/world-memory/{world}.json";
-    public string? ReservedName(string subject) => Accounts.GetValueOrDefault(subject)?.ShortName;
+    public Task<string?> ReservedNameAsync(string subject, CancellationToken ct) =>
+        Task.FromResult(Accounts.GetValueOrDefault(subject)?.ShortName);
     internal bool Active(string id) => Accounts.TryGetValue(id, out var a) && !a.Fenced && !Tombstones.Contains(id);
 
     internal Account Register(string email)

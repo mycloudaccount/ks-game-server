@@ -11,7 +11,8 @@ using System.Security.Claims;
 using System.Diagnostics;
 using System.Text.Json;
 
-if (args is not (["--verify"] or ["--browser", _])) throw new ArgumentException("Use --verify or --browser <admin directory>");
+if (args is not (["--verify"] or ["--durable"] or ["--browser", _])) throw new ArgumentException("Use --verify, --durable or --browser <admin directory>");
+var legacy = args[0] == "--verify";
 var directory = new DirectoryFixture();
 var admin = directory.Register("warden@example.invalid");
 var player = directory.Register("scout@example.invalid");
@@ -37,7 +38,18 @@ builder.Logging.ClearProviders();
 builder.WebHost.ConfigureKestrel(k => k.Listen(System.Net.IPAddress.Loopback, 0));
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<IUserContextProvider, CognitoUserContextProvider>();
-builder.Services.AddSingleton<IPlayerNames>(directory);
+var privateStore = new S3BlobStore(MemoryS3.Create(), "synthetic-private", null);
+var members = new AdminDirectory(privateStore, "fixture");
+if (!legacy)
+{
+    foreach (var a in directory.Accounts.Values)
+    {
+        await members.Register(a.Id, a.Email, a.Verified);
+        if (a.ShortName != null) await members.Choose(a.Id, a.ShortName);
+    }
+    if (!await members.Provision("fixture-owner", "fixture", admin.Id, 1, true)) throw new InvalidOperationException();
+}
+builder.Services.AddSingleton<IPlayerNames>(legacy ? directory : members);
 builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
 builder.Services.AddAuthentication("fixture").AddCookie("fixture", o =>
 {
@@ -48,7 +60,7 @@ builder.Services.AddAuthentication("fixture").AddCookie("fixture", o =>
 });
 await using var app = builder.Build();
 app.UseAuthentication();
-app.Use(async (context, next) =>
+if (legacy) app.Use(async (context, next) =>
 {
     context.Response.Headers.CacheControl = "private, no-store";
     context.Response.Headers.ContentSecurityPolicy = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
@@ -97,20 +109,24 @@ app.MapGet("/api/auth/logout", async (HttpContext context) =>
 });
 app.MapGroup("/api/worlds").MapPlayerMemory((context, owner, world) =>
     (directory.Store, DirectoryFixture.PathFor(owner, world)));
-app.MapGet("/api/admin/users", () => Results.Ok(new
+if (legacy)
 {
-    environment = "DEV · FIXTURE",
-    users = directory.Accounts.Values.Select(DirectoryFixture.Summary)
-}));
-app.MapGet("/api/admin/users/{id}", async (string id) => directory.Accounts.TryGetValue(id, out var a)
-    ? Results.Ok(await directory.Detail(a)) : Results.NotFound());
-app.MapPost("/api/admin/users/{id}", async (HttpContext c, string id, Command cmd) =>
-    directory.Accounts.TryGetValue(id, out var a)
-        ? await directory.Execute((Account)c.Items["actor"]!, a, cmd) : Results.NotFound());
-app.MapPost("/api/profile/short-name", (HttpContext c, NameRequest body) =>
-    directory.Choose((Account)c.Items["actor"]!, body.ShortName));
-app.MapGet("/api/profile", (HttpContext c) => Results.Ok(new { label = PlayerNames.Label(((Account)c.Items["actor"]!).ShortName) }));
-app.MapGet("/admin/{**route}", (string? route) =>
+    app.MapGet("/api/admin/users", () => Results.Ok(new
+    {
+        environment = "DEV · FIXTURE",
+        users = directory.Accounts.Values.Select(DirectoryFixture.Summary)
+    }));
+    app.MapGet("/api/admin/users/{id}", async (string id) => directory.Accounts.TryGetValue(id, out var a)
+        ? Results.Ok(await directory.Detail(a)) : Results.NotFound());
+    app.MapPost("/api/admin/users/{id}", async (HttpContext c, string id, Command cmd) =>
+        directory.Accounts.TryGetValue(id, out var a)
+            ? await directory.Execute((Account)c.Items["actor"]!, a, cmd) : Results.NotFound());
+    app.MapPost("/api/profile/short-name", (HttpContext c, NameRequest body) =>
+        directory.Choose((Account)c.Items["actor"]!, body.ShortName));
+    app.MapGet("/api/profile", (HttpContext c) => Results.Ok(new { label = PlayerNames.Label(((Account)c.Items["actor"]!).ShortName) }));
+    app.MapGet("/admin/{**route}", (string? route) => Results.Content("Fixture admin", "text/plain"));
+}
+else app.MapAdmin(members, new FixtureWorlds(directory), "fixture", route =>
 {
     if (args[0] != "--browser") return Results.Content("Fixture admin", "text/plain");
     var file = route != null && System.Text.RegularExpressions.Regex.IsMatch(route, @"\Aassets/[A-Za-z0-9_-]+\.(js|css|ttf)\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
@@ -141,7 +157,9 @@ HttpClient Client(Account? account)
 }
 try
 {
-    if (args[0] == "--verify") await RecoveryChecks.Run(directory, admin, player, creator, ordinary, Client);
+    if (legacy) await RecoveryChecks.Run(directory, admin, player, creator, ordinary, Client);
+    else if (args[0] == "--durable") await DurableChecks.Run(privateStore, admin, player, creator, ordinary, Client,
+        app.Services.GetRequiredService<IDataProtectionProvider>());
     else
     {
         var start = new ProcessStartInfo("node") { RedirectStandardInput = true, UseShellExecute = false };
@@ -156,3 +174,12 @@ try
 finally { await app.StopAsync(); }
 
 internal sealed record NameRequest(string ShortName);
+
+internal sealed class FixtureWorlds(DirectoryFixture directory) : IAdminWorlds
+{
+    public Task<IReadOnlyList<AdminWorld>> List(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<AdminWorld>>(directory.Worlds.Select(w => new AdminWorld(w.Id, w.Name, w.Owner, "v1")).ToArray());
+
+    public (IBlobStore Store, string Path) Memory(string scope, string world) =>
+        (directory.Store, DirectoryFixture.PathFor(scope, world));
+}

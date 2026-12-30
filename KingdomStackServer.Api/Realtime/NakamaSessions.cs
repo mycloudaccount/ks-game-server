@@ -139,7 +139,7 @@ public static class NakamaSessionEndpoints
             }
 
             var names = context.RequestServices.GetService<IPlayerNames>();
-            var displayName = PlayerNames.Label(names?.ReservedName(sub));
+            var displayName = PlayerNames.Label(names == null ? null : await names.ReservedNameAsync(sub, cancellationToken));
             var session = await issuer.IssueAsync(sub, displayName, cancellationToken);
             context.Response.Headers.CacheControl = "no-store";
             return session is null

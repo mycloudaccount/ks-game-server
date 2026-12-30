@@ -1,0 +1,159 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using KingdomStack.World;
+using KingdomStackServer.Api.Chunks;
+using KingdomStackServer.Api.Publishing;
+using KingdomStackServer.Api.Storage;
+using Microsoft.AspNetCore.DataProtection;
+
+namespace KingdomStackServer.Api.Admin;
+
+public sealed record AdminWorld(string Id, string Name, string? Owner, string Version);
+public interface IAdminWorlds
+{
+    Task<IReadOnlyList<AdminWorld>> List(CancellationToken ct);
+    (IBlobStore Store, string Path) Memory(string scope, string world);
+}
+public sealed class PublishedAdminWorlds(WorldRegistry registry, AzureBlobProxyService storage) : IAdminWorlds
+{
+    public async Task<IReadOnlyList<AdminWorld>> List(CancellationToken ct) =>
+        (await registry.ListAsync(ct)).Select(w => new AdminWorld(w.WorldId, w.Name, w.OwnerKey, w.Version))
+            .Concat(Worlds.All.Select(w => new AdminWorld(w.Id, w.Name, null, w.VersionHash))).ToArray();
+    public (IBlobStore Store, string Path) Memory(string scope, string world) => storage.PlayerMemoryBlob(scope, world);
+}
+
+// Explicit opt-in composition only. No product startup switch or public bootstrap.
+public static class AdminRoutes
+{
+    public sealed record Command(string Action, string? World, string? Ticket, string? Confirm);
+    public sealed record NameRequest(string ShortName);
+    private sealed record Plan(string Actor, long Grant, string Target, long Version, string Action,
+        string? World, string? Publication, string? ETag);
+    private sealed record Access(Member Actor, DirectoryState Directory);
+    private static Access Current(HttpContext c) => (Access)c.Items[typeof(Access)]!;
+
+    public static void MapAdmin(this WebApplication app, AdminDirectory directory, IAdminWorlds worlds,
+        string origin, Func<string?, IResult> asset)
+    {
+        if (directory.Realm == "dev" && origin != "https://dn2b9xiqserj6.cloudfront.net")
+            throw new InvalidOperationException("Unexpected Admin origin.");
+        var protector = app.Services.GetRequiredService<IDataProtectionProvider>()
+            .CreateProtector("KS.Admin.v1", directory.Realm).ToTimeLimitedDataProtector();
+
+        async ValueTask<object?> Authorize(EndpointFilterInvocationContext call, EndpointFilterDelegate next, bool admin)
+        {
+            var c = call.HttpContext;
+            c.Response.Headers.CacheControl = "private, no-store";
+            c.Response.Headers.ContentSecurityPolicy = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
+            c.Response.Headers.XContentTypeOptions = "nosniff";
+            if (c.User.Identity?.IsAuthenticated != true || c.User.FindFirst("sub")?.Value is not string id)
+                return Results.Unauthorized();
+            if (directory.Realm == "dev" && (c.User.FindFirst("iss")?.Value != "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_1mHZH5Kn6"
+                || c.User.FindFirst("aud")?.Value != "4v0ndv46h41s4gojcbfou39njl")) return Results.Unauthorized();
+            var expectedOrigin = directory.Realm == "fixture" ? "http://" + c.Request.Host : origin;
+            if (!HttpMethods.IsGet(c.Request.Method) && (!c.Request.HasJsonContentType()
+                || c.Request.Headers["X-KS-Action"] != "1" || c.Request.Headers.Origin != expectedOrigin))
+                return Results.StatusCode(403);
+            var snapshot = await directory.Read(c.RequestAborted);
+            if (!snapshot.Members.TryGetValue(id, out var actor) || (admin && !actor.Admin))
+                return Results.StatusCode(403);
+            c.Items[typeof(Access)] = new Access(actor, snapshot);
+            return await next(call);
+        }
+
+        var routes = app.MapGroup("").AddEndpointFilter((call, next) => Authorize(call, next, true));
+        routes.MapGet("/admin/{**route}", (string? route) => asset(route));
+        const string path = "/api/admin/users";
+        routes.MapGet(path, (HttpContext c) => Results.Ok(new {
+            environment = directory.Realm == "dev" ? "DEV" : "DEV · FIXTURE",
+            users = Current(c).Directory.Members.Values
+        }));
+        routes.MapGet(path + "/{id}", async (HttpContext c, string id, CancellationToken ct) =>
+        {
+            if (!Current(c).Directory.Members.TryGetValue(id, out var user)) return Results.NotFound();
+            var scope = ScopeKeys.Normalize(user.Id)!;
+            var rows = new List<object>();
+            foreach (var w in await worlds.List(ct))
+            {
+                if (!SceneIds.IsValid(w.Id)) return Results.StatusCode(503);
+                var (store, key) = worlds.Memory(scope, w.Id);
+                var blob = await store.DownloadAsync(key, ct);
+                if (w.Owner == scope || blob != null) rows.Add(new { w.Id, w.Name, owned = w.Owner == scope,
+                    played = blob != null, progress = Describe(blob) });
+            }
+            return Results.Ok(new { user, worlds = rows, deleteBlock = "Shared identity pool. Account removal is disabled." });
+        });
+        routes.MapPost(path + "/{id}", async (HttpContext c, string id, Command input, CancellationToken ct) =>
+        {
+            var (actor, state) = Current(c);
+            if (!state.Members.TryGetValue(id, out var target)) return Results.NotFound();
+            if (target.Admin || actor.Id == id || input.Action is not ("mark" or "unmark" or "reset") ||
+                (input.Action == "mark" ? target.Test : !target.Test)) return Results.StatusCode(403);
+            if ((input.Action == "reset") != (input.World != null)) return Results.BadRequest();
+            StoredBlob? blob = null;
+            AdminWorld? world = null;
+            (IBlobStore Store, string Path) memory = default;
+            if (input.World != null)
+            {
+                if (!SceneIds.IsValid(input.World)) return Results.BadRequest();
+                world = (await worlds.List(ct)).SingleOrDefault(w => w.Id == input.World);
+                if (world == null) return Results.NotFound();
+                memory = worlds.Memory(ScopeKeys.Normalize(id)!, world.Id);
+                blob = await memory.Store.DownloadAsync(memory.Path, ct);
+                if (blob == null) return Results.Conflict();
+            }
+            var plan = new Plan(actor.Id, actor.Version, id, target.Version, input.Action, input.World,
+                world?.Version, blob?.Properties.ETag);
+            var phrase = input.Action.ToUpperInvariant();
+            if (input.Ticket == null)
+            {
+                var ticket = protector.Protect(JsonSerializer.Serialize(plan), TimeSpan.FromMinutes(2));
+                return Results.Ok(new { ticket, phrase, progress = Describe(blob) });
+            }
+            try
+            {
+                if (input.Confirm != phrase || JsonSerializer.Deserialize<Plan>(protector.Unprotect(input.Ticket)) != plan)
+                    return Results.Conflict(new { message = "Target changed. Review again." });
+            }
+            catch (CryptographicException) { return Results.Conflict(); }
+            var operation = Guid.NewGuid();
+            if (!await directory.Admit(actor, target, input.Action, input.World, operation, ct)) return Results.Conflict();
+            if (world == null) return Results.NoContent();
+            // Admission consumes the target version before I/O. On ambiguous failure keep
+            // the durable started record for reconciliation. Never retry against a new ETag.
+            try
+            {
+                var copy = app.Services.GetRequiredService<IDataProtectionProvider>()
+                    .CreateProtector("KS.Admin.Recovery.v1", directory.Realm, id, world.Id, operation.ToString("N"))
+                    .ToTimeLimitedDataProtector().Protect(blob!.Content.ToArray(), TimeSpan.FromHours(24));
+                await directory.Backup(operation, copy, CancellationToken.None);
+                await PlayerMemoryEndpoints.ResetProgressAsync(memory.Store!, memory.Path!, plan.ETag!, CancellationToken.None);
+            }
+            catch (BlobConditionFailedException)
+            {
+                await directory.Finish(operation, "conflict", CancellationToken.None);
+                return Results.Conflict(new { message = "Progress changed. Review again." });
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                return Results.Json(new { message = "Reset outcome uncertain. Operator reconciliation required." }, statusCode: 503);
+            }
+            if (!await directory.Finish(operation, "ok", CancellationToken.None)) return Results.StatusCode(503);
+            return Results.NoContent();
+        });
+        app.MapPost("/api/profile/short-name", async (HttpContext c, NameRequest request, CancellationToken ct) =>
+        {
+            if (PlayerNames.Normalize(request.ShortName) == null) return Results.BadRequest();
+            return await directory.Choose(Current(c).Actor.Id, request.ShortName, ct) ? Results.NoContent() : Results.Conflict();
+        }).AddEndpointFilter((call, next) => Authorize(call, next, false));
+    }
+
+    private static object? Describe(StoredBlob? blob)
+    {
+        if (blob == null) return null;
+        using var doc = JsonDocument.Parse(blob.Content.ToMemory());
+        var m = WorldMemory.Read(doc.RootElement) ?? throw new InvalidDataException();
+        return new { scene = m.Place?.Scene ?? "Start", facts = m.Facts.Count, checkpoints = m.Checkpoints?.Count ?? 0,
+            seen = m.StoryScreens?.Seen.Count ?? 0, journalEntries = m.Journal?.Entries.Count ?? 0 };
+    }
+}

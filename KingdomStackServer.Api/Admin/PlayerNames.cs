@@ -5,7 +5,7 @@ namespace KingdomStackServer.Api.Admin;
 // Only a product reservation may supply a public label. Never derive one from identity claims.
 public interface IPlayerNames
 {
-    string? ReservedName(string subject);
+    Task<string?> ReservedNameAsync(string subject, CancellationToken ct);
 }
 
 public static partial class PlayerNames

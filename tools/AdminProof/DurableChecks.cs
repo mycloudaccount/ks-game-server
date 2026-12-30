@@ -1,0 +1,110 @@
+using KingdomStackServer.Api.Admin;
+using KingdomStackServer.Api.Storage;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.DataProtection;
+
+namespace AdminProof;
+
+internal static class DurableChecks
+{
+    internal static async Task Run(IBlobStore store, Account admin, Account target, Account creator, Account guest,
+        Func<Account?, HttpClient> client, IDataProtectionProvider keys)
+    {
+        var count = 0;
+        void Check(bool ok, string label)
+        {
+            if (!ok) throw new InvalidOperationException(label);
+            Console.WriteLine($"ok {++count} {label}");
+        }
+        AdminDirectory Reopen() => new(store, "fixture");
+        using var op = client(admin);
+        using var player = client(target);
+        using var ordinary = client(guest);
+        using var owner = client(creator);
+        using var anon = client(null);
+        const string path = "/api/admin/users";
+        const string forest = "/api/worlds/forest/memory";
+        string user = path + "/" + target.Id;
+        var origin = op.BaseAddress!.GetLeftPart(UriPartial.Authority);
+        op.DefaultRequestHeaders.Add("Origin", origin);
+        ordinary.DefaultRequestHeaders.Add("Origin", origin);
+        Task<HttpResponseMessage> Act(Command cmd) => op.PostAsJsonAsync(user, cmd);
+        async Task<Command> Preview(string action, string? world = null)
+        {
+            var response = await Act(new(action, world));
+            response.EnsureSuccessStatusCode();
+            var data = await response.Content.ReadFromJsonAsync<JsonElement>();
+            return new(action, world, data.GetProperty("ticket").GetString(), data.GetProperty("phrase").GetString());
+        }
+        Check((int)(await anon.GetAsync("/admin/users/id")).StatusCode == 401 &&
+            (int)(await ordinary.GetAsync("/admin/assets/app.js")).StatusCode == 403, "private shell and bundle");
+        Check((int)(await ordinary.PostAsJsonAsync(user, new Command("mark"))).StatusCode == 403, "no self escalation");
+        Check((int)(await Act(new("reset", "forest"))).StatusCode == 403, "unmarked reset denied");
+        using var forged = client(admin);
+        forged.DefaultRequestHeaders.Add("Origin", "https://foreign.invalid");
+        Check((int)(await forged.PostAsJsonAsync(user, new Command("mark"))).StatusCode == 403, "cross-origin denied");
+        Check(!await Reopen().Provision("owner", "prod", guest.Id, 0, true), "wrong bootstrap realm denied");
+        var unverified = Guid.NewGuid().ToString();
+        await Reopen().Register(unverified, "unverified@example.invalid", false);
+        Check(!await Reopen().Provision("owner", "fixture", unverified, 0, true), "unverified bootstrap denied");
+        var mismatch = false;
+        try { await new AdminDirectory(store, "dev").Read(); } catch (InvalidDataException) { mismatch = true; }
+        Check(mismatch, "wrong private store rejected");
+        var competitor = Guid.NewGuid().ToString();
+        await Reopen().Register(competitor, "test@example.invalid", true);
+        var attempts = await Task.WhenAll(Task.Run(() => Reopen().Choose(guest.Id, "Skyward")),
+            Task.Run(() => Reopen().Choose(competitor, "skyWARD")));
+        Check(attempts.Count(v => v) == 1 && (await Reopen().Read()).Members.Values.Count(
+            x => PlayerNames.Normalize(x.ShortName) == "skyward") == 1, "two independent name writers, one reservation");
+        var mark = await Preview("mark");
+        Check(await Reopen().Provision("owner", "fixture", admin.Id, 2, false) &&
+            (int)(await op.GetAsync(path)).StatusCode == 403, "persisted revocation immediately enforced");
+        Check(await Reopen().Provision("owner", "fixture", admin.Id, 3, true) &&
+            (int)(await Act(mark)).StatusCode == 409, "stale grant cannot commit");
+        var shared = await Preview("mark");
+        var race = await Task.WhenAll(Act(shared), Act(shared));
+        Check(race.Count(r => r.IsSuccessStatusCode) == 1 && (await Reopen().Read()).Members[target.Id].Test,
+            "mark committed once and survives reopening");
+        Check((int)(await Act(new("delete"))).StatusCode == 403, "deletion unavailable even when marked");
+        var oldPreview = await Preview("reset", "forest");
+        var original = await player.GetStringAsync(forest);
+        using var update = new StringContent(original, System.Text.Encoding.UTF8, "application/json");
+        Check((await player.PutAsync(forest, update)).IsSuccessStatusCode &&
+            (int)(await Act(oldPreview)).StatusCode == 409, "intervening save invalidates reset preview");
+        var prior = await player.GetAsync(forest);
+        var ridge = await player.GetStringAsync("/api/worlds/ridge/memory");
+        var control = await owner.GetStringAsync(forest);
+        var reset = await Preview("reset", "forest");
+        Check((int)(await Act(reset with { Confirm = "DELETE" })).StatusCode == 409 &&
+            (int)(await Act(reset with { Ticket = "not-a-ticket" })).StatusCode == 409, "wrong confirmation and invalid ticket rejected");
+        Check((int)(await Act(reset with { World = "ridge" })).StatusCode == 409, "world substitution denied");
+        Check((await Act(reset)).IsSuccessStatusCode && (int)(await Act(reset)).StatusCode == 409, "reset and replay rejection");
+        var state = await player.GetFromJsonAsync<KingdomStack.World.WorldMemoryDocument>(forest);
+        Check(state is { Place: null, Facts.Count: 0, StoryScreens: null, Checkpoints: null, Journal: null },
+            "world-memory cleared for fresh start");
+        var stale = new HttpRequestMessage(HttpMethod.Put, "/api/worlds/forest/bound-memory");
+        foreach (var field in new[] { "Revision", "Progress", "Position", "Binding" })
+            stale.Headers.Add("X-Memory-" + field, prior.Headers.GetValues("X-Memory-" + field));
+        stale.Headers.Add("X-Memory-Write", Guid.NewGuid().ToString());
+        stale.Headers.Add("X-Memory-Mode", "progress");
+        stale.Content = JsonContent.Create(new { facts = new[] { "old" }, talked = new { } });
+        Check((int)(await player.SendAsync(stale)).StatusCode == 412 &&
+            (int)(await player.PutAsJsonAsync(forest, new { })).StatusCode == 412, "stale bound and legacy writes fenced");
+        Check(ridge == await player.GetStringAsync("/api/worlds/ridge/memory") && control == await owner.GetStringAsync(forest),
+            "other world and player unchanged");
+        var outdated = await Preview("reset", "forest");
+        Check((await Act(await Preview("unmark"))).IsSuccessStatusCode && (int)(await Act(outdated)).StatusCode == 403,
+            "unmark fences outstanding reset");
+        var after = await Reopen().Read();
+        Check(!after.Members[target.Id].Test && after.Events.Count(e => e.Action == "reset" && e.Outcome == "ok") == 1
+            && !JsonSerializer.Serialize(after.Events).Contains('@'), "audit and unmark persisted without email in audit");
+        var operation = after.Events.Single(e => e.Action == "reset").Operation;
+        var backup = await store.DownloadAsync($"recovery/{operation:N}", default) ?? throw new InvalidOperationException();
+        var restore = keys.CreateProtector("KS.Admin.Recovery.v1", "fixture", target.Id, "forest", operation.ToString("N"))
+            .ToTimeLimitedDataProtector().Unprotect(backup.Content.ToArray(), out var expiry);
+        using var recovered = JsonDocument.Parse(restore);
+        Check(recovered.RootElement.GetProperty("place").GetProperty("scene").GetString() == "cave" &&
+            expiry > DateTimeOffset.UtcNow && expiry <= DateTimeOffset.UtcNow.AddHours(24), "protected pre-reset recovery copy");
+    }
+}

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../KingdomStackServer.Api/KingdomStackServer.Api.csproj" />
+    <Compile Include="../StartupProof/MemoryS3.cs" Link="MemoryS3.cs" />
+  </ItemGroup>
+</Project>

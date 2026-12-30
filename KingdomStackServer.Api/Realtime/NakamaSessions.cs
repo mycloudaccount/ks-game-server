@@ -2,6 +2,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using KingdomStackServer.Api.Storage;
+using KingdomStackServer.Api.Admin;
 using Microsoft.Extensions.Options;
 
 namespace KingdomStackServer.Api.Realtime;
@@ -137,8 +138,8 @@ public static class NakamaSessionEndpoints
                 return Results.Unauthorized();
             }
 
-            var displayName = user.DisplayName
-                ?? (user.Email is { } email && email.Contains('@') ? email[..email.IndexOf('@')] : null);
+            var names = context.RequestServices.GetService<IPlayerNames>();
+            var displayName = PlayerNames.Label(names?.ReservedName(sub));
             var session = await issuer.IssueAsync(sub, displayName, cancellationToken);
             context.Response.Headers.CacheControl = "no-store";
             return session is null

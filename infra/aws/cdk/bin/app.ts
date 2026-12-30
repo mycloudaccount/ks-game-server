@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as cdk from "aws-cdk-lib";
 import { KingdomStackApiStack } from "../lib/api-stack.js";
+import { ProdIdentity } from "../lib/prod-identity.js";
 
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -47,8 +48,13 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   stage3Ci: true,
 });
 
+// Review only. Neither the default app nor the deployment workflow opts in.
+const mode = app.node.tryGetContext("identity93");
+if (mode !== undefined && mode !== "prepare" && mode !== "isolated") throw Error("Invalid identity93 mode");
+const identity = mode ? new ProdIdentity(app, { env: shared.env, tags: { app: "kingdom-stack", env: "prod" } }) : undefined;
 new KingdomStackApiStack(app, "KingdomStackApiProd", {
   ...shared,
+  isolatedIdentity: mode === "isolated" ? identity : undefined,
   stage: "prod",
   bucketName: "kingdom-stack-prod-897154406373",
   // Sign-in only works on this address; the d12ch69blsir6f.cloudfront.net address still serves the site.

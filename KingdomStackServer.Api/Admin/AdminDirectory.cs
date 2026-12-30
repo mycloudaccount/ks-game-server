@@ -10,7 +10,13 @@ public sealed record Member(string Id, string Email, bool Verified, string? Shor
 public sealed record DirectoryEvent(DateTimeOffset At, string Actor, string Target, string Action,
     string? World, string Outcome, Guid Operation);
 public sealed record DirectoryState(string Realm, Guid Revision, Dictionary<string, Member> Members,
-    List<DirectoryEvent> Events);
+    List<DirectoryEvent> Events, Dictionary<string, Guid[]>? Sessions = null)
+{
+    // #195 pilot: a privileged proof only counts while its session is listed here. Sign-out, revoke and regrant
+    // remove it, so a copied cookie stops working for Admin even though the ticket itself is still valid.
+    public bool SessionActive(string subject, Guid session) =>
+        session != Guid.Empty && Sessions?.GetValueOrDefault(subject)?.Contains(session) == true;
+}
 
 public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerNames
 {
@@ -20,11 +26,11 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
     private async Task<(DirectoryState State, string? ETag)> Load(CancellationToken ct)
     {
         var blob = await store.DownloadAsync(Key, ct);
-        if (blob == null) return (new(Realm, Guid.Empty, [], []), null);
+        if (blob == null) return (new(Realm, Guid.Empty, [], [], []), null);
         var state = blob.Content.ToObjectFromJson<DirectoryState>() ?? throw new InvalidDataException();
         if (state.Realm != Realm || state.Revision == Guid.Empty || string.IsNullOrWhiteSpace(blob.Properties.ETag))
             throw new InvalidDataException("Directory binding mismatch.");
-        return (state, blob.Properties.ETag);
+        return (state.Sessions == null ? state with { Sessions = [] } : state, blob.Properties.ETag);
     }
 
     public async Task<DirectoryState> Read(CancellationToken ct = default) => (await Load(ct)).State;
@@ -69,6 +75,7 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
             !s.Members.TryGetValue(subject, out var m) || m.Version != expectedVersion ||
             m.Admin == grant || (grant && (!m.Verified || m.Test))) return null;
         s.Members[subject] = m with { Admin = grant, Version = m.Version + 1 };
+        s.Sessions?.Remove(subject);
         return new(DateTimeOffset.UtcNow, ownerId, subject, grant ? "grant" : "revoke", null, "ok", Guid.NewGuid());
     }, ct);
 
@@ -96,6 +103,26 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
         s.Members[target.Id] = target with { Test = action != "unmark", Version = target.Version + 1 };
         return new(DateTimeOffset.UtcNow, actor.Id, target.Id, action, world,
             action == "reset" ? "started" : "ok", operation);
+    }, ct);
+
+    // Called only by the trusted server-side step-up verifier, after it has verified the operator's second factor
+    // for this exact login. At most eight concurrent sessions per operator; the oldest is dropped.
+    public Task<bool> StartSession(AdminSession proof, CancellationToken ct = default) => Update(s =>
+    {
+        if (!s.Members.TryGetValue(proof.Subject, out var m) || !m.Admin || !m.Verified || !proof.ValidFor(Realm, m))
+            return null;
+        var current = s.Sessions!.GetValueOrDefault(proof.Subject) ?? [];
+        if (current.Contains(proof.Session)) return null;
+        s.Sessions![proof.Subject] = [.. current.TakeLast(7), proof.Session];
+        return new(DateTimeOffset.UtcNow, proof.Subject, proof.Subject, "session-start", null, "ok", proof.Session);
+    }, ct);
+
+    public Task<bool> EndSession(string subject, Guid session, CancellationToken ct = default) => Update(s =>
+    {
+        var current = s.Sessions?.GetValueOrDefault(subject);
+        if (current == null || !current.Contains(session)) return null;
+        s.Sessions![subject] = current.Where(x => x != session).ToArray();
+        return new(DateTimeOffset.UtcNow, subject, subject, "session-end", null, "ok", session);
     }, ct);
 
     internal async Task Backup(Guid operation, byte[] protectedMemory, CancellationToken ct)

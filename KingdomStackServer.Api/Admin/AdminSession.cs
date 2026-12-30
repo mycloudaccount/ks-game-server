@@ -21,6 +21,14 @@ public sealed record AdminSession(string Realm, string Subject, long Grant, Guid
         return proof != null && proof.ValidFor(realm, actor) ? proof : null;
     }
 
+    // Sign-out only: which operator session the ticket names, so it can be ended. Never authorizes anything.
+    internal static AdminSession? Peek(AuthenticationProperties? properties)
+    {
+        if (properties == null || !properties.Items.TryGetValue(Property, out var value) || value == null) return null;
+        try { return JsonSerializer.Deserialize<AdminSession>(value); }
+        catch (JsonException) { return null; }
+    }
+
     internal bool ValidFor(string realm, Member actor)
     {
         var now = DateTimeOffset.UtcNow;

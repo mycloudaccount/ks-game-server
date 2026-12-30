@@ -85,6 +85,7 @@ public static class CognitoAuthentication
                     context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                     return Task.CompletedTask;
                 };
+                cookie.Events.OnSigningOut = KingdomStackServer.Api.Admin.AdminSignOut.Handle;
                 cookie.Events.OnRedirectToAccessDenied = context =>
                 {
                     context.Response.StatusCode = StatusCodes.Status403Forbidden;

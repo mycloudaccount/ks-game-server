@@ -63,6 +63,13 @@ export interface KingdomStackApiStackProps extends cdk.StackProps {
   stage2Ci?: boolean;
   /** #155 stage 3 (#153 8166494004, proposed; dev only): the cutover workflow's role, the operator's exact policy. */
   stage3Ci?: boolean;
+  /**
+   * #195 KS Admin dev pilot (prepared offline; no stage sets it in bin/app.ts). When set (dev only), the stack adds the
+   * private Admin bucket (directory/, recovery/ expiring after 1 day, admin-ui/ for the reviewed bundle), the API's
+   * least-privilege grants, and the /admin and /admin/* behaviors to the API. AdminPilot__Enabled stays "false"
+   * until a reviewed activation; the API then also refuses to start without a step-up verifier.
+   */
+  adminPilot?: boolean;
 }
 
 /**
@@ -207,6 +214,34 @@ function handler(event) {
       customHeaders: { "X-Ks-Origin-Verify": originSecret },
     });
 
+    // #195: the KS Admin pilot's private store. Never public, never under a signed-URL route, never Studio's bucket.
+    if (props.adminPilot && props.stage !== "dev") throw new Error("adminPilot is dev only");
+    const adminBucket = props.adminPilot
+      ? new s3.Bucket(this, "AdminPilot", {
+          blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+          encryption: s3.BucketEncryption.S3_MANAGED,
+          enforceSSL: true,
+          objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
+          removalPolicy: cdk.RemovalPolicy.RETAIN,
+          lifecycleRules: [{ id: "recovery-copies-expire", prefix: "recovery/", expiration: cdk.Duration.days(1) }],
+        })
+      : undefined;
+    if (adminBucket) {
+      adminBucket.grantReadWrite(fn, "directory/*");
+      adminBucket.grantPut(fn, "recovery/*");
+      adminBucket.grantRead(fn, "admin-ui/*");
+      fn.addEnvironment("AdminPilot__Enabled", "false");
+      fn.addEnvironment("AdminPilot__Mode", "read-only");
+      fn.addEnvironment("AdminPilot__Bucket", adminBucket.bucketName);
+    }
+    const adminBehavior: cloudfront.BehaviorOptions = {
+      origin: apiOrigin,
+      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+      allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+      cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+      originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+    };
+
     const creatorMedia = props.creatorMedia
       ? new CreatorMedia(this, "CreatorMedia", { stage: props.stage, api: fn, ...props.creatorMedia })
       : undefined;
@@ -299,6 +334,7 @@ function handler(event) {
               },
             }
           : {}),
+        ...(adminBucket ? { "/admin": adminBehavior, "/admin/*": adminBehavior } : {}),
         "/api/*": {
           origin: apiOrigin,
           viewerProtocolPolicy:

@@ -83,6 +83,8 @@ builder.AddWorlds();
 KingdomStackServer.Api.Publishing.CuratedComposition.AddCuratedMedia(builder);
 KingdomStackServer.Api.Publishing.CatalogComposition.AddPublishingCatalog(builder);
 KingdomStackServer.Api.Publishing.Creator.CreatorComposition.AddCreatorLibrary(builder);
+// #195 KS Admin dev pilot: off unless AdminPilot:Enabled, and then only in dev, read-only, with a step-up verifier.
+KingdomStackServer.Api.Admin.AdminComposition.AddAdminPilot(builder);
 builder.Services.AddControllers(options =>
 {
     options.Filters.Add<AssetFileResultFilter>();
@@ -157,6 +159,7 @@ var worldPublishing = app.MapWorldEndpoints();
 // Routes a composition adds on purpose (#155 creator image library, local test hosts only). Production registers none.
 foreach (var optional in app.Services.GetServices<KingdomStackServer.Api.Publishing.IOptionalEndpoints>())
     optional.Map(app).RequireAuthorization();
+KingdomStackServer.Api.Admin.AdminComposition.MapAdminPilot(app);
 if (useCognito)
 {
     // Every data and asset route requires a signed-in user; only /api/auth/* and "/" are open.

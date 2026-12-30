@@ -1,0 +1,128 @@
+using KingdomStackServer.Api.Admin;
+using Amazon.S3;
+using System.Net.Http.Json;
+
+namespace AdminProof;
+
+// #195 dev pilot (Specter): the product composition is off by default and refuses every unsafe configuration; the
+// pilot host is read-only; a privileged proof only counts while its server-side session is listed, and sign-out ends
+// it, so a copied cookie stops opening Admin. Loopback, synthetic identities and fake storage only.
+internal static class PilotChecks
+{
+    private static readonly Dictionary<string, string?> Valid = new()
+    {
+        ["Identity:Mode"] = "Cognito",
+        ["Nakama:Stage"] = "dev",
+        ["Cognito:Authority"] = AdminComposition.DevAuthority,
+        ["Cognito:ClientId"] = AdminComposition.DevClientId,
+        ["Cognito:PublicOrigin"] = AdminComposition.DevOrigin,
+        ["AzureBlobProxy:UserGamesStorageBaseUrl"] = "s3://synthetic-player-data",
+        ["AdminPilot:Enabled"] = "true",
+        ["AdminPilot:Mode"] = "read-only",
+        ["AdminPilot:Bucket"] = "synthetic-admin-private",
+    };
+
+    private static WebApplicationBuilder Builder(Dictionary<string, string?> settings)
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
+        builder.Configuration.Sources.Clear();
+        builder.Configuration.AddInMemoryCollection(settings);
+        builder.Logging.ClearProviders();
+        return builder;
+    }
+
+    private static string? Refusal(Dictionary<string, string?> settings, bool map = false)
+    {
+        try
+        {
+            var builder = Builder(settings);
+            builder.AddAdminPilot();
+            if (map)
+            {
+                builder.Services.AddSingleton<IAmazonS3>(MemoryS3.Create());
+                var app = builder.Build();
+                app.MapAdminPilot();
+            }
+            return null;
+        }
+        catch (InvalidOperationException e) { return e.Message; }
+    }
+
+    internal static async Task Run(Account admin, Account target, Account guest, Func<Account?, HttpClient> client,
+        AdminDirectory members, Func<string, string> operatorCookie)
+    {
+        var count = 0;
+        void Check(bool ok, string label)
+        {
+            if (!ok) throw new InvalidOperationException(label);
+            Console.WriteLine($"ok {++count} {label}");
+        }
+        Dictionary<string, string?> With(string key, string? value) => new(Valid) { [key] = value };
+
+        // 1. The product composition.
+        var off = Builder(new(Valid) { ["AdminPilot:Enabled"] = null });
+        var before = off.Services.Count;
+        off.AddAdminPilot();
+        Check(off.Services.Count == before, "off by default: registers nothing (no routes, services, storage or name change)");
+        foreach (var (key, value, label) in new[]
+        {
+            ("Nakama:Stage", "prod", "outside the dev stage"),
+            ("Nakama:Stage", null, "with no stage"),
+            ("Cognito:Authority", "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_prodPool", "with another issuer"),
+            ("Cognito:ClientId", "prod-client", "with another app client"),
+            ("Cognito:PublicOrigin", "https://kingdomstack.org", "with another public origin"),
+            ("Identity:Mode", "Configured", "without Cognito identity"),
+            ("AdminPilot:Mode", "reset", "in any mode but read-only"),
+            ("AdminPilot:Mode", null, "with no mode"),
+            ("AdminPilot:Bucket", null, "without a private bucket"),
+            ("AzureBlobProxy:UserGamesStorageBaseUrl", "s3://synthetic-admin-private", "when the private bucket is also a player-data bucket"),
+        })
+            Check(Refusal(With(key, value)) is { } message && message.Contains("Refusing to start"), "enabled, refuses to start " + label);
+        Check(Refusal(Valid) == null && Refusal(Valid, map: true) is { } noVerifier && noVerifier.Contains("step-up verifier"),
+            "a valid dev configuration still refuses to start without an operator step-up verifier");
+
+        // 2. The read-only pilot host (the reviewed routes, dev pins, fake private store).
+        const string origin = AdminComposition.DevOrigin;
+        const string path = "/api/admin/users";
+        using var op = client(admin);
+        op.DefaultRequestHeaders.Add("Origin", origin);
+        using var ordinary = client(guest);
+        ordinary.DefaultRequestHeaders.Add("Origin", origin);
+        using var anon = client(null);
+        Check((await op.GetAsync(path)).IsSuccessStatusCode && (await op.GetAsync(path + "/" + target.Id)).IsSuccessStatusCode &&
+            (await op.GetAsync("/admin/")).IsSuccessStatusCode, "read-only: the operator can open Admin, the list and a user's worlds");
+        var mark = await op.PostAsJsonAsync(path + "/" + target.Id, new Command("mark"));
+        var reset = await op.PostAsJsonAsync(path + "/" + target.Id, new Command("reset", "forest"));
+        var name = await op.PostAsJsonAsync("/api/profile/short-name", new { shortName = "Lamplight" });
+        Check((int)mark.StatusCode == 403 && (int)reset.StatusCode == 403 && (int)name.StatusCode == 403 &&
+            (await mark.Content.ReadAsStringAsync()).Contains("read-only") && !(await members.Read()).Members[target.Id].Test,
+            "read-only: mark, reset and name changes are refused and nothing changes");
+        Check((int)(await ordinary.GetAsync(path)).StatusCode == 403 && (int)(await ordinary.GetAsync("/admin/")).StatusCode == 403 &&
+            (int)(await anon.GetAsync(path)).StatusCode == 401, "ordinary players are denied (403) and anonymous requests need sign-in (401)");
+
+        // 3. Server-side operator sessions.
+        using var unlisted = client(null);
+        unlisted.DefaultRequestHeaders.Add("Cookie", "fixture_session=" + operatorCookie("unregistered"));
+        Check((int)(await unlisted.GetAsync(path)).StatusCode == 403,
+            "a correctly stamped proof without a server-side session is refused (no stamping endpoint can mint access)");
+        var cookie = operatorCookie("normal");
+        using var original = client(null);
+        using var copy = client(null);
+        original.DefaultRequestHeaders.Add("Cookie", "fixture_session=" + cookie);
+        copy.DefaultRequestHeaders.Add("Cookie", "fixture_session=" + cookie);
+        Check((await copy.GetAsync(path)).IsSuccessStatusCode, "a copied operator cookie works before sign-out");
+        await original.GetAsync("/api/auth/logout");
+        var after = await members.Read();
+        Check((int)(await copy.GetAsync(path)).StatusCode == 403 && (int)(await copy.GetAsync("/admin/")).StatusCode == 403 &&
+            after.Events.Any(e => e.Action == "session-end"), "after sign-out the copied cookie no longer opens Admin (session ended and audited)");
+        Check((await copy.GetAsync("/api/worlds/forest/memory")).IsSuccessStatusCode,
+            "ordinary play with that cookie is unchanged (provider-side revocation stays out of scope)");
+        var other = operatorCookie("normal");
+        using var second = client(null);
+        second.DefaultRequestHeaders.Add("Cookie", "fixture_session=" + other);
+        Check((await second.GetAsync(path)).IsSuccessStatusCode &&
+            await members.Provision("fixture-owner", "dev", admin.Id, (await members.Read()).Members[admin.Id].Version, false) &&
+            (await members.Read()).Sessions!.GetValueOrDefault(admin.Id) == null &&
+            (int)(await second.GetAsync(path)).StatusCode == 403, "revoking the grant ends every operator session at once");
+    }
+}

@@ -34,7 +34,7 @@ public static class AdminRoutes
     private static Access Current(HttpContext c) => (Access)c.Items[typeof(Access)]!;
 
     public static void MapAdmin(this WebApplication app, AdminDirectory directory, IAdminWorlds worlds,
-        string origin, Func<string?, IResult> asset)
+        string origin, Func<string?, CancellationToken, Task<IResult>> asset, bool readOnly = false)
     {
         if (directory.Realm == "dev" && origin != "https://dn2b9xiqserj6.cloudfront.net")
             throw new InvalidOperationException("Unexpected Admin origin.");
@@ -58,6 +58,7 @@ public static class AdminRoutes
             if (!snapshot.Members.TryGetValue(id, out var actor)) return Results.StatusCode(403);
             var ticket = await c.AuthenticateAsync();
             var proof = AdminSession.Read(ticket.Properties, directory.Realm, actor);
+            if (proof != null && !snapshot.SessionActive(actor.Id, proof.Session)) proof = null;
             if (admin && (!actor.Admin || !actor.Verified || proof == null))
             {
                 if (actor.Admin) await directory.Denied(id, id, "step-up", c.RequestAborted);
@@ -68,7 +69,10 @@ public static class AdminRoutes
         }
 
         var routes = app.MapGroup("").AddEndpointFilter((call, next) => Authorize(call, next, true));
-        routes.MapGet("/admin/{**route}", (string? route) => asset(route));
+        routes.MapGet("/admin/{**route}", (string? route, CancellationToken ct) => asset(route, ct));
+        IResult? ReadOnly() => readOnly
+            ? Results.Json(new { message = "The Admin pilot is read-only. Changes need a separate approval." }, statusCode: 403)
+            : null;
         const string path = "/api/admin/users";
         routes.MapGet(path, (HttpContext c) => Results.Ok(new {
             environment = directory.Realm == "dev" ? "DEV" : "DEV · FIXTURE",
@@ -91,6 +95,7 @@ public static class AdminRoutes
         });
         routes.MapPost(path + "/{id}", async (HttpContext c, string id, Command input, CancellationToken ct) =>
         {
+            if (ReadOnly() is { } refused) return refused;
             var (actor, state, proof) = Current(c);
             if (!state.Members.TryGetValue(id, out var target)) return Results.NotFound();
             if (target.Admin || actor.Id == id || input.Action is not ("mark" or "unmark" or "reset") ||
@@ -155,6 +160,7 @@ public static class AdminRoutes
         });
         app.MapPost("/api/profile/short-name", async (HttpContext c, NameRequest request, CancellationToken ct) =>
         {
+            if (ReadOnly() is { } refused) return refused;
             if (PlayerNames.Normalize(request.ShortName) == null) return Results.BadRequest();
             return await directory.Choose(Current(c).Actor.Id, request.ShortName, ct) ? Results.NoContent() : Results.Conflict();
         }).AddEndpointFilter((call, next) => Authorize(call, next, false));

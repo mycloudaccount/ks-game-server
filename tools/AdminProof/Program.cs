@@ -11,7 +11,7 @@ using System.Security.Claims;
 using System.Diagnostics;
 using System.Text.Json;
 
-if (args is not (["--verify"] or ["--durable"] or ["--browser", _])) throw new ArgumentException("Use --verify, --durable or --browser <admin directory>");
+if (args is not (["--verify"] or ["--durable"] or ["--pilot"] or ["--browser", _])) throw new ArgumentException("Use --verify, --durable, --pilot or --browser <admin directory>");
 var legacy = args[0] == "--verify";
 var directory = new DirectoryFixture();
 var admin = directory.Register("warden@example.invalid");
@@ -41,7 +41,8 @@ builder.Services.AddSingleton<IUserContextProvider, CognitoUserContextProvider>(
 var privateStore = new S3BlobStore(MemoryS3.Create(), "synthetic-private", null);
 // Exercise dev pins with synthetic credentials. Only the Origin header and claims
 // carry deployment strings. The destination remains loopback and storage stays fake.
-var devPins = args[0] == "--durable";
+var devPins = args[0] is "--durable" or "--pilot";
+var pilot = args[0] == "--pilot";
 const string devOrigin = "https://dn2b9xiqserj6.cloudfront.net";
 var members = new AdminDirectory(privateStore, devPins ? "dev" : "fixture");
 if (!legacy)
@@ -54,6 +55,7 @@ if (!legacy)
     if (!await members.Provision("fixture-owner", members.Realm, admin.Id, 1, true)) throw new InvalidOperationException();
 }
 builder.Services.AddSingleton<IPlayerNames>(legacy ? directory : members);
+if (!legacy) builder.Services.AddSingleton(members);
 builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
 builder.Services.AddAuthentication("fixture").AddCookie("fixture", o =>
 {
@@ -61,6 +63,8 @@ builder.Services.AddAuthentication("fixture").AddCookie("fixture", o =>
     o.Cookie.HttpOnly = true;
     o.Cookie.SameSite = SameSiteMode.Strict;
     o.SlidingExpiration = false;
+    // The same sign-out hook as the product cookie: it ends the operator's server-side Admin session.
+    o.Events.OnSigningOut = AdminSignOut.Handle;
 });
 await using var app = builder.Build();
 app.UseAuthentication();
@@ -130,7 +134,8 @@ if (legacy)
     app.MapGet("/api/profile", (HttpContext c) => Results.Ok(new { label = PlayerNames.Label(((Account)c.Items["actor"]!).ShortName) }));
     app.MapGet("/admin/{**route}", (string? route) => Results.Content("Fixture admin", "text/plain"));
 }
-else app.MapAdmin(members, new FixtureWorlds(directory), devPins ? devOrigin : "fixture", route =>
+else app.MapAdmin(members, new FixtureWorlds(directory), devPins ? devOrigin : "fixture", (route, _) => Task.FromResult(Asset(route)), readOnly: pilot);
+IResult Asset(string? route)
 {
     if (args[0] != "--browser") return Results.Content("Fixture admin", "text/plain");
     var file = route != null && System.Text.RegularExpressions.Regex.IsMatch(route, @"\Aassets/[A-Za-z0-9_-]+\.(js|css|ttf)\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
@@ -140,7 +145,7 @@ else app.MapAdmin(members, new FixtureWorlds(directory), devPins ? devOrigin : "
         ".js" => "text/javascript", ".css" => "text/css", ".ttf" => "font/ttf", _ => "text/html"
     };
     return Results.File(Path.Combine(Path.GetFullPath(args[1]), "dist", file), type);
-});
+}
 await app.StartAsync();
 var origin = app.Urls.Single();
 var options = app.Services.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>().Get("fixture");
@@ -160,6 +165,8 @@ string Cookie(Account user, string scenario = "normal")
             scenario == "wrong-sub" ? player.Id : user.Id, scenario == "regrant" ? 4 : 2,
             Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(scenario == "expired" ? -11 : 0));
         proof.Stamp(ticket.Properties);
+        // The trusted verifier lists the session server-side. "unregistered" is a stamp no verifier issued.
+        if (scenario != "unregistered") members.StartSession(proof).GetAwaiter().GetResult();
     }
     return options.TicketDataFormat.Protect(ticket);
 }
@@ -174,6 +181,7 @@ HttpClient Client(Account? account)
 try
 {
     if (legacy) await RecoveryChecks.Run(directory, admin, player, creator, ordinary, Client);
+    else if (pilot) await PilotChecks.Run(admin, player, ordinary, Client, members, scenario => Cookie(admin, scenario));
     else if (args[0] == "--durable") await DurableChecks.Run(privateStore, admin, player, creator, ordinary, Client,
         app.Services.GetRequiredService<IDataProtectionProvider>(), scenario => Cookie(admin, scenario));
     else

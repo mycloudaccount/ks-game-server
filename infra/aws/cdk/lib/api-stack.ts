@@ -215,9 +215,12 @@ function handler(event) {
     });
 
     // #195: the KS Admin pilot's private store. Never public, never under a signed-URL route, never Studio's bucket.
-    if (props.adminPilot && props.stage !== "dev") throw new Error("adminPilot is dev only");
+    if (props.adminPilot && (props.stage !== "dev" || this.account !== "897154406373" ||
+        this.region !== "us-east-1" || props.publicOrigin !== "https://dn2b9xiqserj6.cloudfront.net"))
+      throw new Error("adminPilot is dev only");
     const adminBucket = props.adminPilot
       ? new s3.Bucket(this, "AdminPilot", {
+          bucketName: "kingdom-stack-dev-admin-897154406373",
           blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
           encryption: s3.BucketEncryption.S3_MANAGED,
           enforceSSL: true,
@@ -227,9 +230,31 @@ function handler(event) {
         })
       : undefined;
     if (adminBucket) {
-      adminBucket.grantReadWrite(fn, "directory/*");
-      adminBucket.grantPut(fn, "recovery/*");
-      adminBucket.grantRead(fn, "admin-ui/*");
+      const directory = adminBucket.arnForObjects("directory/v1.json");
+      const bundle = adminBucket.arnForObjects("admin-ui/*");
+      fn.addToRolePolicy(new iam.PolicyStatement({ actions: ["s3:GetObject"], resources: [directory, bundle] }));
+      fn.addToRolePolicy(new iam.PolicyStatement({ actions: ["s3:PutObject"], resources: [directory] }));
+      const issuer = "token.actions.githubusercontent.com";
+      for (const gate of ["ops", "activate", "revoke"] as const) {
+        const role = new iam.Role(this, "Pilot-" + gate, {
+          roleName: "dev-admin-" + gate,
+          assumedBy: new iam.WebIdentityPrincipal(`arn:aws:iam::${this.account}:oidc-provider/${issuer}`, {
+            StringEquals: {
+              [issuer + ":aud"]: "sts.amazonaws.com",
+              [issuer + ":sub"]: "repo:mycloudaccount/ks-game-server:environment:dev-admin-" + gate,
+            },
+          }),
+        });
+        const allow = (actions: string[], resources: string[]) =>
+          role.addToPolicy(new iam.PolicyStatement({ actions, resources }));
+        const selector = parameterArn(configPath + "/AdminPilot/BootstrapSubjectSha256");
+        const enabled = parameterArn(configPath + "/AdminPilot/Enabled");
+        allow(["s3:GetObject"], gate === "revoke" ? [directory] : [directory, bundle]);
+        if (gate !== "activate") allow(["s3:PutObject"], gate === "ops" ? [directory, bundle] : [directory]);
+        if (gate === "ops") allow(["ssm:PutParameter"], [selector]);
+        if (gate === "activate") allow(["ssm:PutParameter"], [enabled]);
+        if (gate === "revoke") allow(["ssm:DeleteParameter"], [enabled, selector]);
+      }
       fn.addEnvironment("AdminPilot__Enabled", "false");
       fn.addEnvironment("AdminPilot__Mode", "read-only");
       fn.addEnvironment("AdminPilot__Bucket", adminBucket.bucketName);

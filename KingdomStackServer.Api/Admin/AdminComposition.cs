@@ -17,8 +17,8 @@ public interface IAdminStepUp
 }
 
 /// <summary>
-/// #195 KS Admin dev pilot, OFF by default. With AdminPilot:Enabled unset or false (every deployment today) it registers
-/// nothing: no routes, no services, no storage calls, and player names stay as they are. Enabled, it refuses to start
+/// #195 KS Admin dev pilot, OFF by default. A pinned bootstrap digest alone registers only the private directory.
+/// It cannot expose routes or change player names. Enabled, the pilot refuses to start
 /// unless every check holds: Cognito identity, the dev stage, the dev issuer, client and origin, a private bucket that
 /// no other setting uses, the read-only mode, and a registered step-up verifier.
 /// </summary>
@@ -28,13 +28,18 @@ public static class AdminComposition
     public const string DevAuthority = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_1mHZH5Kn6";
     public const string DevClientId = "4v0ndv46h41s4gojcbfou39njl";
     public const string DevOrigin = "https://dn2b9xiqserj6.cloudfront.net";
+    public const string DevBucket = "kingdom-stack-dev-admin-897154406373";
+    public static string SubjectHash(string sub) => Convert.ToHexStringLower(
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(sub)));
     private const string BundlePrefix = "admin-ui/";
 
     public static void AddAdminPilot(this WebApplicationBuilder builder)
     {
         var config = builder.Configuration;
         var section = config.GetSection(Section);
-        if (!section.GetValue("Enabled", false)) return;
+        var enabled = section.GetValue("Enabled", false);
+        var digest = section["BootstrapSubjectSha256"];
+        if (!enabled && string.IsNullOrEmpty(digest)) return;
         void Require(bool ok, string message)
         {
             if (!ok) throw new InvalidOperationException($"{Section}: {message} Refusing to start.");
@@ -48,8 +53,12 @@ public static class AdminComposition
         Require(config["Cognito:PublicOrigin"]?.TrimEnd('/') == DevOrigin, "needs the dev public origin.");
         Require(section["Mode"] == "read-only", "only Mode=read-only is reviewed; changes need a separate approval.");
         var bucket = section["Bucket"];
-        Require(!string.IsNullOrWhiteSpace(bucket) && System.Text.RegularExpressions.Regex.IsMatch(bucket!, @"\A[a-z0-9][a-z0-9.-]{2,62}\z"),
-            "needs AdminPilot:Bucket, a private bucket name.");
+        Require(bucket == DevBucket, "needs the dedicated dev Admin bucket.");
+        if (!string.IsNullOrEmpty(digest))
+        {
+            Require(System.Text.RegularExpressions.Regex.IsMatch(digest, @"\A[0-9a-f]{64}\z"), "invalid bootstrap selector.");
+            builder.Services.AddSingleton(new BootstrapSelector(digest));
+        }
         // The private store must not be any bucket the product already reads or signs URLs for.
         var others = config.AsEnumerable()
             .Where(kv => kv.Value != null && !kv.Key.StartsWith(Section + ":", StringComparison.OrdinalIgnoreCase))
@@ -57,6 +66,7 @@ public static class AdminComposition
             .Select(kv => kv.Key).ToArray();
         Require(others.Length == 0, $"AdminPilot:Bucket is also used by {string.Join(", ", others)}.");
         builder.Services.AddSingleton(sp => new AdminDirectory(new S3BlobStore(sp.GetRequiredService<IAmazonS3>(), bucket!, null), "dev"));
+        if (!enabled) return;
         builder.Services.AddSingleton<IPlayerNames>(sp => sp.GetRequiredService<AdminDirectory>());
         builder.Services.AddSingleton<IAdminStepUp, PasskeyStepUp>();
         builder.Services.AddSingleton<IAdminWorlds>(sp =>
@@ -66,6 +76,7 @@ public static class AdminComposition
     /// <summary>Maps the pilot's routes when it is enabled. Without a step-up verifier it refuses to start.</summary>
     public static void MapAdminPilot(this WebApplication app)
     {
+        if (!app.Configuration.GetValue(Section + ":Enabled", false)) return;
         var directory = app.Services.GetService<AdminDirectory>();
         if (directory == null) return;
         var verifier = app.Services.GetService<IAdminStepUp>()
@@ -91,3 +102,5 @@ public static class AdminComposition
         return Results.Bytes(blob.Content.ToArray(), type);
     }
 }
+
+internal sealed record BootstrapSelector(string Digest);

@@ -23,7 +23,7 @@ namespace AdminProof;
 // through the product cookie, that a player is never asked, and that sign-out ends the Admin session.
 internal static class OidcChecks
 {
-    internal static async Task Run()
+    internal static async Task Run(string? bundlePath)
     {
         var count = 0;
         void Check(bool ok, string label)
@@ -31,55 +31,73 @@ internal static class OidcChecks
             if (!ok) throw new InvalidOperationException(label);
             Console.WriteLine($"ok {++count} {label}");
         }
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
-        builder.WebHost.UseTestServer();
-        builder.Logging.ClearProviders();
-        builder.Configuration.Sources.Clear();
-        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["Cognito:Authority"] = AdminComposition.DevAuthority,
-            ["Cognito:ClientId"] = AdminComposition.DevClientId,
-            ["Cognito:ClientSecret"] = "synthetic-secret",
-            ["Cognito:Domain"] = "https://fixture.invalid",
-            ["Cognito:PublicOrigin"] = AdminComposition.DevOrigin,
-        });
-        builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
-        builder.AddCognitoAuthentication();
-        var key = new RsaSecurityKey(RSA.Create(2048)) { KeyId = "fixture" };
+        using var rsa = RSA.Create(2048);
+        var key = new RsaSecurityKey(rsa) { KeyId = "fixture" };
         var provider = new Provider(key);
-        builder.Services.Configure<OpenIdConnectOptions>("OpenIdConnect", options =>
+        var operatorSub = Guid.NewGuid().ToString();
+        var playerSub = Guid.NewGuid().ToString();
+        var s3 = MemoryS3.Create();
+        async Task<WebApplication> Host(bool enabled, bool selected)
         {
-            options.Configuration = new OpenIdConnectConfiguration
+            var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
+            builder.WebHost.UseTestServer();
+            builder.Logging.ClearProviders();
+            builder.Configuration.Sources.Clear();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
-                Issuer = AdminComposition.DevAuthority,
-                AuthorizationEndpoint = "https://fixture.invalid/authorize",
-                TokenEndpoint = "https://fixture.invalid/token",
-                SigningKeys = { key },
-            };
-            options.BackchannelHttpHandler = provider;
-        });
-        var directory = new AdminDirectory(new S3BlobStore(MemoryS3.Create(), "synthetic-admin-private", null), "dev");
-        builder.Services.AddSingleton(directory);
-        await using var app = builder.Build();
-        app.UseAuthentication();
-        app.UseAuthorization();
-        app.MapCognitoAuthEndpoints();
-        app.MapAdmin(directory, new NoWorlds(), AdminComposition.DevOrigin,
-            (_, _) => Task.FromResult(Results.Content("<!doctype html><title>KS Admin</title>", "text/html")), readOnly: true);
-        new PasskeyStepUp().Map(app, directory);
-        await app.StartAsync();
-        using var client = app.GetTestClient();
-        client.BaseAddress = new Uri(AdminComposition.DevOrigin);
-
-        async Task<string> Login(string sub, string email)
+                ["Identity:Mode"] = "Cognito", ["Nakama:Stage"] = "dev",
+                ["AdminPilot:Enabled"] = enabled.ToString(), ["AdminPilot:Mode"] = "read-only",
+                ["AdminPilot:Bucket"] = AdminComposition.DevBucket,
+                ["AdminPilot:BootstrapSubjectSha256"] = selected ? AdminComposition.SubjectHash(operatorSub) : null,
+                ["Cognito:Authority"] = AdminComposition.DevAuthority,
+                ["Cognito:ClientId"] = AdminComposition.DevClientId,
+                ["Cognito:ClientSecret"] = "synthetic-secret",
+                ["Cognito:Domain"] = "https://fixture.invalid",
+                ["Cognito:PublicOrigin"] = AdminComposition.DevOrigin,
+            });
+            builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
+            builder.AddCognitoAuthentication();
+            builder.Services.Configure<OpenIdConnectOptions>("OpenIdConnect", options =>
+            {
+                options.Configuration = new OpenIdConnectConfiguration
+                {
+                    Issuer = AdminComposition.DevAuthority,
+                    AuthorizationEndpoint = "https://fixture.invalid/authorize",
+                    TokenEndpoint = "https://fixture.invalid/token",
+                    SigningKeys = { key },
+                };
+                options.BackchannelHttpHandler = provider;
+            });
+            builder.Services.AddSingleton<Amazon.S3.IAmazonS3>(s3);
+            builder.AddAdminPilot();
+            builder.Services.AddSingleton<IAdminWorlds>(new NoWorlds());
+            var app = builder.Build();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.MapCognitoAuthEndpoints();
+            app.MapAdminPilot();
+            await app.StartAsync();
+            return app;
+        }
+        HttpClient Connect(WebApplication host)
+        {
+            var http = host.GetTestClient();
+            http.BaseAddress = new Uri(AdminComposition.DevOrigin);
+            return http;
+        }
+        await using var off = await Host(false, false);
+        using var disabled = Connect(off);
+        var client = disabled;
+        async Task<string> Login(string sub, string email, bool admin = false, bool verified = true)
         {
             var jar = new CookieContainer();
-            var response = await client.GetAsync("/api/auth/login?post_login_redirect_uri=%2Fadmin%2F");
+            var response = await client.GetAsync(admin ? "/api/auth/login?post_login_redirect_uri=%2Fadmin%2F" : "/api/auth/login");
             var redirect = response.Headers.Location!;
             var query = QueryHelpers.ParseQuery(redirect.Query);
             if (redirect.Host != "fixture.invalid" || query["code_challenge_method"] != "S256") throw new InvalidOperationException("Unexpected challenge.");
             foreach (var header in response.Headers.GetValues("Set-Cookie")) jar.SetCookies(client.BaseAddress!, header);
-            provider.Prepare(sub, email, query["nonce"].ToString(), query["code_challenge"].ToString());
+            if (admin ? query["prompt"] != "login" : query.ContainsKey("prompt")) throw new InvalidOperationException("Wrong login prompt.");
+            provider.Prepare(sub, email, verified, query["nonce"].ToString(), query["code_challenge"].ToString());
             var url = new Uri(client.BaseAddress!, QueryHelpers.AddQueryString(CognitoAuthentication.CallbackPath,
                 new Dictionary<string, string?> { ["code"] = "local-code", ["state"] = query["state"].ToString() }));
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
@@ -102,17 +120,56 @@ internal static class OidcChecks
             return response;
         }
 
-        var operatorSub = Guid.NewGuid().ToString();
-        var playerSub = Guid.NewGuid().ToString();
-        var op = await Login(operatorSub, "warden@example.invalid");
-        var player = await Login(playerSub, "scout@example.invalid");
+        async Task<bool> Closed() =>
+            (await client.GetAsync("/admin/")).StatusCode == HttpStatusCode.NotFound &&
+            (await client.GetAsync("/api/admin/users")).StatusCode == HttpStatusCode.NotFound &&
+            (await client.PostAsJsonAsync("/api/admin/passkey/options", new { purpose = "enroll" })).StatusCode == HttpStatusCode.NotFound;
+        await Login(operatorSub, "warden@example.invalid");
+        Check(await Closed() && off.Services.GetService<AdminDirectory>() == null && ((MemoryS3)s3).Writes.Count == 0,
+            "disabled sign-in has no private writes, shell, API or enrollment");
+        await using var bootstrap = await Host(false, true);
+        using var registration = Connect(bootstrap);
+        client = registration;
+        var directory = bootstrap.Services.GetRequiredService<AdminDirectory>();
+        await Login(playerSub, "scout@example.invalid");
+        await Login(operatorSub, "warden@example.invalid", verified: false);
+        Check(await Closed() && (await directory.Read()).Members.Count == 0, "unselected and unverified logins do not register");
+        ((MemoryS3)s3).DenyGet = (_, _, _) => true;
+        var ordinary = await Login(operatorSub, "warden@example.invalid");
+        Check((await Send(ordinary, HttpMethod.Get, "/api/auth/me")).IsSuccessStatusCode, "storage denial does not block sign-in");
+        ((MemoryS3)s3).DenyGet = null;
+        await Login(operatorSub, "warden@example.invalid");
         var state = await directory.Read();
-        Check(state.Members[operatorSub] is { Verified: true, Admin: false } && state.Members.ContainsKey(playerSub),
-            "a real sign-in (OIDC code + PKCE callback) records the verified account in the private directory, with no role");
+        Check(state.Members.Count == 1 && state.Members[operatorSub] is { Verified: true, Admin: false },
+            "only selected verified OIDC login recorded, without role");
+        Check(!await PilotOwner.Apply(directory, "owner", operatorSub, 1, "provision") &&
+            await PilotOwner.Apply(directory, "owner", operatorSub, 0, "provision") &&
+            !await PilotOwner.Apply(directory, "owner", operatorSub, 0, "enroll") &&
+            await PilotOwner.Apply(directory, "owner", operatorSub, 1, "enroll") &&
+            await PilotOwner.Apply(directory, "owner", operatorSub, 1, "activate") && await Closed(),
+            "version-bound owner grant and enrollment before routes open");
+        var bundleStore = new S3BlobStore(s3, AdminComposition.DevBucket, null);
+        if (bundlePath == null)
+            await bundleStore.UploadAsync("admin-ui/index.html",
+                "<!doctype html><title>KS Admin</title>", new BlobWriteOptions("text/html"), default);
+        else
+        {
+            var files = Bundle.Read(bundlePath);
+            await Bundle.CheckStore(bundleStore, files);
+            await Bundle.CheckStore(bundleStore, files);
+            await Bundle.CheckStore(bundleStore);
+            files["index.html"][0] ^= 1;
+            var rejected = false;
+            try { await Bundle.CheckStore(bundleStore, files); } catch (InvalidDataException) { rejected = true; }
+            Check(rejected, "pinned bundle delivery, replay, readback and tamper refusal");
+        }
+        await using var app = await Host(true, false);
+        using var active = Connect(app);
+        client = active;
+        var player = await Login(playerSub, "scout@example.invalid");
+        var op = await Login(operatorSub, "warden@example.invalid", admin: true);
         Check((int)(await Send(player, HttpMethod.Get, "/api/admin/session")).StatusCode == 403 &&
-            (int)(await Send(op, HttpMethod.Get, "/api/admin/users")).StatusCode == 403, "signed-in accounts without a grant are refused");
-        Check(await directory.Provision("owner", "dev", operatorSub, 0, true) &&
-            await directory.IssueEnrollment("owner", "dev", operatorSub, 1, false), "the owner grants dev Admin and issues an enrollment (library calls)");
+            (await directory.Read()).Members.Count == 1, "ordinary login has no prompt, import or Admin access");
         var session = await (await Send(op, HttpMethod.Get, "/api/admin/session")).Content.ReadFromJsonAsync<JsonElement>();
         Check(session.GetProperty("freshLogin").GetBoolean() && session.GetProperty("enrollmentOpen").GetBoolean(),
             "the product cookie carries the sign-in's login marker (fresh)");
@@ -139,6 +196,9 @@ internal static class OidcChecks
         Check((int)logout.StatusCode == 302 && logout.Headers.Location!.Host == "fixture.invalid" &&
             (int)(await Send(copy, HttpMethod.Get, "/api/admin/users")).StatusCode == 403,
             "the product logout ends the Admin session: a copy of the cookie needs step-up again");
+        Check(await PilotOwner.Apply(directory, "owner", operatorSub, 1, "revoke") &&
+            (await Send(copy, HttpMethod.Get, "/admin/")).StatusCode == HttpStatusCode.Forbidden,
+            "owner revocation closes the shell even on an active host");
         Check(!JsonSerializer.Serialize((await directory.Read()).Events).Contains('@'), "audit has no email");
         await app.StopAsync();
     }
@@ -154,14 +214,14 @@ internal static class OidcChecks
         private string token = "";
         private string challenge = "";
         public bool Redeemed { get; private set; }
-        public void Prepare(string sub, string email, string nonce, string pkce)
+        public void Prepare(string sub, string email, bool verified, string nonce, string pkce)
         {
             Redeemed = false;
             challenge = pkce;
             token = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
             {
                 Issuer = AdminComposition.DevAuthority, Audience = AdminComposition.DevClientId, Expires = DateTime.UtcNow.AddMinutes(2),
-                Claims = new Dictionary<string, object> { ["sub"] = sub, ["token_use"] = "id", ["nonce"] = nonce, ["email"] = email, ["email_verified"] = true },
+                Claims = new Dictionary<string, object> { ["sub"] = sub, ["token_use"] = "id", ["nonce"] = nonce, ["email"] = email, ["email_verified"] = verified },
                 SigningCredentials = new SigningCredentials(key, SecurityAlgorithms.RsaSha256),
             });
         }

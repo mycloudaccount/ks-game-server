@@ -8,5 +8,7 @@
     <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.3" />
     <ProjectReference Include="../../KingdomStackServer.Api/KingdomStackServer.Api.csproj" />
     <Compile Include="../StartupProof/MemoryS3.cs" Link="MemoryS3.cs" />
+    <Compile Include="../AdminOps/PilotOwner.cs" Link="PilotOwner.cs" />
+    <Compile Include="../AdminOps/Bundle.cs" Link="Bundle.cs" />
   </ItemGroup>
 </Project>

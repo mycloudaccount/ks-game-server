@@ -19,7 +19,7 @@ internal static class PilotChecks
         ["AzureBlobProxy:UserGamesStorageBaseUrl"] = "s3://synthetic-player-data",
         ["AdminPilot:Enabled"] = "true",
         ["AdminPilot:Mode"] = "read-only",
-        ["AdminPilot:Bucket"] = "synthetic-admin-private",
+        ["AdminPilot:Bucket"] = AdminComposition.DevBucket,
     };
 
     private static WebApplicationBuilder Builder(Dictionary<string, string?> settings)
@@ -77,7 +77,7 @@ internal static class PilotChecks
             ("AdminPilot:Mode", "reset", "in any mode but read-only"),
             ("AdminPilot:Mode", null, "with no mode"),
             ("AdminPilot:Bucket", null, "without a private bucket"),
-            ("AzureBlobProxy:UserGamesStorageBaseUrl", "s3://synthetic-admin-private", "when the private bucket is also a player-data bucket"),
+            ("AzureBlobProxy:UserGamesStorageBaseUrl", "s3://" + AdminComposition.DevBucket, "when the private bucket is also a player-data bucket"),
         })
             Check(Refusal(With(key, value)) is { } message && message.Contains("Refusing to start"), "enabled, refuses to start " + label);
         var composed = Builder(Valid);

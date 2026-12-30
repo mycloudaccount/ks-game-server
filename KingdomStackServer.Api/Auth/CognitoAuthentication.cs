@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using KingdomStackServer.Api.Admin;
 using KingdomStackServer.Api.Storage;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -121,13 +122,25 @@ public static class CognitoAuthentication
                 // record the verified account in its private directory (from the validated token, never the client).
                 oidc.Events.OnTicketReceived = async context =>
                 {
-                    if (context.Properties != null) KingdomStackServer.Api.Admin.AdminLogin.Mark(context.Properties);
-                    var directory = context.HttpContext.RequestServices.GetService<KingdomStackServer.Api.Admin.AdminDirectory>();
+                    var services = context.HttpContext.RequestServices;
+                    if (context.ReturnUri == "/admin/" && context.Properties != null &&
+                        services.GetService<IAdminStepUp>() != null) AdminLogin.Mark(context.Properties);
+                    var selector = services.GetService<BootstrapSelector>();
                     var principal = context.Principal;
-                    if (directory != null && principal?.FindFirstValue("sub") is { } sub && principal.FindFirstValue("email") is { } email)
+                    if (selector != null && principal?.FindFirstValue("sub") is { } sub &&
+                        AdminSession.Bound(principal, "dev", sub) && AdminComposition.SubjectHash(sub) == selector.Digest &&
+                        principal.FindFirstValue("email_verified") == "true" && principal.FindFirstValue("email") is { } email)
                     {
-                        try { await directory.Register(sub, email, principal.FindFirstValue("email_verified") == "true", CancellationToken.None); }
-                        catch (Exception e) when (e is ArgumentException or IOException or InvalidDataException) { /* never blocks sign-in */ }
+                        try
+                        {
+                            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                            await services.GetRequiredService<AdminDirectory>().Register(sub, email, true, timeout.Token);
+                        }
+                        catch (Exception e) when (e is not OutOfMemoryException)
+                        {
+                            services.GetRequiredService<ILoggerFactory>().CreateLogger("AdminBootstrap")
+                                .LogWarning("Private registration unavailable. No grant issued.");
+                        }
                     }
                 };
                 oidc.Events.OnRedirectToIdentityProvider = context =>
@@ -135,6 +148,9 @@ public static class CognitoAuthentication
                     // The API sits behind a proxy (Vite locally, CloudFront in production), so build the
                     // callback URL from the configured public origin rather than the request's Host.
                     context.ProtocolMessage.RedirectUri = options.ResolvePublicOrigin(context.Request) + CallbackPath;
+                    if (context.Properties.RedirectUri == "/admin/" &&
+                        context.HttpContext.RequestServices.GetService<IAdminStepUp>() != null)
+                        context.ProtocolMessage.Prompt = "login";
                     return Task.CompletedTask;
                 };
             });

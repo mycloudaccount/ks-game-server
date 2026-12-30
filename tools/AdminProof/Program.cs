@@ -11,9 +11,9 @@ using System.Security.Claims;
 using System.Diagnostics;
 using System.Text.Json;
 
-if (args is ["--oidc"])
+if (args is ["--oidc"] or ["--oidc", _])
 {
-    await OidcChecks.Run();
+    await OidcChecks.Run(args.Length == 2 ? args[1] : null);
     return;
 }
 if (args is not (["--verify"] or ["--durable"] or ["--pilot"] or ["--passkey"] or ["--browser", _] or ["--browser-passkey", _]))

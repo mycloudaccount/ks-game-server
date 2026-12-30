@@ -32,6 +32,19 @@ const behaviors = dist.Properties.DistributionConfig.CacheBehaviors.map((b: any)
 check(behaviors.includes("/admin") && behaviors.includes("/admin/*") && behaviors.indexOf("/admin/*") < behaviors.indexOf("/api/*"), "/admin and /admin/* go to the API, uncached");
 const policies = JSON.stringify(Object.values(pilot.Resources).filter((r) => r.Type === "AWS::IAM::Policy"));
 check(!/s3:\*|cognito-idp/.test(policies), "no wildcard S3 actions and no Cognito administration permissions");
+check(bucket?.Properties.BucketName === "kingdom-stack-dev-admin-897154406373", "fixed dev bucket");
+for (const gate of ["ops", "activate", "revoke"]) {
+  const role = Object.entries(pilot.Resources).find(([, r]) => r.Type === "AWS::IAM::Role" &&
+    r.Properties.RoleName === "dev-admin-" + gate);
+  const policy = JSON.stringify(Object.values(pilot.Resources).filter(r => r.Type === "AWS::IAM::Policy" &&
+    JSON.stringify(r.Properties.Roles).includes(role![0])));
+  check(JSON.stringify(role![1]).includes("repo:mycloudaccount/ks-game-server:environment:dev-admin-" + gate) &&
+    policy.includes("directory/v1.json") && !/cognito-idp|sts:AssumeRole|s3:Delete|recovery\/|ssm:Get/.test(policy) &&
+    policy.includes("ssm:DeleteParameter") === (gate === "revoke") &&
+    policy.includes("s3:PutObject") === (gate !== "activate") &&
+    policy.includes("AdminPilot/Enabled") === (gate !== "ops") &&
+    policy.includes("AdminPilot/BootstrapSubjectSha256") === (gate !== "activate"), gate + " isolated trust and scope");
+}
 let refused = false;
 try { new KingdomStackApiStack(new cdk.App(), "KingdomStackApiProd", { ...shared, stage: "prod", bucketName: "kingdom-stack-prod-897154406373", adminPilot: true }); } catch { refused = true; }
 check(refused, "the prod stage refuses adminPilot");

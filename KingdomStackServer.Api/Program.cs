@@ -16,10 +16,12 @@ const string ClientCorsPolicy = "ClientCors";
 // On AWS, secrets (e.g. /kingdom-stack/dev/config/Cognito/ClientSecret -> Cognito:ClientSecret)
 // come from SSM Parameter Store. Only enabled when the path is set, so local runs are unaffected.
 var ssmConfigPath = builder.Configuration["KS_SSM_CONFIG_PATH"];
+var realm = new IdentityRealm(builder.Configuration);
 if (!string.IsNullOrWhiteSpace(ssmConfigPath))
 {
     builder.Configuration.AddSystemsManager(ssmConfigPath);
 }
+realm.Validate(builder.Configuration);
 
 // Runs as a normal Kestrel app locally; inside AWS Lambda it serves function URL requests instead.
 builder.Services.AddAWSLambdaHosting(LambdaEventSource.HttpApi, lambda =>
@@ -38,7 +40,7 @@ var dataProtectionSsmPath = builder.Configuration["DataProtection:SsmPath"];
 if (!string.IsNullOrWhiteSpace(dataProtectionSsmPath))
 {
     builder.Services.AddDataProtection()
-        .SetApplicationName("kingdom-stack")
+        .SetApplicationName(realm.ApplicationName)
         .PersistKeysToAWSSystemsManager(dataProtectionSsmPath);
 }
 
@@ -56,7 +58,7 @@ var identityMode = builder.Configuration[$"{IdentityOptions.SectionName}:Mode"] 
 var useCognito = string.Equals(identityMode, IdentityModes.Cognito, StringComparison.OrdinalIgnoreCase);
 if (useCognito)
 {
-    builder.AddCognitoAuthentication();
+    builder.AddCognitoAuthentication(realm);
     builder.Services.AddSingleton<IUserContextProvider, CognitoUserContextProvider>();
 }
 else if (string.Equals(identityMode, IdentityModes.Configured, StringComparison.OrdinalIgnoreCase))
@@ -153,7 +155,10 @@ if (app.Environment.IsDevelopment())
 }
 
 var controllers = app.MapControllers();
-var realtimeSession = app.MapNakamaSessionEndpoint();
+// Never mint sessions on the shared Nakama authority for the isolated pool.
+var realtimeSession = realm.Isolated
+    ? app.MapPost("/api/realtime/session", () => Results.StatusCode(503))
+    : app.MapNakamaSessionEndpoint();
 // World info and chunks of public worlds are open, so CloudFront can cache chunks for everyone.
 var worldPublishing = app.MapWorldEndpoints();
 // Routes a composition adds on purpose (#155 creator image library, local test hosts only). Production registers none.

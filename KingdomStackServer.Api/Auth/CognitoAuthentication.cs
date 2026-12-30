@@ -43,10 +43,10 @@ public sealed class CognitoOptions
 public static class CognitoAuthentication
 {
     public const string CallbackPath = "/api/auth/callback";
-    private const string SessionCookieName = "ks_session";
 
-    public static void AddCognitoAuthentication(this WebApplicationBuilder builder)
+    public static void AddCognitoAuthentication(this WebApplicationBuilder builder, IdentityRealm? realm = null)
     {
+        realm ??= new IdentityRealm(builder.Configuration);
         var section = builder.Configuration.GetSection(CognitoOptions.SectionName);
         builder.Services.Configure<CognitoOptions>(section);
         var options = section.Get<CognitoOptions>() ?? new CognitoOptions();
@@ -75,10 +75,20 @@ public static class CognitoAuthentication
             })
             .AddCookie(cookie =>
             {
-                cookie.Cookie.Name = SessionCookieName;
+                cookie.Cookie.Name = realm.CookieName;
                 cookie.Cookie.HttpOnly = true;
                 cookie.Cookie.SameSite = SameSiteMode.Lax;
-                cookie.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+                cookie.Cookie.SecurePolicy = realm.Isolated ? CookieSecurePolicy.Always : CookieSecurePolicy.SameAsRequest;
+                if (realm.Isolated)
+                {
+                    cookie.Cookie.Path = "/";
+                    cookie.Events.OnValidatePrincipal = async context =>
+                    {
+                        if (IdentityRealm.Matches(context.Principal, options)) return;
+                        context.RejectPrincipal();
+                        await context.HttpContext.SignOutAsync(context.Scheme.Name);
+                    };
+                }
                 cookie.ExpireTimeSpan = TimeSpan.FromDays(7);
                 cookie.SlidingExpiration = true;
                 cookie.Events.OnRedirectToLogin = context =>
@@ -110,6 +120,13 @@ public static class CognitoAuthentication
                 oidc.ClaimActions.Remove("iss");
                 oidc.ClaimActions.Remove("aud");
                 oidc.TokenValidationParameters.NameClaimType = "email";
+                oidc.TokenValidationParameters.ValidIssuer = options.Authority;
+                oidc.TokenValidationParameters.ValidAudience = options.ClientId;
+                oidc.Events.OnTokenValidated = context =>
+                {
+                    if (!IdentityRealm.Matches(context.Principal, options)) context.Fail("Wrong identity realm.");
+                    return Task.CompletedTask;
+                };
                 oidc.Scope.Clear();
                 oidc.Scope.Add("openid");
                 oidc.Scope.Add("email");

@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import * as cdk from "aws-cdk-lib";
 import { KingdomStackApiStack } from "../lib/api-stack.js";
 import { ProdIdentity } from "../lib/prod-identity.js";
+import { readFileSync } from "node:fs";
+import { identityMode } from "../lib/identity-mode.js";
 
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -48,10 +50,10 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
   stage3Ci: true,
 });
 
-// Review only. Neither the default app nor the deployment workflow opts in.
-const mode = app.node.tryGetContext("identity93");
-if (mode !== undefined && mode !== "prepare" && mode !== "isolated") throw Error("Invalid identity93 mode");
-const identity = mode ? new ProdIdentity(app, { env: shared.env, tags: { app: "kingdom-stack", env: "prod" } }) : undefined;
+const release = JSON.parse(readFileSync(new URL("../identity93-release.json", import.meta.url), "utf8"));
+const mode = identityMode(release.phase, app.node.tryGetContext("identity93"));
+const identity = mode ? new ProdIdentity(app, { env: shared.env, synthesizer: new cdk.BootstraplessSynthesizer(),
+  tags: { app: "kingdom-stack", env: "prod" } }) : undefined;
 new KingdomStackApiStack(app, "KingdomStackApiProd", {
   ...shared,
   isolatedIdentity: mode === "isolated" ? identity : undefined,

@@ -128,3 +128,9 @@ foreach (var (source, other, name) in new[] { (dev, prod, "dev"), (prod, dev, "p
     Check(!IdentityRealm.Matches(principal, other.Services.GetRequiredService<IOptions<CognitoOptions>>().Value),
         name + " role cannot override issuer");
 }
+
+var legacyDev = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim("sub", "same"),
+    new Claim("token_use", "id") }, "Cookies"));
+Check(await Authenticate(dev, Cookie(dev).TicketDataFormat.Protect(new AuthenticationTicket(legacyDev, "Cookies"))),
+    "existing dev session without issuer or audience remains valid");
+await CallbackProof.Run(Config(false), Config(true), signingKey, Check);

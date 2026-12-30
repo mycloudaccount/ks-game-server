@@ -25,7 +25,7 @@ Run from the server root with .NET 10 and restored project dependencies.
     node --import tsx scripts/check-prod-unchanged.ts origin/dev
     node scripts/check-identity93.mjs
 
-The existing comparison script supplies local placeholder code assets when missing. Never deploy them. The proof signs synthetic tokens with one key and identical subject to isolate issuer and audience behavior. It exercises real cookie handlers with synthetic principals, including a role claim. It does not exercise real Admin authorization, hosted login or multiplayer. See [ID token fields](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-id-token.html) and [revocation limits](https://docs.aws.amazon.com/cognito/latest/developerguide/token-revocation.html).
+The existing comparison script supplies local placeholder code assets when missing. Never deploy them. RealmProof signs synthetic tokens with one key and identical subject to isolate issuer and audience behavior. It tests existing dev cookies and role-bearing tickets. TestServer also runs the actual ASP.NET challenge, PKCE code redemption against an in-memory provider, OIDC callback, cookie issuance and next protected request for each realm. Wrong issuer, audience or token use must fail without issuing a session. This does not exercise real Admin authorization, hosted Cognito or multiplayer. See [ID token fields](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-id-token.html) and [revocation limits](https://docs.aws.amazon.com/cognito/latest/developerguide/token-revocation.html).
 
 ## Ordered gates for a separately approved change
 

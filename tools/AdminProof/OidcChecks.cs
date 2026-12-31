@@ -166,6 +166,16 @@ internal static class OidcChecks
         await using var app = await Host(true, false);
         using var active = Connect(app);
         client = active;
+        foreach (var entry in new[] { "/admin", "/admin/" })
+        {
+            var start = await client.GetAsync(entry);
+            Check(start.StatusCode == HttpStatusCode.Found &&
+                start.Headers.Location?.OriginalString == "/api/auth/login?post_login_redirect_uri=%2Fadmin%2F",
+                $"signed-out {entry} starts Admin login without Fetch Metadata");
+        }
+        Check((await client.GetAsync("/api/admin/users")).StatusCode == HttpStatusCode.Unauthorized &&
+            (await client.GetAsync("/admin/assets/app.js")).StatusCode == HttpStatusCode.Unauthorized,
+            "anonymous API and asset requests remain denied");
         var player = await Login(playerSub, "scout@example.invalid");
         var op = await Login(operatorSub, "warden@example.invalid", admin: true);
         Check((int)(await Send(player, HttpMethod.Get, "/api/admin/session")).StatusCode == 403 &&

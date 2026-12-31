@@ -51,8 +51,9 @@ public static class AdminRoutes
             c.Response.Headers.XContentTypeOptions = "nosniff";
             if (c.User.Identity?.IsAuthenticated != true || c.User.FindFirst("sub")?.Value is not string id)
             {
-                // A browser opening /admin/ while signed out goes to the hosted sign-in and comes back.
-                if (shell && HttpMethods.IsGet(c.Request.Method) && c.Request.Headers["Sec-Fetch-Mode"] == "navigate")
+                // The entry URL also works when a browser or proxy omits Fetch Metadata.
+                if (shell && HttpMethods.IsGet(c.Request.Method) &&
+                    (c.Request.Path.Value is "/admin" or "/admin/" || c.Request.Headers["Sec-Fetch-Mode"] == "navigate"))
                     return Results.Redirect("/api/auth/login?post_login_redirect_uri=%2Fadmin%2F");
                 return Results.Unauthorized();
             }

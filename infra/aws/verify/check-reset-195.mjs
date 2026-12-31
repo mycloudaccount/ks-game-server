@@ -7,6 +7,10 @@ const admin = "kingdom-stack-dev-admin-897154406373";
 const data = "kingdom-stack-dev-897154406373";
 const directory = "directory/v1.json";
 const incident = Date.parse("2026-12-31T18:48:18Z");
+// Run 53018461335 finished at 18:40:05 UTC. The permit lasts at most 30 minutes.
+// Confirm no renewal and idle writers before dispatch. The writer cannot read player data.
+const permitExpiredBy = Date.parse("2026-12-31T19:10:05Z");
+const proofLifetimeMs = 5 * 60 * 1000;
 const { BINDING, GITHUB_RUN_ID } = process.env;
 const aws = (...args) => execFileSync("aws", [...args, "--region", "us-east-1"], {
   env: { ...process.env, AWS_MAX_ATTEMPTS: "1" }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000
@@ -50,7 +54,7 @@ try {
     phase = "stale or mismatched evidence";
     // A separate protected job has directory access only. Reject stale evidence even after approval.
     const time = Number(PROOF.split(".")[0]);
-    requireMatch(PROOF === time + "." + fingerprint(raw, before.ETag, time));
+    requireMatch(time >= permitExpiredBy && PROOF === time + "." + fingerprint(raw, before.ETag, time));
     phase = "unexpected directory encoding";
     // Match the deployed DirectoryEvent encoding. Never reserialize unrelated records.
     const field = '"Outcome":"started","Operation":"' + e.Operation + '"';
@@ -62,7 +66,7 @@ try {
     writeFileSync(path, next, { flag: "wx", mode: 0o600 });
     try {
       phase = "directory drift or evidence expired";
-      requireMatch(head(admin, directory).ETag === before.ETag && Date.now() >= time && Date.now() - time <= 45000);
+      requireMatch(head(admin, directory).ETag === before.ETag && Date.now() >= time && Date.now() - time <= proofLifetimeMs);
       phase = "conditional write or readback uncertain, inspect before any action";
       const result = JSON.parse(aws("s3api", "put-object", "--bucket", admin, "--key", directory,
         "--if-match", before.ETag, "--content-type", "application/json", "--body", path, "--output", "json"));
@@ -96,6 +100,7 @@ try {
       current.LastModified === save.LastModified && current.ContentLength === save.ContentLength &&
       !Object.hasOwn(current.Metadata, "operatorreset") && head(admin, directory).ETag === before.ETag);
     if (PURPOSE === "resolve-reset") {
+      requireMatch(time >= permitExpiredBy);
       appendFileSync(process.env.GITHUB_OUTPUT, "proof=" + time + "." + fingerprint(raw, before.ETag, time) + "\n");
     }
     console.log("PASS: stable save predates admission. No write or resolution performed.");

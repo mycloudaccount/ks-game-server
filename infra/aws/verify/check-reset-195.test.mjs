@@ -8,7 +8,9 @@ const code = readFileSync(new URL("./check-reset-195.mjs", import.meta.url), "ut
 const a = randomUUID(), p = randomUUID(), op = randomUUID(), w = "fixture";
 const t = Date.parse("2026-12-31T18:48:18Z");
 const binding = createHash("sha256").update(["1", a, p, w, ""].join("\n")).digest("hex");
-const cases = ["success", "read only", "pair", "world", "other operation", "duplicate", "version", "admin version", "missing flag", "duplicate operation", "swap operation", "copy",
+const delays = { success: 0, approval: 180000, boundary: 300000, stale: 300001, backwards: -1 };
+const accepted = ["success", "approval", "boundary"];
+const cases = [...accepted, "before expiry", "backwards", "read only", "pair", "world", "other operation", "duplicate", "version", "admin version", "missing flag", "duplicate operation", "swap operation", "copy",
   "save", "marker", "save drift", "copy drift", "directory drift", "denied", "stale", "rerun", "wrong role",
   "wrong sha", "changed body", "late drift", "conflict", "lost response", "bad readback", "bad tag"];
 for (const scenario of cases) {
@@ -68,7 +70,10 @@ for (const scenario of cases) {
     }
     runInNewContext(code, { process, execFileSync, createHash, randomUUID, Buffer,
       console: { log: x => log.push(x), error: x => log.push(x) },
-      Date: class extends Date { static now() { return t + (apply && scenario === "stale" ? 45001 : 0); } },
+      Date: class extends Date { static now() {
+        const checkedAt = scenario === "before expiry" ? t : t + 3600000;
+        return checkedAt + (apply ? delays[scenario] ?? 0 : 0);
+      } },
       appendFileSync: (_, value) => { proof = value.trim().slice(6); },
       writeFileSync: (_, value) => { staged = value; }, unlinkSync: () => { staged = undefined; } });
     return process.exitCode ?? 0;
@@ -77,8 +82,8 @@ for (const scenario of cases) {
   if (scenario === "changed body") raw += " ";
   if (scenario === "swap operation") raw = raw.replace(op, randomUUID());
   if (proof) result = stage("apply");
-  assert.equal(result, ["success", "read only"].includes(scenario) ? 0 : 1, scenario + " " + log.at(-1));
-  assert.equal(puts, ["success", "conflict", "lost response", "bad readback", "bad tag"].includes(scenario) ? 1 : 0, scenario);
+  assert.equal(result, [...accepted, "read only"].includes(scenario) ? 0 : 1, scenario + " " + log.at(-1));
+  assert.equal(puts, [...accepted, "conflict", "lost response", "bad readback", "bad tag"].includes(scenario) ? 1 : 0, scenario);
   assert.equal(staged, undefined);
   if (puts && scenario !== "conflict") assert.equal(raw, original.replace('"started"', '"failed-before-save"'));
   assert.ok([a, p, op, w, binding].every(value => !log.join("").includes(value)));

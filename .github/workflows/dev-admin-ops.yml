@@ -5,7 +5,7 @@ on:
       action:
         required: true
         type: choice
-        options: [select, provision, upload-bundle, enroll, activate, arm-reset, revoke, disable]
+        options: [select, provision, upload-bundle, enroll, activate, arm-reset, revoke, disable, check-reset]
       version:
         description: Expected private member version for grant, enrollment, activation or revocation
         type: string
@@ -15,8 +15,60 @@ concurrency:
   group: api-refs/heads/dev
   cancel-in-progress: false
 jobs:
+  approve-check:
+    if: github.repository == 'mycloudaccount/ks-game-server' && github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch' && inputs.action == 'check-reset'
+    environment: dev-admin-activate
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      binding: ${{ steps.bind.outputs.binding }}
+    steps:
+      - id: bind
+        env:
+          DEPLOYED: ${{ vars.APPROVED_SERVER_SHA }}
+          OP: ${{ secrets.OPERATOR_SUB }}
+          PLAYER: ${{ secrets.RESET_PLAYER_SUB }}
+          WORLD: ${{ secrets.RESET_WORLD }}
+        run: |
+          set -eu
+          test "$DEPLOYED" = 8a8e98c941d6f2347465062fa969cee261f0c68e
+          test -n "$OP" && test -n "$PLAYER" && test -n "$WORLD" || exit 1
+          printf 'binding=%s\n' "$(printf '%s\n' "$GITHUB_RUN_ID" "$OP" "$PLAYER" "$WORLD" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+  check-reset:
+    needs: approve-check
+    environment: dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+          allowed-account-ids: '897154406373'
+          inline-session-policy: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"arn:aws:iam::897154406373:role/cdk-hnb659fds-lookup-role-897154406373-us-east-1"}]}'
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
+        with:
+          role-to-assume: arn:aws:iam::897154406373:role/cdk-hnb659fds-lookup-role-897154406373-us-east-1
+          aws-region: us-east-1
+          role-chaining: true
+          role-skip-session-tagging: true
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":[
+            "arn:aws:s3:::kingdom-stack-dev-admin-897154406373/directory/v1.json",
+            "arn:aws:s3:::kingdom-stack-dev-admin-897154406373/recovery/*",
+            "arn:aws:s3:::kingdom-stack-dev-897154406373/user-preferences/preferences/users/*/world-memory/*.json"]}]}
+      - name: Check the single pending reset without printing private records
+        env:
+          BINDING: ${{ needs.approve-check.outputs.binding }}
+        run: node infra/aws/verify/check-reset-195.mjs
   owner:
-    if: github.repository == 'mycloudaccount/ks-game-server' && github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch'
+    if: github.repository == 'mycloudaccount/ks-game-server' && github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch' && inputs.action != 'check-reset'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     environment: ${{ (inputs.action == 'activate' || inputs.action == 'arm-reset') && 'dev-admin-activate' || (inputs.action == 'revoke' || inputs.action == 'disable') && 'dev-admin-revoke' || 'dev-admin-ops' }}

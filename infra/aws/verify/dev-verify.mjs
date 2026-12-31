@@ -259,6 +259,10 @@ function parameters(summary, failures, observed) {
   const list = r.value.Parameters ?? [];
   observed.params = list;
   const short = (n) => n.slice(TARGET.configPath.length + 1);
+  // Disabled rollout only. Even a bootstrap selector can enable directory access.
+  if (list.some((p) => /^AdminPilot(?:\/|__|:|$)/i.test(short(p.Name)))) {
+    failures.push("AdminPilot parameter override present during disabled rollout");
+  }
   summary.parameters = {
     flags: Object.fromEntries(list.filter((p) => flagName(p.Name) && (p.Type ?? "String") === "String").map((p) => [short(p.Name), isTrue(p.Value)]).sort()),
     creatorAllowlistEntries: list.filter((p) => /AllowedOwners/.test(p.Name)).reduce((n, p) => n + String(p.Value).split(",").filter((s) => s.trim()).length, 0),

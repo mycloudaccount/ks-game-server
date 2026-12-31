@@ -74,12 +74,27 @@ internal static class PilotChecks
             ("Cognito:ClientId", "prod-client", "with another app client"),
             ("Cognito:PublicOrigin", "https://kingdomstack.org", "with another public origin"),
             ("Identity:Mode", "Configured", "without Cognito identity"),
-            ("AdminPilot:Mode", "reset", "in any mode but read-only"),
+            ("AdminPilot:Mode", "reset", "with unrestricted reset mode"),
             ("AdminPilot:Mode", null, "with no mode"),
             ("AdminPilot:Bucket", null, "without a private bucket"),
             ("AzureBlobProxy:UserGamesStorageBaseUrl", "s3://" + AdminComposition.DevBucket, "when the private bucket is also a player-data bucket"),
         })
             Check(Refusal(With(key, value)) is { } message && message.Contains("Refusing to start"), "enabled, refuses to start " + label);
+        var actor = new Member(admin.Id, "operator@example.invalid", true, Admin: true);
+        var player = new Member(target.Id, "player@example.invalid", true, Test: true);
+        var digest = AdminComposition.SubjectHash(actor.Id);
+        var mode = $"reset-one:{digest}:{AdminComposition.SubjectHash(player.Id)}:forest:{DateTimeOffset.UtcNow.ToUnixTimeSeconds()+900}";
+        var permit = ResetPermit.Parse(mode);
+        Check(permit.Allows(actor, player, "reset", "forest") &&
+            !permit.Allows(actor, player, "reset", "ridge") &&
+            !permit.Allows(actor, player with { Id = guest.Id }, "reset", "forest") &&
+            !permit.Allows(actor, player with { Version = 1 }, "reset", "forest") &&
+            !permit.Allows(actor, player, "unmark", null) &&
+            !(permit with { Until = 0 }).Allows(actor, player, "reset", "forest"),
+            "reset permit binds one player, one world, first version and expiry");
+        Check(Refusal(With("AdminPilot:Mode", mode)) != null &&
+            Refusal(new(Valid) { ["AdminPilot:Mode"] = mode, ["AdminPilot:BootstrapSubjectSha256"] = digest }) == null,
+            "only a matching bootstrap operator can arm the window");
         var composed = Builder(Valid);
         composed.AddAdminPilot();
         Check(Refusal(Valid) == null && composed.Services.Any(d => d.ServiceType == typeof(IAdminStepUp) && d.ImplementationType == typeof(PasskeyStepUp)) &&

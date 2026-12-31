@@ -23,7 +23,7 @@ try
     var action = args[0];
     var role = action switch {
         "select" or "provision" or "enroll" or "upload-bundle" => "ops",
-        "activate" => "activate",
+        "activate" or "arm-reset" => "activate",
         "revoke" => "revoke",
         _ => throw new InvalidOperationException()
     };
@@ -41,7 +41,21 @@ try
         var subject = Env("OPERATOR_SUB");
         if (!Guid.TryParseExact(subject, "D", out var id) || id.ToString("D") != subject) throw new InvalidOperationException();
         var directory = new AdminDirectory(store, "dev");
-        if (action == "select")
+        if (action == "arm-reset")
+        {
+            var player = Env("RESET_PLAYER_SUB");
+            var world = Env("RESET_WORLD");
+            var state = await directory.Read();
+            if (!Guid.TryParseExact(player, "D", out var playerId) || playerId.ToString("D") != player ||
+                state.Members.ContainsKey(player) || !long.TryParse(Env("EXPECTED_VERSION"), out var version) ||
+                state.Members.GetValueOrDefault(subject) is not { Admin: true, Verified: true, Test: false } op ||
+                op.Version != version || state.Passkeys?.GetValueOrDefault(subject)?.Length is not > 0)
+                throw new InvalidOperationException();
+            var mode = $"reset-one:{AdminComposition.SubjectHash(subject)}:{AdminComposition.SubjectHash(player)}:{world}:{DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1800}";
+            ResetPermit.Parse(mode);
+            File.AppendAllText(Env("GITHUB_OUTPUT"), "mode=" + mode + "\n");
+        }
+        else if (action == "select")
         {
             // Seed only a missing empty document. A missing S3 object can return 403 without ListBucket.
             var empty = new DirectoryState("dev", Guid.NewGuid(), [], []);

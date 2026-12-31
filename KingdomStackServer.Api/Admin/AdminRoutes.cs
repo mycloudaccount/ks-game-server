@@ -81,13 +81,16 @@ public static class AdminRoutes
         var routes = app.MapGroup("").AddEndpointFilter((call, next) => Authorize(call, next, true));
         app.MapGet("/admin/{**route}", (string? route, CancellationToken ct) => asset(route, ct))
             .AddEndpointFilter((call, next) => Authorize(call, next, false, shell: true));
+        var permit = app.Services.GetService<ResetPermit>();
         IResult? ReadOnly() => readOnly
             ? Results.Json(new { message = "The Admin pilot is read-only. Changes need a separate approval." }, statusCode: 403)
             : null;
         const string path = "/api/admin/users";
         routes.MapGet(path, (HttpContext c) => Results.Ok(new {
             environment = directory.Realm == "dev" ? "DEV" : "DEV · FIXTURE",
-            readOnly,
+            readOnly = readOnly && !(permit is { Active: true } &&
+                permit.Operator == AdminComposition.SubjectHash(Current(c).Actor.Id) &&
+                Current(c).Directory.Members.Values.Any(t => permit.Allows(Current(c).Actor, t, "reset", permit.World))),
             users = Current(c).Directory.Members.Values
         }));
         routes.MapGet(path + "/{id}", async (HttpContext c, string id, CancellationToken ct) =>
@@ -107,8 +110,9 @@ public static class AdminRoutes
         });
         routes.MapPost(path + "/{id}", async (HttpContext c, string id, Command input, CancellationToken ct) =>
         {
-            if (ReadOnly() is { } refused) return refused;
             var (actor, state, proof) = Current(c);
+            if (readOnly && (permit == null || !state.Members.TryGetValue(id, out var selected) ||
+                !permit.Allows(actor, selected, input.Action, input.World))) return ReadOnly()!;
             if (!state.Members.TryGetValue(id, out var target)) return Results.NotFound();
             if (target.Admin || actor.Id == id || input.Action is not ("mark" or "unmark" or "reset") ||
                 (input.Action == "mark" ? target.Test : !target.Test))
@@ -146,7 +150,7 @@ public static class AdminRoutes
                 return Results.Conflict(new { message = "Target or session changed. Review again." });
             }
             var operation = Guid.NewGuid();
-            if (!await directory.Admit(actor, proof, target, input.Action, input.World, operation, ct)) return Results.Conflict();
+            if (!await directory.Admit(actor, proof, target, input.Action, input.World, operation, ct, permit)) return Results.Conflict();
             if (world == null) return Results.NoContent();
             // Admission consumes the target version before I/O. On ambiguous failure keep
             // the durable started record for reconciliation. Never retry against a new ETag.

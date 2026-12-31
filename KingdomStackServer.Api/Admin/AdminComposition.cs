@@ -20,7 +20,7 @@ public interface IAdminStepUp
 /// #195 KS Admin dev pilot, OFF by default. A pinned bootstrap digest alone registers only the private directory.
 /// It cannot expose routes or change player names. Enabled, the pilot refuses to start
 /// unless every check holds: Cognito identity, the dev stage, the dev issuer, client and origin, a private bucket that
-/// no other setting uses, the read-only mode, and a registered step-up verifier.
+/// no other setting uses, a reviewed mode, and a registered step-up verifier.
 /// </summary>
 public static class AdminComposition
 {
@@ -51,7 +51,13 @@ public static class AdminComposition
         Require(config["Cognito:Authority"]?.TrimEnd('/') == DevAuthority, "needs the dev Cognito issuer.");
         Require(config["Cognito:ClientId"] == DevClientId, "needs the dev Cognito app client.");
         Require(config["Cognito:PublicOrigin"]?.TrimEnd('/') == DevOrigin, "needs the dev public origin.");
-        Require(section["Mode"] == "read-only", "only Mode=read-only is reviewed; changes need a separate approval.");
+        if (section["Mode"] != "read-only")
+        {
+            var permit = ResetPermit.Parse(section["Mode"]);
+            Require(!string.IsNullOrEmpty(digest) && digest == permit.Operator && enabled,
+                "reset needs the selected operator and active dev pilot.");
+            builder.Services.AddSingleton(permit);
+        }
         var bucket = section["Bucket"];
         Require(bucket == DevBucket, "needs the dedicated dev Admin bucket.");
         if (!string.IsNullOrEmpty(digest))
@@ -104,3 +110,24 @@ public static class AdminComposition
 }
 
 internal sealed record BootstrapSelector(string Digest);
+
+// Private, time-bounded override. No subject or email in SSM. Expiry is checked even on warm hosts.
+public sealed record ResetPermit(string Operator, string Player, string World, long Until)
+{
+    public static ResetPermit Parse(string? mode)
+    {
+        static bool Digest(string s) => s.Length == 64 && s.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+        if (mode?.Split(':') is not ["reset-one", var op, var player, var world, var expiry] ||
+            !Digest(op) || !Digest(player) || op == player || !KingdomStack.World.SceneIds.IsValid(world) ||
+            !long.TryParse(expiry, out var until) || until > DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1800)
+            throw new InvalidOperationException("Invalid Admin pilot mode. Refusing to start.");
+        return new(op, player, world, until);
+    }
+
+    public bool Active => DateTimeOffset.UtcNow.ToUnixTimeSeconds() < Until;
+    public bool MatchesPlayer(string id) => Active && Player == AdminComposition.SubjectHash(id);
+    public bool Allows(Member actor, Member target, string action, string? world) =>
+        action == "reset" && world == World && actor.Admin && actor.Verified &&
+        Operator == AdminComposition.SubjectHash(actor.Id) && MatchesPlayer(target.Id) &&
+        target is { Admin: false, Test: true, Verified: true, Version: 0 };
+}

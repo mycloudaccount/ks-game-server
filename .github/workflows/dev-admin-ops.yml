@@ -5,7 +5,7 @@ on:
       action:
         required: true
         type: choice
-        options: [select, provision, upload-bundle, enroll, activate, revoke, disable]
+        options: [select, provision, upload-bundle, enroll, activate, arm-reset, revoke, disable]
       version:
         description: Expected private member version for grant, enrollment, activation or revocation
         type: string
@@ -19,14 +19,14 @@ jobs:
     if: github.repository == 'mycloudaccount/ks-game-server' && github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 12
-    environment: ${{ inputs.action == 'activate' && 'dev-admin-activate' || (inputs.action == 'revoke' || inputs.action == 'disable') && 'dev-admin-revoke' || 'dev-admin-ops' }}
+    environment: ${{ (inputs.action == 'activate' || inputs.action == 'arm-reset') && 'dev-admin-activate' || (inputs.action == 'revoke' || inputs.action == 'disable') && 'dev-admin-revoke' || 'dev-admin-ops' }}
     permissions:
       contents: read
       id-token: write
     env:
       ACTION: ${{ inputs.action }}
       APPROVED_SHA: ${{ vars.APPROVED_SERVER_SHA }}
-      PILOT_GATE: ${{ inputs.action == 'activate' && 'dev-admin-activate' || (inputs.action == 'revoke' || inputs.action == 'disable') && 'dev-admin-revoke' || 'dev-admin-ops' }}
+      PILOT_GATE: ${{ (inputs.action == 'activate' || inputs.action == 'arm-reset') && 'dev-admin-activate' || (inputs.action == 'revoke' || inputs.action == 'disable') && 'dev-admin-revoke' || 'dev-admin-ops' }}
       EDITOR_SHA: 95542ff4fdafb76f3f34d8010f5c4cc01e132575
       AWS_PAGER: ""
     steps:
@@ -34,7 +34,7 @@ jobs:
         run: |
           set -eu
           test "$APPROVED_SHA" = "$GITHUB_SHA"
-          case "$ACTION" in select|provision|upload-bundle|enroll|activate|revoke|disable) ;; *) exit 1 ;; esac
+          case "$ACTION" in select|provision|upload-bundle|enroll|activate|arm-reset|revoke|disable) ;; *) exit 1 ;; esac
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         if: inputs.action != 'disable'
         with:
@@ -82,6 +82,8 @@ jobs:
         if: inputs.action != 'disable'
         env:
           OPERATOR_SUB: ${{ secrets.OPERATOR_SUB }}
+          RESET_PLAYER_SUB: ${{ inputs.action == 'arm-reset' && secrets.RESET_PLAYER_SUB || '' }}
+          RESET_WORLD: ${{ inputs.action == 'arm-reset' && secrets.RESET_WORLD || '' }}
           EXPECTED_VERSION: ${{ inputs.version }}
         run: dotnet tools/AdminOps/bin/Release/net10.0/AdminOps.dll "$ACTION"
       - name: Select only the approved subject
@@ -95,11 +97,19 @@ jobs:
       - name: Activate read-only routes after separate approval
         if: inputs.action == 'activate'
         run: aws ssm put-parameter --name /kingdom-stack/dev/config/AdminPilot/Enabled --type String --value true --overwrite >/dev/null
+      - name: Arm one disposable-player reset for at most 30 minutes
+        if: inputs.action == 'arm-reset'
+        env:
+          MODE: ${{ steps.owner.outputs.mode }}
+        run: |
+          set -eu
+          test -n "$MODE"
+          aws ssm put-parameter --name /kingdom-stack/dev/config/AdminPilot/Mode --type String --value "$MODE" --no-overwrite >/dev/null
       - name: Restore disabled defaults
         if: inputs.action == 'disable'
         run: |
           set -eu
-          for key in Enabled BootstrapSubjectSha256; do
+          for key in Mode Enabled BootstrapSubjectSha256; do
             if ! message=$(aws ssm delete-parameter --name "/kingdom-stack/dev/config/AdminPilot/$key" 2>&1); then
               [[ "$message" == *"(ParameterNotFound)"* ]] || exit 1
             fi

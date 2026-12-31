@@ -71,12 +71,18 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
     }
 
     // Trusted identity import only. No public account creation or role-grant endpoint.
-    public Task<bool> Register(string subject, string email, bool verified, CancellationToken ct = default)
+    public Task<bool> Register(string subject, string email, bool verified, CancellationToken ct = default, ResetPermit? permit = null)
     {
         if (!Guid.TryParseExact(subject, "D", out var id) || subject != id.ToString("D") || string.IsNullOrWhiteSpace(email))
             throw new ArgumentException("Invalid identity record.");
-        return Update(s => s.Members.TryAdd(subject, new(subject, email, verified))
-            ? new(DateTimeOffset.UtcNow, "identity", subject, "register", null, "ok", Guid.NewGuid()) : null, ct);
+        return Update(s =>
+        {
+            var test = permit != null && permit.Operator != AdminComposition.SubjectHash(subject);
+            if (test && (!verified || !permit!.MatchesPlayer(subject) || !s.Members.Values.Any(m =>
+                m.Admin && m.Verified && !m.Test && AdminComposition.SubjectHash(m.Id) == permit.Operator))) return null;
+            return s.Members.TryAdd(subject, new(subject, email, verified, Test: test))
+                ? new(DateTimeOffset.UtcNow, "identity", subject, test ? "register-test" : "register", null, "ok", Guid.NewGuid()) : null;
+        }, ct);
     }
 
     public Task<bool> Provision(string ownerId, string expectedRealm, string subject, long expectedVersion,
@@ -106,8 +112,9 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
             ? new(DateTimeOffset.UtcNow, actor, target, reason, null, "denied", Guid.NewGuid()) : null, ct);
 
     internal Task<bool> Admit(Member actor, AdminSession proof, Member target, string action, string? world, Guid operation,
-        CancellationToken ct) => Update(s =>
+        CancellationToken ct, ResetPermit? permit = null) => Update(s =>
     {
+        if (permit != null && !permit.Allows(actor, target, action, world)) return null;
         if (!actor.Admin || !actor.Verified || !proof.ValidFor(Realm, actor) || target.Admin || actor.Id == target.Id ||
             s.Members.GetValueOrDefault(actor.Id) != actor || s.Members.GetValueOrDefault(target.Id) != target ||
             action is not ("mark" or "unmark" or "reset") || (action == "mark" ? target.Test : !target.Test) ||

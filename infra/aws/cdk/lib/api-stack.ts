@@ -234,6 +234,7 @@ function handler(event) {
       const bundle = adminBucket.arnForObjects("admin-ui/*");
       fn.addToRolePolicy(new iam.PolicyStatement({ actions: ["s3:GetObject"], resources: [directory, bundle] }));
       fn.addToRolePolicy(new iam.PolicyStatement({ actions: ["s3:PutObject"], resources: [directory] }));
+      fn.addToRolePolicy(new iam.PolicyStatement({ actions: ["s3:PutObject"], resources: [adminBucket.arnForObjects("recovery/*")] }));
       const issuer = "token.actions.githubusercontent.com";
       for (const gate of ["ops", "activate", "revoke"] as const) {
         const role = new iam.Role(this, "Pilot-" + gate, {
@@ -249,11 +250,12 @@ function handler(event) {
           role.addToPolicy(new iam.PolicyStatement({ actions, resources }));
         const selector = parameterArn(configPath + "/AdminPilot/BootstrapSubjectSha256");
         const enabled = parameterArn(configPath + "/AdminPilot/Enabled");
+        const mode = parameterArn(configPath + "/AdminPilot/Mode");
         allow(["s3:GetObject"], gate === "revoke" ? [directory] : [directory, bundle]);
         if (gate !== "activate") allow(["s3:PutObject"], gate === "ops" ? [directory, bundle] : [directory]);
         if (gate === "ops") allow(["ssm:PutParameter"], [selector]);
-        if (gate === "activate") allow(["ssm:PutParameter"], [enabled]);
-        if (gate === "revoke") allow(["ssm:DeleteParameter"], [enabled, selector]);
+        if (gate === "activate") allow(["ssm:PutParameter"], [enabled, mode]);
+        if (gate === "revoke") allow(["ssm:DeleteParameter"], [mode, enabled, selector]);
       }
       fn.addEnvironment("AdminPilot__Enabled", "false");
       fn.addEnvironment("AdminPilot__Mode", "read-only");

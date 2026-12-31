@@ -213,7 +213,13 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
 
     internal async Task Backup(Guid operation, byte[] protectedMemory, CancellationToken ct)
     {
-        await store.UploadAsync($"recovery/{operation:N}", protectedMemory,
+        var path = $"recovery/{operation:N}";
+        if (store is S3BlobStore s3)
+        {
+            await s3.CreateOnlyAsync(path, protectedMemory, ct);
+            return;
+        }
+        await store.UploadAsync(path, protectedMemory,
             new BlobWriteOptions("application/octet-stream", null, BlobWriteCondition.IfNotExists), ct);
     }
 

@@ -29,7 +29,7 @@ public static class AdminRoutes
     public sealed record Command(string Action, string? World, string? Ticket, string? Confirm);
     public sealed record NameRequest(string ShortName);
     private sealed record Plan(string Actor, long Grant, Guid Session, string Target, long Version, string Action,
-        string? World, string? Publication, string? ETag);
+        string? World, string? Publication, string? ETag, long? PermitUntil);
     private sealed record Access(Member Actor, DirectoryState Directory, AdminSession? Proof);
     private static Access Current(HttpContext c) => (Access)c.Items[typeof(Access)]!;
 
@@ -114,6 +114,8 @@ public static class AdminRoutes
             if (readOnly && (permit == null || !state.Members.TryGetValue(id, out var selected) ||
                 !permit.Allows(actor, selected, input.Action, input.World))) return ReadOnly()!;
             if (!state.Members.TryGetValue(id, out var target)) return Results.NotFound();
+            if (permit != null && state.Events.Any(e => e.Target == id && e.Outcome == "started"))
+                return Results.Conflict(new { message = "Previous reset unresolved. Reconcile before continuing." });
             if (target.Admin || actor.Id == id || input.Action is not ("mark" or "unmark" or "reset") ||
                 (input.Action == "mark" ? target.Test : !target.Test))
             {
@@ -134,7 +136,7 @@ public static class AdminRoutes
                 if (blob == null) return Results.Conflict();
             }
             var plan = new Plan(actor.Id, actor.Version, proof!.Session, id, target.Version, input.Action, input.World,
-                world?.Version, blob?.Properties.ETag);
+                world?.Version, blob?.Properties.ETag, permit?.Until);
             var phrase = input.Action.ToUpperInvariant();
             if (input.Ticket == null)
             {

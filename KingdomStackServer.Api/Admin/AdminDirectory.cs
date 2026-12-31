@@ -6,7 +6,7 @@ namespace KingdomStackServer.Api.Admin;
 // Private store, separate from user-controlled preferences. One conditional document
 // is the serialization boundary for a small internal directory and its name index.
 public sealed record Member(string Id, string Email, bool Verified, string? ShortName = null,
-    bool Admin = false, bool Test = false, long Version = 0);
+    bool Admin = false, bool Test = false, long Version = 0, string? ResetWorld = null);
 public sealed record DirectoryEvent(DateTimeOffset At, string Actor, string Target, string Action,
     string? World, string Outcome, Guid Operation);
 public sealed record PasskeyCredential(string Id, byte[] PublicKey, uint SignCount, DateTimeOffset Added);
@@ -78,9 +78,9 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
         return Update(s =>
         {
             var test = permit != null && permit.Operator != AdminComposition.SubjectHash(subject);
-            if (test && (!verified || !permit!.MatchesPlayer(subject) || !s.Members.Values.Any(m =>
+            if (test && (!verified || !permit!.MatchesPlayer(subject) || s.Members.Values.Any(m => m.Test) || !s.Members.Values.Any(m =>
                 m.Admin && m.Verified && !m.Test && AdminComposition.SubjectHash(m.Id) == permit.Operator))) return null;
-            return s.Members.TryAdd(subject, new(subject, email, verified, Test: test))
+            return s.Members.TryAdd(subject, new(subject, email, verified, Test: test, ResetWorld: test ? permit!.World : null))
                 ? new(DateTimeOffset.UtcNow, "identity", subject, test ? "register-test" : "register", null, "ok", Guid.NewGuid()) : null;
         }, ct);
     }
@@ -114,7 +114,7 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
     internal Task<bool> Admit(Member actor, AdminSession proof, Member target, string action, string? world, Guid operation,
         CancellationToken ct, ResetPermit? permit = null) => Update(s =>
     {
-        if (permit != null && !permit.Allows(actor, target, action, world)) return null;
+        if (permit != null && (!s.SessionActive(actor.Id, proof.Session) || !permit.Allows(actor, target, action, world))) return null;
         if (!actor.Admin || !actor.Verified || !proof.ValidFor(Realm, actor) || target.Admin || actor.Id == target.Id ||
             s.Members.GetValueOrDefault(actor.Id) != actor || s.Members.GetValueOrDefault(target.Id) != target ||
             action is not ("mark" or "unmark" or "reset") || (action == "mark" ? target.Test : !target.Test) ||

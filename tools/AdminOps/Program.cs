@@ -47,12 +47,12 @@ try
             var world = Env("RESET_WORLD");
             var state = await directory.Read();
             if (!Guid.TryParseExact(player, "D", out var playerId) || playerId.ToString("D") != player ||
-                state.Members.ContainsKey(player) || !long.TryParse(Env("EXPECTED_VERSION"), out var version) ||
+                !long.TryParse(Env("EXPECTED_VERSION"), out var version) ||
                 state.Members.GetValueOrDefault(subject) is not { Admin: true, Verified: true, Test: false } op ||
                 op.Version != version || state.Passkeys?.GetValueOrDefault(subject)?.Length is not > 0)
                 throw new InvalidOperationException();
             var mode = $"reset-one:{AdminComposition.SubjectHash(subject)}:{AdminComposition.SubjectHash(player)}:{world}:{DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1800}";
-            ResetPermit.Parse(mode);
+            if (!ResetPermit.Parse(mode).CanArm(state, player)) throw new InvalidOperationException();
             File.AppendAllText(Env("GITHUB_OUTPUT"), "mode=" + mode + "\n");
         }
         else if (action == "select")

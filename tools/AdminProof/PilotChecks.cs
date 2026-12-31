@@ -81,17 +81,24 @@ internal static class PilotChecks
         })
             Check(Refusal(With(key, value)) is { } message && message.Contains("Refusing to start"), "enabled, refuses to start " + label);
         var actor = new Member(admin.Id, "operator@example.invalid", true, Admin: true);
-        var player = new Member(target.Id, "player@example.invalid", true, Test: true);
+        var player = new Member(target.Id, "player@example.invalid", true, Test: true, ResetWorld: "forest");
         var digest = AdminComposition.SubjectHash(actor.Id);
         var mode = $"reset-one:{digest}:{AdminComposition.SubjectHash(player.Id)}:forest:{DateTimeOffset.UtcNow.ToUnixTimeSeconds()+900}";
         var permit = ResetPermit.Parse(mode);
         Check(permit.Allows(actor, player, "reset", "forest") &&
             !permit.Allows(actor, player, "reset", "ridge") &&
             !permit.Allows(actor, player with { Id = guest.Id }, "reset", "forest") &&
-            !permit.Allows(actor, player with { Version = 1 }, "reset", "forest") &&
+            permit.Allows(actor, player with { Version = 1 }, "reset", "forest") &&
             !permit.Allows(actor, player, "unmark", null) &&
             !(permit with { Until = 0 }).Allows(actor, player, "reset", "forest"),
-            "reset permit binds one player, one world, first version and expiry");
+            "fresh resets remain bound to one player, one world and expiry");
+        var registered = new DirectoryState("dev", Guid.NewGuid(), new() { [player.Id] = player with { Version = 2 } }, []);
+        Check(permit.CanArm(registered, player.Id) &&
+            !(permit with { World = "ridge" }).CanArm(registered, player.Id) &&
+            !(permit with { Player = AdminComposition.SubjectHash(guest.Id) }).CanArm(registered, guest.Id),
+            "renewal accepts the same pair only");
+        registered.Events.Add(new(DateTimeOffset.UtcNow, actor.Id, player.Id, "reset", "forest", "started", Guid.NewGuid()));
+        Check(!permit.CanArm(registered, player.Id), "unresolved reset blocks renewal");
         Check(Refusal(With("AdminPilot:Mode", mode)) != null &&
             Refusal(new(Valid) { ["AdminPilot:Mode"] = mode, ["AdminPilot:BootstrapSubjectSha256"] = digest }) == null,
             "only a matching bootstrap operator can arm the window");

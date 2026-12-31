@@ -203,7 +203,7 @@ internal static class OidcChecks
         await Login(Guid.NewGuid().ToString(), "control@example.invalid");
         var disposable = await Login(playerSub, "scout@example.invalid");
         var armedState = await directory.Read();
-        Check(armedState.Members.Count == 2 && armedState.Members[playerSub] is { Test: true, Admin: false, Version: 0 } &&
+        Check(armedState.Members.Count == 2 && armedState.Members[playerSub] is { Test: true, Admin: false, Version: 0, ResetWorld: "forest" } &&
             (int)(await Send(disposable, HttpMethod.Get, "/api/admin/users")).StatusCode == 403,
             "only the designated verified player joins as test and cannot enter Admin");
         client = active;

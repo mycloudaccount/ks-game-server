@@ -126,8 +126,15 @@ public sealed record ResetPermit(string Operator, string Player, string World, l
 
     public bool Active => DateTimeOffset.UtcNow.ToUnixTimeSeconds() < Until;
     public bool MatchesPlayer(string id) => Active && Player == AdminComposition.SubjectHash(id);
+    public bool CanArm(DirectoryState state, string player)
+    {
+        if (!MatchesPlayer(player) || state.Events.Any(e => e.Target == player && e.Outcome == "started") ||
+            state.Members.Values.Any(m => m.Test && m.Id != player)) return false;
+        return !state.Members.TryGetValue(player, out var member) || Eligible(member);
+    }
+    private bool Eligible(Member target) =>
+        target is { Admin: false, Test: true, Verified: true } && target.ResetWorld == World && MatchesPlayer(target.Id);
     public bool Allows(Member actor, Member target, string action, string? world) =>
         action == "reset" && world == World && actor.Admin && actor.Verified &&
-        Operator == AdminComposition.SubjectHash(actor.Id) && MatchesPlayer(target.Id) &&
-        target is { Admin: false, Test: true, Verified: true, Version: 0 };
+        Operator == AdminComposition.SubjectHash(actor.Id) && Eligible(target);
 }

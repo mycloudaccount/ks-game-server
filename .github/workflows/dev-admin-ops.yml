@@ -97,14 +97,14 @@ jobs:
       - name: Activate read-only routes after separate approval
         if: inputs.action == 'activate'
         run: aws ssm put-parameter --name /kingdom-stack/dev/config/AdminPilot/Enabled --type String --value true --overwrite >/dev/null
-      - name: Arm one disposable-player reset for at most 30 minutes
+      - name: Open or renew the designated player and world for 30 minutes
         if: inputs.action == 'arm-reset'
         env:
           MODE: ${{ steps.owner.outputs.mode }}
         run: |
           set -eu
           test -n "$MODE"
-          aws ssm put-parameter --name /kingdom-stack/dev/config/AdminPilot/Mode --type String --value "$MODE" --no-overwrite >/dev/null
+          aws ssm put-parameter --name /kingdom-stack/dev/config/AdminPilot/Mode --type String --value "$MODE" --overwrite >/dev/null
       - name: Restore disabled defaults
         if: inputs.action == 'disable'
         run: |

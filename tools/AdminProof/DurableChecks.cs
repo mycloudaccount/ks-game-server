@@ -118,15 +118,19 @@ internal static class DurableChecks
             (int)(await player.PutAsJsonAsync(forest, new { })).StatusCode == 412, "stale bound and legacy writes fenced");
         Check(ridge == await player.GetStringAsync("/api/worlds/ridge/memory") && control == await owner.GetStringAsync(forest),
             "other world and player unchanged");
+        var again = await Preview("reset", "forest");
+        var repeatResults = await Task.WhenAll(Act(again), Act(again));
+        Check(repeatResults.Count(a => a.IsSuccessStatusCode) == 1 && repeatResults.Count(a => (int)a.StatusCode == 409) == 1 &&
+            (int)(await Act(reset)).StatusCode == 409, "fresh second preview admits once, old confirmation stays invalid");
         var outdated = await Preview("reset", "forest");
         Check((await Act(await Preview("unmark"))).IsSuccessStatusCode && (int)(await Act(outdated)).StatusCode == 403,
             "unmark fences outstanding reset");
         var after = await Reopen().Read();
         Check(new[] { "step-up", "eligibility", "confirmation" }.All(action =>
             after.Events.Any(e => e.Action == action && e.Outcome == "denied")), "persist redacted privileged denials");
-        Check(!after.Members[target.Id].Test && after.Events.Count(e => e.Action == "reset" && e.Outcome == "ok") == 1
+        Check(!after.Members[target.Id].Test && after.Events.Count(e => e.Action == "reset" && e.Outcome == "ok") == 2
             && !JsonSerializer.Serialize(after.Events).Contains('@'), "audit and unmark persisted without email in audit");
-        var operation = after.Events.Single(e => e.Action == "reset").Operation;
+        var operation = after.Events.First(e => e.Action == "reset").Operation;
         var backup = await store.DownloadAsync($"recovery/{operation:N}", default) ?? throw new InvalidOperationException();
         var restore = keys.CreateProtector("KS.Admin.Recovery.v1", "dev", target.Id, "forest", operation.ToString("N"))
             .ToTimeLimitedDataProtector().Unprotect(backup.Content.ToArray(), out var expiry);

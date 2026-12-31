@@ -31,6 +31,9 @@ const dist = Object.values(pilot.Resources).find((r) => r.Type === "AWS::CloudFr
 const behaviors = dist.Properties.DistributionConfig.CacheBehaviors.map((b: any) => b.PathPattern);
 check(behaviors.includes("/admin") && behaviors.includes("/admin/*") && behaviors.indexOf("/admin/*") < behaviors.indexOf("/api/*"), "/admin and /admin/* go to the API, uncached");
 const policies = JSON.stringify(Object.values(pilot.Resources).filter((r) => r.Type === "AWS::IAM::Policy"));
+const recovery = Object.values(pilot.Resources).flatMap(r => r.Properties?.PolicyDocument?.Statement ?? [])
+  .filter(s => JSON.stringify(s).includes("recovery/*"));
+check(recovery.length === 1 && recovery[0].Action === "s3:PutObject", "write-only recovery prefix");
 check(!/s3:\*|cognito-idp/.test(policies), "no wildcard S3 actions and no Cognito administration permissions");
 check(bucket?.Properties.BucketName === "kingdom-stack-dev-admin-897154406373", "fixed dev bucket");
 for (const gate of ["ops", "activate", "revoke"]) {
@@ -43,6 +46,7 @@ for (const gate of ["ops", "activate", "revoke"]) {
     policy.includes("ssm:DeleteParameter") === (gate === "revoke") &&
     policy.includes("s3:PutObject") === (gate !== "activate") &&
     policy.includes("AdminPilot/Enabled") === (gate !== "ops") &&
+    policy.includes("AdminPilot/Mode") === (gate !== "ops") &&
     policy.includes("AdminPilot/BootstrapSubjectSha256") === (gate !== "activate"), gate + " isolated trust and scope");
 }
 let refused = false;

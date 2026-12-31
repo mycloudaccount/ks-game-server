@@ -127,14 +127,16 @@ public static class CognitoAuthentication
                         services.GetService<IAdminStepUp>() != null) AdminLogin.Mark(context.Properties);
                     var selector = services.GetService<BootstrapSelector>();
                     var principal = context.Principal;
+                    var permit = services.GetService<ResetPermit>();
                     if (selector != null && principal?.FindFirstValue("sub") is { } sub &&
-                        AdminSession.Bound(principal, "dev", sub) && AdminComposition.SubjectHash(sub) == selector.Digest &&
+                        AdminSession.Bound(principal, "dev", sub) &&
+                        (AdminComposition.SubjectHash(sub) == selector.Digest || permit?.MatchesPlayer(sub) == true) &&
                         principal.FindFirstValue("email_verified") == "true" && principal.FindFirstValue("email") is { } email)
                     {
                         try
                         {
                             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                            await services.GetRequiredService<AdminDirectory>().Register(sub, email, true, timeout.Token);
+                            await services.GetRequiredService<AdminDirectory>().Register(sub, email, true, timeout.Token, permit);
                         }
                         catch (Exception e) when (e is not OutOfMemoryException)
                         {

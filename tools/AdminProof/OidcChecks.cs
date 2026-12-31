@@ -37,7 +37,7 @@ internal static class OidcChecks
         var operatorSub = Guid.NewGuid().ToString();
         var playerSub = Guid.NewGuid().ToString();
         var s3 = MemoryS3.Create();
-        async Task<WebApplication> Host(bool enabled, bool selected)
+        async Task<WebApplication> Host(bool enabled, bool selected, string mode = "read-only")
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
             builder.WebHost.UseTestServer();
@@ -46,7 +46,7 @@ internal static class OidcChecks
             builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["Identity:Mode"] = "Cognito", ["Nakama:Stage"] = "dev",
-                ["AdminPilot:Enabled"] = enabled.ToString(), ["AdminPilot:Mode"] = "read-only",
+                ["AdminPilot:Enabled"] = enabled.ToString(), ["AdminPilot:Mode"] = mode,
                 ["AdminPilot:Bucket"] = AdminComposition.DevBucket,
                 ["AdminPilot:BootstrapSubjectSha256"] = selected ? AdminComposition.SubjectHash(operatorSub) : null,
                 ["Cognito:Authority"] = AdminComposition.DevAuthority,
@@ -166,6 +166,16 @@ internal static class OidcChecks
         await using var app = await Host(true, false);
         using var active = Connect(app);
         client = active;
+        foreach (var entry in new[] { "/admin", "/admin/" })
+        {
+            var start = await client.GetAsync(entry);
+            Check(start.StatusCode == HttpStatusCode.Found &&
+                start.Headers.Location?.OriginalString == "/api/auth/login?post_login_redirect_uri=%2Fadmin%2F",
+                $"signed-out {entry} starts Admin login without Fetch Metadata");
+        }
+        Check((await client.GetAsync("/api/admin/users")).StatusCode == HttpStatusCode.Unauthorized &&
+            (await client.GetAsync("/admin/assets/app.js")).StatusCode == HttpStatusCode.Unauthorized,
+            "anonymous API and asset requests remain denied");
         var player = await Login(playerSub, "scout@example.invalid");
         var op = await Login(operatorSub, "warden@example.invalid", admin: true);
         Check((int)(await Send(player, HttpMethod.Get, "/api/admin/session")).StatusCode == 403 &&
@@ -196,9 +206,27 @@ internal static class OidcChecks
         Check((int)logout.StatusCode == 302 && logout.Headers.Location!.Host == "fixture.invalid" &&
             (int)(await Send(copy, HttpMethod.Get, "/api/admin/users")).StatusCode == 403,
             "the product logout ends the Admin session: a copy of the cookie needs step-up again");
+        await using var armed = await Host(true, true,
+            $"reset-one:{AdminComposition.SubjectHash(operatorSub)}:{AdminComposition.SubjectHash(playerSub)}:forest:{DateTimeOffset.UtcNow.ToUnixTimeSeconds()+900}");
+        using var armedClient = Connect(armed);
+        client = armedClient;
+        await Login(Guid.NewGuid().ToString(), "control@example.invalid");
+        var disposable = await Login(playerSub, "scout@example.invalid");
+        var armedState = await directory.Read();
+        Check(armedState.Members.Count == 2 && armedState.Members[playerSub] is { Test: true, Admin: false, Version: 0, ResetWorld: "forest" } &&
+            (int)(await Send(disposable, HttpMethod.Get, "/api/admin/users")).StatusCode == 403,
+            "only the designated verified player joins as test and cannot enter Admin");
+        client = active;
         Check(await PilotOwner.Apply(directory, "owner", operatorSub, 1, "revoke") &&
             (await Send(copy, HttpMethod.Get, "/admin/")).StatusCode == HttpStatusCode.Forbidden,
             "owner revocation closes the shell even on an active host");
+        Check(!await PilotOwner.Apply(directory, "owner", operatorSub, 2, "activate") &&
+            await PilotOwner.Apply(directory, "owner", operatorSub, 2, "provision") &&
+            !await PilotOwner.Apply(directory, "owner", operatorSub, 1, "activate") &&
+            !await PilotOwner.Apply(directory, "owner", operatorSub, 3, "enroll") &&
+            await PilotOwner.Apply(directory, "owner", operatorSub, 3, "activate") &&
+            (int)(await Send(copy, HttpMethod.Get, "/api/admin/users")).StatusCode == 403,
+            "reviewed regrant uses the existing passkey without replacement or revival of the previous session");
         Check(!JsonSerializer.Serialize((await directory.Read()).Events).Contains('@'), "audit has no email");
         await app.StopAsync();
     }

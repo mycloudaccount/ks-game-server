@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using KingdomStackServer.Api.Admin;
 using KingdomStackServer.Api.Storage;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -85,6 +86,7 @@ public static class CognitoAuthentication
                     context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                     return Task.CompletedTask;
                 };
+                cookie.Events.OnSigningOut = KingdomStackServer.Api.Admin.AdminSignOut.Handle;
                 cookie.Events.OnRedirectToAccessDenied = context =>
                 {
                     context.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -103,6 +105,10 @@ public static class CognitoAuthentication
                 oidc.SaveTokens = false;
                 oidc.GetClaimsFromUserInfoEndpoint = false;
                 oidc.MapInboundClaims = false;
+                // Default claim actions strip these after OnTokenValidated. Keep the
+                // validated realm on the ticket for subsequent cookie requests.
+                oidc.ClaimActions.Remove("iss");
+                oidc.ClaimActions.Remove("aud");
                 oidc.TokenValidationParameters.NameClaimType = "email";
                 oidc.Scope.Clear();
                 oidc.Scope.Add("openid");
@@ -112,11 +118,39 @@ public static class CognitoAuthentication
                 oidc.CorrelationCookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
                 oidc.NonceCookie.SameSite = SameSiteMode.Lax;
                 oidc.NonceCookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+                // #195: mark the sign-in (time and a random login ID) for the Admin step-up; with the Admin pilot on,
+                // record the verified account in its private directory (from the validated token, never the client).
+                oidc.Events.OnTicketReceived = async context =>
+                {
+                    var services = context.HttpContext.RequestServices;
+                    if (context.ReturnUri == "/admin/" && context.Properties != null &&
+                        services.GetService<IAdminStepUp>() != null) AdminLogin.Mark(context.Properties);
+                    var selector = services.GetService<BootstrapSelector>();
+                    var principal = context.Principal;
+                    if (selector != null && principal?.FindFirstValue("sub") is { } sub &&
+                        AdminSession.Bound(principal, "dev", sub) && AdminComposition.SubjectHash(sub) == selector.Digest &&
+                        principal.FindFirstValue("email_verified") == "true" && principal.FindFirstValue("email") is { } email)
+                    {
+                        try
+                        {
+                            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                            await services.GetRequiredService<AdminDirectory>().Register(sub, email, true, timeout.Token);
+                        }
+                        catch (Exception e) when (e is not OutOfMemoryException)
+                        {
+                            services.GetRequiredService<ILoggerFactory>().CreateLogger("AdminBootstrap")
+                                .LogWarning("Private registration unavailable. No grant issued.");
+                        }
+                    }
+                };
                 oidc.Events.OnRedirectToIdentityProvider = context =>
                 {
                     // The API sits behind a proxy (Vite locally, CloudFront in production), so build the
                     // callback URL from the configured public origin rather than the request's Host.
                     context.ProtocolMessage.RedirectUri = options.ResolvePublicOrigin(context.Request) + CallbackPath;
+                    if (context.Properties.RedirectUri == "/admin/" &&
+                        context.HttpContext.RequestServices.GetService<IAdminStepUp>() != null)
+                        context.ProtocolMessage.Prompt = "login";
                     return Task.CompletedTask;
                 };
             });

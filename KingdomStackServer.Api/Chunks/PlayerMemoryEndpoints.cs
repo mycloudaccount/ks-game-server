@@ -16,6 +16,26 @@ public static class PlayerMemoryEndpoints
     private const string PositionKey = "positionrevision";
     private const string WriteId = "X-Memory-Write";
     private const string MetadataKey = "memoryrevision";
+    private const string ResetFence = "operatorreset";
+
+    // Only called after operator confirmation. Never delete the blob: "empty" would
+    // match clients that opened the world before the player first saved.
+    public static async Task ResetProgressAsync(IBlobStore store, string path, string expectedETag, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedETag);
+        if (expectedETag == "*") throw new ArgumentException("Expected a specific memory version.");
+        var metadata = new Dictionary<string, string>
+        {
+            [MetadataKey] = Guid.NewGuid().ToString("D"),
+            [ProgressKey] = Guid.NewGuid().ToString("D"),
+            [PositionKey] = Guid.NewGuid().ToString("D"),
+            [ResetFence] = "1"
+        };
+        var stored = JsonSerializer.SerializeToNode(WorldMemoryDocument.Empty, Json)!.AsObject();
+        stored["_storageRevision"] = Guid.NewGuid();
+        await store.UploadAsync(path, stored.ToJsonString(Json),
+            new BlobWriteOptions("application/json", metadata, BlobWriteCondition.IfMatch, expectedETag), ct);
+    }
     // #166: tells Explorer this server keeps Story Screens progress; sent on every GET and accepted PUT.
     private const string StoryScreensCapability = "X-Memory-Story-Screens";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -103,6 +123,9 @@ public static class PlayerMemoryEndpoints
             {
                 var blob = await store.DownloadAsync(path, ct);
                 var properties = blob?.Properties;
+                // Persist across later saves so even an old offline, unbound writer cannot undo a reset.
+                var fenced = properties?.Metadata.ContainsKey(ResetFence) == true;
+                if (fenced && !read && !bound) return Results.StatusCode(412);
                 var revision = properties?.Metadata.GetValueOrDefault(MetadataKey) ?? properties?.ETag ?? "empty";
                 var progress = properties?.Metadata.GetValueOrDefault(ProgressKey) ?? revision;
                 var position = properties?.Metadata.GetValueOrDefault(PositionKey) ?? revision;
@@ -153,6 +176,7 @@ public static class PlayerMemoryEndpoints
                 {
                     [MetadataKey] = next, [ProgressKey] = progress, [PositionKey] = position
                 };
+                if (fenced) metadata[ResetFence] = "1";
                 var options = properties is null
                     ? new BlobWriteOptions("application/json", metadata, BlobWriteCondition.IfNotExists)
                     : new BlobWriteOptions("application/json", metadata, BlobWriteCondition.IfMatch, properties.ETag);

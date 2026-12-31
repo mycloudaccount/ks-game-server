@@ -24,6 +24,8 @@ const shared = {
 new KingdomStackApiStack(app, "KingdomStackApiDev", {
   ...shared,
   stage: "dev",
+  // #195 provisions the private pilot infrastructure only. The API stays disabled.
+  adminPilot: true,
   bucketName: "kingdom-stack-dev-897154406373",
   // The SiteUrl output from the first deploy.
   publicOrigin: "https://dn2b9xiqserj6.cloudfront.net",

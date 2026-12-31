@@ -95,6 +95,9 @@ check(r.code === 0 && r.summary.result === "PASS" && r.summary.caller.role.start
 check(!r.out.includes(SECRET) && r.summary.function.otherVariables.includes("Cognito__ClientSecret"), "an environment variable's value is never printed, only its name");
 
 // 2. Flags: out-of-scope flag changes fail; false ones are reported as false.
+r = await verify("preflight", fixture({ params: [CATALOG, ["adminPilot/BootstrapSubjectSha256", SECRET]] }));
+check(r.code === 1 && r.summary.failures.some((f) => f.includes("AdminPilot parameter override")) && !r.out.includes(SECRET),
+  "disabled pilot rejects a bootstrap override without disclosing its value");
 r = await verify("preflight", fixture({ env: { PublishingCatalog__Enabled: "false", CreatorLibrary__Enabled: "TRUE" }, params: [["CuratedMedia/Enabled", "false"], ["CreatorLibrary/AllowedOwners", SCOPE]] }));
 allCalls.push(...r.calls);
 check(r.code === 1 && r.summary.failures.some((f) => f.startsWith("Stage B:")) && r.summary.function.flags.PublishingCatalog__Enabled === false && r.summary.parameters.flags["CuratedMedia/Enabled"] === false,

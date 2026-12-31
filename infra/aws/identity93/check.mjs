@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { retirementPlan } from "./retire.mjs";
 import { identityMode } from "../cdk/lib/identity-mode.ts";
@@ -25,4 +26,8 @@ assert.throws(() => identityMode("review", "legacy"));
 const job = readFileSync(new URL("./prepare.yml.example", import.meta.url), "utf8");
 assert.doesNotMatch(job, /execute-change-set|cdk deploy|update-user-pool-client|delete-stack|AWS_DEPLOY_ROLE_ARN/i);
 assert.match(job, /--change-set-type CREATE/);
+const digest = createHash("sha256").update(readFileSync(new URL("./identity.json", import.meta.url))).digest("hex");
+assert.ok(job.includes('test "$EXPECTED_TEMPLATE" = ' + digest));
+assert.ok(job.includes("describe-stacks") && job.indexOf("describe-stacks") < job.indexOf("create-change-set"));
+assert.doesNotMatch(job, /npm |npx |bin\/app/);
 console.log("PASS retirement exact delta, drift rejection, release pin and prepare-only commands");

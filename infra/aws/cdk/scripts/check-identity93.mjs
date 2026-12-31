@@ -26,6 +26,7 @@ assert.deepEqual(base.prod, prepare.prod);
 assert.deepEqual(prepare.identity, split.identity);
 const standalone = execFileSync(process.execPath, ["--import", "tsx", "bin/prepare93.ts"]);
 assert.deepEqual(JSON.parse(standalone), prepare.identity);
+assert.deepEqual(standalone, readFileSync("../identity93/identity.json"));
 console.log("Standalone identity template SHA256", createHash("sha256").update(standalone).digest("hex"));
 const resources = Object.values(split.identity.Resources);
 const get = type => resources.find(r => r.Type === "AWS::Cognito::" + type);

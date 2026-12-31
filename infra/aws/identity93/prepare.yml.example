@@ -28,12 +28,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Synthesize and verify only the identity template
-        working-directory: infra/aws/cdk
+          sparse-checkout: infra/aws/identity93/identity.json
+          sparse-checkout-cone-mode: false
+      - name: Verify reviewed identity template
         run: |
-          set -eu
-          npm ci --ignore-scripts --no-audit --no-fund
-          node --import tsx bin/prepare93.ts > "$RUNNER_TEMP/identity.json"
+          set -euo pipefail
+          test "$EXPECTED_TEMPLATE" = 5a13bbaf852d727c9f95022b96ec4549ce6b03ed1e27d091565b21881b5c7b5d
+          cp infra/aws/identity93/identity.json "$RUNNER_TEMP/identity.json"
           echo "$EXPECTED_TEMPLATE  $RUNNER_TEMP/identity.json" | sha256sum --check --status
       - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
         with:
@@ -46,6 +47,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$(aws sts get-caller-identity --query Account --output text)" = 897154406373
+          # Even an unexecuted CREATE leaves a stack in REVIEW_IN_PROGRESS.
+          if aws cloudformation describe-stacks --stack-name "$STACK" >/dev/null 2>"$RUNNER_TEMP/stack-check"; then
+            echo "Stack already exists. Stop for independent review."
+            exit 1
+          fi
+          grep -Fq "(ValidationError) when calling the DescribeStacks operation: Stack with id $STACK does not exist" "$RUNNER_TEMP/stack-check"
           name="prepare-$GITHUB_SHA-$GITHUB_RUN_ID"
           aws cloudformation create-change-set --stack-name "$STACK" --change-set-name "$name" \
             --change-set-type CREATE --template-body "file://$RUNNER_TEMP/identity.json" \

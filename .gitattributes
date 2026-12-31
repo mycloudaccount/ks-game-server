@@ -2,3 +2,4 @@
 tools/PlacementHttp/curated/curated-media-v1.json -text
 # The reviewable deployment patch must apply byte for byte.
 docs/proposals/*.patch -text
+infra/aws/identity93/identity.json text eol=lf

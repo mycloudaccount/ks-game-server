@@ -1,0 +1,50 @@
+name: Standalone production identity creation
+on: workflow_dispatch
+permissions: {}
+concurrency:
+  group: api-refs/heads/main
+  cancel-in-progress: false
+
+jobs:
+  create:
+    if: >-
+      github.repository == 'mycloudaccount/ks-game-server' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1
+    environment: prod
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      AWS_MAX_ATTEMPTS: '1'
+      AWS_PAGER: ''
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify approved run, parent, scope and bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_ROLE: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: python3 -I infra/aws/identity93/create.py check
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          allowed-account-ids: '897154406373'
+          aws-region: us-east-1
+          role-duration-seconds: 900
+          role-session-name: identity93-${{ github.run_id }}
+          disable-retry: true
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":["arn:aws:iam::897154406373:role/cdk-hnb659fds-deploy-role-897154406373-us-east-1","arn:aws:iam::897154406373:role/cdk-hnb659fds-lookup-role-897154406373-us-east-1"]}]}
+      - name: Preflight, create once and verify without exposing identifiers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_ROLE: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: python3 -I infra/aws/identity93/create.py create

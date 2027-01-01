@@ -51,7 +51,13 @@ public static class AdminComposition
         Require(config["Cognito:Authority"]?.TrimEnd('/') == DevAuthority, "needs the dev Cognito issuer.");
         Require(config["Cognito:ClientId"] == DevClientId, "needs the dev Cognito app client.");
         Require(config["Cognito:PublicOrigin"]?.TrimEnd('/') == DevOrigin, "needs the dev public origin.");
-        if (section["Mode"] != "read-only")
+        if (section["Mode"]?.StartsWith("test-users:", StringComparison.Ordinal) == true)
+        {
+            Require(enabled && !string.IsNullOrEmpty(digest) && section["Mode"] == "test-users:" + digest,
+                "test-user management requires the selected operator and active dev pilot.");
+            builder.Services.AddSingleton(new TestUserAccess(digest!));
+        }
+        else if (section["Mode"] != "read-only")
         {
             var permit = ResetPermit.Parse(section["Mode"]);
             Require(!string.IsNullOrEmpty(digest) && digest == permit.Operator && enabled,
@@ -110,6 +116,23 @@ public static class AdminComposition
 }
 
 internal sealed record BootstrapSelector(string Digest);
+
+// Explicitly enabled for one verified operator. A legacy permit never becomes this grant.
+public sealed record TestUserAccess(string Operator)
+{
+    public bool Selected(Member actor) => actor is { Admin: true, Verified: true, Test: false } &&
+        AdminComposition.SubjectHash(actor.Id) == Operator;
+
+    public bool Allows(Member actor, Member target, string action, string? world) =>
+        Selected(actor) && actor.Id != target.Id && target is { Verified: true, Admin: false } &&
+        (action switch
+        {
+            "mark" => !target.Test && world == null,
+            "unmark" => target.Test && world == null,
+            "reset" => target.Test && world != null && KingdomStack.World.SceneIds.IsValid(world),
+            _ => false
+        });
+}
 
 // Private, time-bounded override. No subject or email in SSM. Expiry is checked even on warm hosts.
 public sealed record ResetPermit(string Operator, string Player, string World, long Until)

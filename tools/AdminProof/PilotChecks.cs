@@ -83,6 +83,15 @@ internal static class PilotChecks
         var actor = new Member(admin.Id, "operator@example.invalid", true, Admin: true);
         var player = new Member(target.Id, "player@example.invalid", true, Test: true, ResetWorld: "forest");
         var digest = AdminComposition.SubjectHash(actor.Id);
+        var management = With("AdminPilot:Mode", "test-users:" + digest);
+        management["AdminPilot:BootstrapSubjectSha256"] = AdminComposition.SubjectHash(player.Id);
+        Check(Refusal(management) != null, "test-user mode refuses a different operator selector");
+        var scope = new TestUserAccess(digest);
+        Check(!scope.Allows(actor with { Id = Guid.NewGuid().ToString() }, player, "reset", "forest") &&
+            !scope.Allows(actor, player with { Verified = false }, "reset", "forest") &&
+            !scope.Allows(actor, player with { Admin = true }, "reset", "forest") &&
+            !scope.Allows(actor, player, "reset", "../world") && !scope.Allows(actor, player, "delete", null),
+            "only the selected operator can manage verified non-admin test players in valid worlds");
         var mode = $"reset-one:{digest}:{AdminComposition.SubjectHash(player.Id)}:forest:{DateTimeOffset.UtcNow.ToUnixTimeSeconds()+900}";
         var permit = ResetPermit.Parse(mode);
         Check(permit.Allows(actor, player, "reset", "forest") &&

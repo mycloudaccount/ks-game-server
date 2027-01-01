@@ -94,6 +94,18 @@ check(r.code === 0 && r.summary.result === "PASS" && r.summary.caller.role.start
   `preflight on the current stack shape passes: caller, stack, function, parameters and smoke reported; an unrelated Enabled flag is reported (true), not judged (${r.code})`);
 check(!r.out.includes(SECRET) && r.summary.function.otherVariables.includes("Cognito__ClientSecret"), "an environment variable's value is never printed, only its name");
 
+const selected = "a".repeat(64);
+const pilot = [["AdminPilot/Enabled", "true"], ["AdminPilot/BootstrapSubjectSha256", selected]];
+const legacy = "reset-one:" + selected + ":" + "b".repeat(64) + ":forest:";
+for (const [label, mode, ok] of [
+  ["read-only", "read-only", true], ["steady", "test-users:" + selected, true],
+  ["expired", legacy + "1600000000", true], ["active", legacy + "4102444800", false],
+  ["wrong operator", "test-users:" + "c".repeat(64), false], ["unknown", "unrestricted", false]
+]) {
+  const result = await verify("preflight", fixture({ params: [CATALOG, OWNERS, ...pilot, ["AdminPilot/Mode", mode]] }));
+  check(result.code === (ok ? 0 : 1) && !result.out.includes(selected), "dev Admin preflight: " + label + " " + result.summary.failures.join(", "));
+}
+
 // 2. Flags: out-of-scope flag changes fail; false ones are reported as false.
 r = await verify("preflight", fixture({ params: [CATALOG, ["adminPilot/BootstrapSubjectSha256", SECRET]] }));
 check(r.code === 1 && r.summary.failures.some((f) => f.includes("AdminPilot parameter override")) && !r.out.includes(SECRET),

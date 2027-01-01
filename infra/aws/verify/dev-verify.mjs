@@ -259,9 +259,18 @@ function parameters(summary, failures, observed) {
   const list = r.value.Parameters ?? [];
   observed.params = list;
   const short = (n) => n.slice(TARGET.configPath.length + 1);
-  // Disabled rollout only. Even a bootstrap selector can enable directory access.
-  if (list.some((p) => /^AdminPilot(?:\/|__|:|$)/i.test(short(p.Name)))) {
-    failures.push("AdminPilot parameter override present during disabled rollout");
+  // Preserve the existing grant and private bundle. Never deploy through an active reset window.
+  const pilot = list.filter((p) => /^AdminPilot(?:\/|__|:|$)/i.test(short(p.Name)));
+  if (pilot.length) {
+    const value = (key) => pilot.find((p) => short(p.Name) === "AdminPilot/" + key && p.Type === "String")?.Value;
+    const selector = value("BootstrapSubjectSha256");
+    const mode = value("Mode");
+    const old = /^reset-one:([a-f0-9]{64}):([a-f0-9]{64}):[a-z0-9-]{1,64}:(\d{10})$/.exec(mode);
+    const expired = old && old[1] === selector && old[2] !== selector && Number(old[3]) * 1000 <= Date.now();
+    const steady = pilot.length === 2 || (pilot.length === 3 &&
+      (mode === "read-only" || mode === "test-users:" + selector || expired));
+    if (!steady || !/^[a-f0-9]{64}$/.test(selector) || value("Enabled") !== "true")
+      failures.push("AdminPilot parameter override is not a known steady dev configuration");
   }
   summary.parameters = {
     flags: Object.fromEntries(list.filter((p) => flagName(p.Name) && (p.Type ?? "String") === "String").map((p) => [short(p.Name), isTrue(p.Value)]).sort()),

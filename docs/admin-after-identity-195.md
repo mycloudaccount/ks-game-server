@@ -1,11 +1,11 @@
 # Admin after the identity split
 
-This is the follow-up to the scoped reset in #97. It does not enable account removal. Keep the current dev pool, client and accounts intact. The [identity proposal](../infra/aws/identity93/README.md) creates a separate, empty prod identity stack only after independent approval. Creating that stack alone does not isolate dev users. The production API must have stopped accepting the dev issuer, client, callbacks and sessions before any dev provider deletion.
+This is the follow-up to the scoped test-user reset in #100. It does not enable account removal. Keep the current dev pool, client and accounts intact. The [identity proposal](../infra/aws/identity93/README.md) creates a separate, empty prod identity stack only after independent approval. Creating that stack alone does not isolate dev users. The production API must have stopped accepting the dev issuer, client, callbacks and sessions before any dev provider deletion.
 
 ## Reuse the existing Admin flow
 
 1. Bind the API host to a single stage, issuer, client, private directory and player store. Resolve the target by immutable subject in that directory. Reject stage or pool selection from the browser. Require a current verified operator, passkey session and grant in that same environment. Preserve ordinary player sign-in. Do not grant operator roles across environments.
-2. Extend the existing per-world preview in AdminRoutes only under a separately approved policy. For dev testing restrict targets to disposable test members. Keep the selected world version, target version, session and memory ETag in each short-lived ticket. Recheck them on admission, keep the encrypted recovery copy and conditional write, and retain the existing stale-save fence. A progress reset does not remove an account or its other worlds.
+2. Preserve the per-world preview in AdminRoutes and the selected operator policy from #100. For dev testing restrict targets to disposable test members. Keep the selected world version, target version, session and memory ETag in each short-lived ticket. Recheck them on admission, keep the encrypted recovery copy and conditional write, and retain the existing stale-save fence. A progress reset does not remove an account or its other worlds.
 3. Keep account removal separate. Preview the exact subject, recoverable data, ownership and blocking dependencies. Refuse self, Admin, cross-stage, unknown dependencies and world owners. Require explicit confirmation bound to the preview. The existing fixture in tools/AdminProof/DirectoryFixture.cs simulates provider removal and cannot be used as a live executor.
 
 ## Invalidate sessions before cleanup

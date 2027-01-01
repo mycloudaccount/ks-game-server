@@ -61,6 +61,17 @@ foreach (var key in new[] { "Cognito:Authority", "Cognito:ClientId", "Cognito:Do
     Check(denied, "reject prod override " + key);
 }
 
+foreach (var (key, value) in new[] { ("Enabled", "true"), ("BootstrapSubjectSha256", new string('a', 64)),
+    ("Mode", "test-users:" + new string('a', 64)) })
+{
+    var config = Config(true);
+    var realm = new IdentityRealm(config);
+    config["AdminPilot:" + key] = value;
+    var denied = false;
+    try { realm.Validate(config); } catch (InvalidOperationException) { denied = true; }
+    Check(denied, "isolated production rejects dev Admin " + key);
+}
+
 WebApplication HostFor(bool prod)
 {
     var builder = WebApplication.CreateBuilder();
@@ -121,8 +132,18 @@ foreach (var (source, other, name) in new[] { (dev, prod, "dev"), (prod, dev, "p
     var ticket = new AuthenticationTicket(principal, "Cookies");
     var value = Cookie(source).TicketDataFormat.Protect(ticket);
     Check(await Authenticate(source, value) && !await Authenticate(other, value), name + " middleware rejects renamed foreign cookie");
-    if (source == dev)
-        Check(!await Authenticate(prod, Cookie(prod).TicketDataFormat.Protect(ticket)), "legacy production claims denied even under new keys");
+    Check(!await Authenticate(other, Cookie(other).TicketDataFormat.Protect(ticket)),
+        name + " foreign issuer denied even under destination keys");
+    foreach (var malformed in new[] {
+        principal.Claims.Where(c => c.Type != "iss"),
+        principal.Claims.Where(c => c.Type != "aud"),
+        principal.Claims.Append(new Claim("sub", "another"))
+    })
+    {
+        var invalid = new AuthenticationTicket(new ClaimsPrincipal(new ClaimsIdentity(malformed, "Cookies")), "Cookies");
+        Check(!await Authenticate(source, Cookie(source).TicketDataFormat.Protect(invalid)),
+            name + " rejects incomplete or ambiguous cookie identity");
+    }
     Check(Cookie(source).TicketDataFormat.Unprotect(value) != null &&
         Cookie(other).TicketDataFormat.Unprotect(value) == null, name + " role-bearing cookie cannot cross");
     Check(!IdentityRealm.Matches(principal, other.Services.GetRequiredService<IOptions<CognitoOptions>>().Value),

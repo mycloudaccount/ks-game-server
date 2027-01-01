@@ -79,12 +79,12 @@ public static class CognitoAuthentication
                 cookie.Cookie.HttpOnly = true;
                 cookie.Cookie.SameSite = SameSiteMode.Lax;
                 cookie.Cookie.SecurePolicy = realm.Isolated ? CookieSecurePolicy.Always : CookieSecurePolicy.SameAsRequest;
-                if (realm.Isolated)
+                if (realm.Isolated) cookie.Cookie.Path = "/";
+                if (realm.Isolated || builder.Configuration["Nakama:Stage"] == "dev")
                 {
-                    cookie.Cookie.Path = "/";
                     cookie.Events.OnValidatePrincipal = async context =>
                     {
-                        if (IdentityRealm.Matches(context.Principal, options)) return;
+                        if (realm.AcceptsCookie(context.Principal, options)) return;
                         context.RejectPrincipal();
                         await context.HttpContext.SignOutAsync(context.Scheme.Name);
                     };

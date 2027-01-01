@@ -55,6 +55,10 @@ public sealed class IdentityRealm
         if (pins.Any(p => config[p.Key] != p.Value) || Isolated != new IdentityRealm(config).Isolated)
             throw new InvalidOperationException("Identity deployment override denied.");
         if (!Isolated) return;
+        if (config.GetValue<bool>("AdminPilot:Enabled") ||
+            !string.IsNullOrEmpty(config["AdminPilot:BootstrapSubjectSha256"]) ||
+            config["AdminPilot:Mode"] is not (null or "read-only"))
+            throw new InvalidOperationException("Dev Admin configuration is not permitted in isolated production.");
         if (config.GetSection("Cors:AllowedOrigins").GetChildren().Any(o => o.Value != "https://kingdomstack.org"))
             throw new InvalidOperationException("Unexpected isolated CORS origin.");
         if (string.IsNullOrWhiteSpace(config["OriginVerify:Secret"]) || string.IsNullOrWhiteSpace(config["Cognito:ClientSecret"]))
@@ -65,10 +69,22 @@ public sealed class IdentityRealm
                 throw new InvalidOperationException("Invalid isolated storage target.");
     }
 
+    // Legacy dev cookies can lack both realm claims. Never accept a partial or conflicting pair.
+    public bool AcceptsCookie(ClaimsPrincipal? user, CognitoOptions expected)
+    {
+        if (Isolated || user == null || user.HasClaim(c => c.Type is "iss" or "aud"))
+            return Matches(user, expected);
+        return SubjectIsUnique(user) && user.FindAll("token_use").Select(c => c.Value).SequenceEqual(["id"]);
+    }
+
+    private static bool SubjectIsUnique(ClaimsPrincipal? user) =>
+        user?.Identity?.IsAuthenticated == true && user.FindAll("sub").ToArray() is [var subject] &&
+        !string.IsNullOrWhiteSpace(subject.Value);
+
     public static bool Matches(ClaimsPrincipal? user, CognitoOptions expected)
     {
         bool Exact(string key, string value) => user?.FindAll(key).Select(c => c.Value).SequenceEqual([value]) == true;
-        return user?.Identity?.IsAuthenticated == true && !string.IsNullOrWhiteSpace(user.FindFirst("sub")?.Value)
+        return SubjectIsUnique(user)
             && Exact("iss", expected.Authority) && Exact("aud", expected.ClientId) && Exact("token_use", "id");
     }
 }

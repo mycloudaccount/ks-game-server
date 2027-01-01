@@ -41,8 +41,13 @@ export class KingdomStackApiStack extends cdk.Stack {
     super(scope, id, props);
 
     const bucket = s3.Bucket.fromBucketName(this, "Data", props.bucketName);
-    const configPath = `/kingdom-stack/${props.stage}/config`;
-    const dataProtectionPath = `/kingdom-stack/${props.stage}/data-protection`;
+    const prod = props.stage === "prod";
+    if (prod && props.publicOrigin !== "https://kingdomstack.org")
+      throw Error("Invalid production origin");
+    const root = prod ? "/kingdom-stack/prod/identity-v2" : "/kingdom-stack/dev";
+    if (!prod && props.stage !== "dev") throw Error("Unknown identity stage");
+    const configPath = root + "/config";
+    const dataProtectionPath = root + "/data-protection";
     const s3Url = (prefix: string) => `s3://${props.bucketName}/${prefix}`;
     const parameterArn = (pathPattern: string) =>
       this.formatArn({
@@ -61,6 +66,7 @@ export class KingdomStackApiStack extends cdk.Stack {
       KS_SSM_CONFIG_PATH: configPath,
       DataProtection__SsmPath: dataProtectionPath,
       Identity__Mode: "Cognito",
+      ...(prod ? { KS_IDENTITY_REALM: "prod-v2" } : {}),
       Cognito__Authority: `https://cognito-idp.${this.region}.amazonaws.com/${props.cognito.userPoolId}`,
       Cognito__ClientId: props.cognito.clientId,
       Cognito__Domain: props.cognito.domain,

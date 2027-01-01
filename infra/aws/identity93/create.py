@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 REPO = "mycloudaccount/ks-game-server"
-BASE = "591b1a5e28a2705a2fdce3c49321277ded218fc3"
+BASE = "20115392395978e0fd38b652244f30552d12578e"
 WORKFLOW = ".github/workflows/identity93-create.yml"
 DIR = "infra/aws/identity93/"
 TEMPLATE = Path(DIR + "identity.json")
@@ -41,7 +41,7 @@ def review():
     require(all(ENV.get(k) == v for k, v in expected.items()), "Unexpected run")
     require(local("git", "rev-list", "--parents", "-1", "HEAD") == sha + " " + BASE,
             "Expected one reviewed squash on pinned main")
-    files = {WORKFLOW, TEMPLATE.as_posix(), DIR + "create.py", DIR + "test_create.py"}
+    files = {DIR + "create.py", DIR + "test_create.py"}
     require(set(local("git", "diff", "--name-only", BASE, sha).splitlines()) == files
             and not local("git", "status", "--porcelain"), "Unexpected files")
     body = TEMPLATE.read_bytes()
@@ -73,17 +73,49 @@ LOOKUP = [
 CFN = "cloudformation"
 
 
+def require_absent(result):
+    # The CLI writes structured errors to stderr. Never log either response stream.
+    malformed = "DescribeStacks: malformed response"
+
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), malformed)
+        return obj
+
+    try:
+        success = result.returncode == 0
+        require(not (result.stderr if success else result.stdout).strip(), malformed)
+        data = json.loads(result.stdout if success else result.stderr, object_pairs_hook=unique)
+    except ValueError:
+        raise SystemExit(malformed) from None
+    require(isinstance(data, dict), malformed)
+    if success:
+        stacks = data.get("Stacks")
+        require(isinstance(stacks, list) and len(stacks) == 1 and isinstance(stacks[0], dict)
+                and stacks[0].get("StackName") == STACK, malformed)
+        raise SystemExit("DescribeStacks: target stack present")
+    code, message = data.get("Code"), data.get("Message")
+    require(isinstance(code, str) and code and isinstance(message, str) and message, malformed)
+    require(code not in ("AccessDenied", "AccessDeniedException", "UnauthorizedOperation"),
+            "DescribeStacks: access denied")
+    require(result.returncode == 254 and code == "ValidationError"
+            and message == f"Stack with id {STACK} does not exist"
+            and set(data) <= {"Code", "Message", "Type"}
+            and data.get("Type", "Sender") == "Sender",
+            "DescribeStacks: unknown response, absence unproven")
+
+
 def aws(session, service, operation, *args, absence=False):
     env = {k: v for k, v in ENV.items() if k != "GH_TOKEN"}
+    if absence:
+        require((service, operation, args) == (CFN, "describe-stacks", ("--stack-name", STACK)),
+                "Unexpected absence probe")
+        args += ("--cli-error-format", "json")
     result = subprocess.run(["aws", service, operation, *args, "--output", "json",
                              "--region", "us-east-1"], env={**env, **session},
                             capture_output=True, text=True, timeout=45)
     if absence:
-        missing = ("An error occurred (ValidationError) when calling the DescribeStacks "
-                   f"operation: Stack with id {STACK} does not exist")
-        require(result.returncode == 254 and result.stderr.strip() == missing,
-                "Stack exists or absence unproven")
-        return
+        return require_absent(result)
     require(result.returncode == 0, f"{operation} failed. Stop for review")
     return json.loads(result.stdout)
 

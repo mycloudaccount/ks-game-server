@@ -1,15 +1,15 @@
-# Read-only dev pilot · offline handoff
+# Dev Admin operations
 
-The disabled pilot infrastructure shipped in #95. The manual workflow was published in #96. The reset extension below is an offline candidate only. No dispatch, production setting, Cognito permission, deletion or replacement enrollment is authorized here.
+The disabled pilot infrastructure shipped in #95. The manual workflow was published in #96. The test-user mode below requires separate approval. No dispatch, production setting, Cognito permission, deletion or replacement enrollment is authorized here.
 
-## Decisions and setup before any live work
+## Initial bootstrap only
 
 1. Morgan selects one verified existing dev operator privately. Approve operator-only email visibility and a retention policy for the directory and audit. Decide recovery custody. A lost device requires revocation and separate identity review. There is no replacement action in this workflow. Do not send subjects, email, directory contents, tokens or enrollment data through issues or actions inputs.
 2. Verify the deployed dev SHA, private bucket, dev-only role policies, uncached routes and absent pilot parameters. Keep the template disabled and read-only. A normal dev merge deploys. Coordinate it separately. Never approve production deployment for a manual workflow publication.
 3. Before creating OIDC roles, protect dev-admin-ops, dev-admin-activate and dev-admin-revoke in GitHub. Restrict to dev, require Morgan or an independent authorized owner, prohibit self-review and bypass, protect changes to workflow and source. Set APPROVED_SERVER_SHA to the reviewed full deployed dev SHA in all three. Set OPERATOR_SUB as an environment secret in each. Only dev-admin-ops needs EDITOR_CONTENTS_READ, a read-only credential scoped to the private editor repo. Use separate approval for every dispatch. Deny debug logging. Trust is the exact repository and environment subject with STS audience. Directory writers necessarily have access to a single shared object. Action-level separation for grant versus revoke also relies on protected code review.
 4. Confirm the real hosted Admin login honors prompt=login before activation. The local provider verifies the request only. Require a fresh Admin login, user-verifying authenticator and private enrollment window. If hosted reauthentication cannot be demonstrated, hold activation. Ordinary player login does not request the prompt.
 
-## Exact dispatch sequence after approval
+## Initial dispatch sequence after approval
 
 Use dev-admin-ops.yml on dev. No arbitrary bucket, path, subject or script input. The version input is a decimal member version, never a user identifier. Use separate runs in this order.
 
@@ -21,19 +21,12 @@ Use dev-admin-ops.yml on dev. No arbitrary bucket, path, subject or script input
 
 ## Offline verification
 
-From the editor root run npm run build:admin. From the server root run dotnet run --project tools/AdminProof -c Release -- --oidc ../ks-game-editor/apps/admin/dist and dotnet run --project tools/AdminOps -c Release -- check-bundle ../ks-game-editor/apps/admin/dist. These paths need no credentials. The first uses the real sign-in and pilot composition with fake provider and storage. The second verifies the local bytes only. The protected workflow itself has not run against AWS.
+From the editor root run npm run build:admin. From the server root run dotnet run --project tools/AdminProof -c Release -- --oidc ../ks-game-editor/apps/admin/dist and dotnet run --project tools/AdminOps -c Release -- check-bundle ../ks-game-editor/apps/admin/dist. These paths need no credentials. The first uses the real sign-in and pilot composition with fake provider and storage. The second verifies the local bytes only. These tests make no live calls.
 
-## Repeatable reset for one disposable dev player and world (proposal only)
+## Steady dev releases and test-user resets
 
-### One-time rollout
-
-1. After exact review and owner clearance, revoke the current v1 grant, verify v2 and session denial, then disable. Confirm absent overrides and clean dev baseline. Retain the enrolled passkey. Never bypass deployment preflight.
-2. With the dev claim, deploy the approved server SHA through the normal dev PR. The API adds private recovery/* PutObject only. The activation and revoke roles gain Mode write and removal respectively. Verify postflight. Keep the production hold and separately review any manual workflow publication required on main. Pin all three dev-admin environments to the actual deployed commit.
-3. Reselect the same operator, provision at confirmed v2 and verify v3. Activate at v3 with separate approval. Use the retained passkey with a fresh login and step-up. No new enrollment or bundle upload. Check read-only access and ordinary-user denial.
-
-### During mechanics testing
-
-- Once, set RESET_PLAYER_SUB and RESET_WORLD privately in dev-admin-activate. Choose one fresh disposable player and one published world. Verify the distinct control world. Dispatch arm-reset on protected dev with the current operator grant version and independent approval. On first use, sign the player in via verified OIDC on a host with the new settings. Registration binds the player and world in the private directory. No account deletion or shared pool changes.
-- During the 30-minute window, stop play, reload Admin and choose Reset progress for the designated pair. Review the fresh preview and type RESET. Every reset needs its own confirmation within two minutes. The passkey session must still be current. The original bundle may show other actions, but the server refuses them. Never retry an uncertain outcome. Reconcile any outstanding operation and its private recovery copy before continuing.
-- Verify real progress in both worlds, reset the selected one, re-enter from Explorer and check a fresh start and a new save. Repeat with new progress and a fresh preview. Check stale writes stay blocked, the control world stays unchanged and the public and private baselines hold. Recovery stays encrypted for 24 hours.
-- Let the window expire. Reload to confirm read-only Admin remains available. For a later session only repeat arm-reset with the same pair and current operator version. No revoke, disable, regrant or deployment between sessions. Startup settings can lag on warm hosts. Never extend an old preview. Reserve full rollback above for shutdown or an incident.
+1. Review the exact protected dev PR and coordinate the dev slot. Merge normally for API deployment. Preflight accepts disabled defaults or the complete enabled operator configuration in read-only, expired legacy permit or matching test-users mode. Unknown settings and active permits block rollout. Check build, deploy, postflight and anonymous denial. Do not release on failure.
+2. Once, after explicit clearance, dispatch dev-admin-ops.yml on dev with enable-test-users and the verified current operator version. Approve the dev-admin-activate job. It checks the protected head against the successful API push and deploy job, then verifies the selected grant, existing passkey, private bundle and absence of pending operations. It sets only Mode. Other owner maintenance operations retain their existing pins. No main publication, bundle upload, regrant or replacement enrollment is part of a routine release.
+3. Configuration loads on startup. Allow old hosts to drain. A green owner job confirms the setting only. Use a fresh Admin sign-in and passkey verification. Verified dev logins populate the private directory as ordinary accounts. Existing accounts keep their status. Only the selected operator can mark or unmark a verified non-admin account with confirmation. Never mark a real account for testing.
+4. In a separately authorized disposable fixture, stop play and select the played world. Preview, verify the player and world, and type RESET within two minutes. Check fresh progress after reload and unchanged control world and control account. Every reset needs a new preview. A conflicting save invalidates the operation. On uncertain outcome stop and reconcile privately. Account deletion remains disabled.
+5. Later dev builds preserve state without dispatching the owner workflow. For emergency shutdown use the rollback procedure above. Retain the directory, audit and recovery objects. Production is outside this rollout.

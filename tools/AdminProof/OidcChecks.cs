@@ -37,6 +37,8 @@ internal static class OidcChecks
         var operatorSub = Guid.NewGuid().ToString();
         var playerSub = Guid.NewGuid().ToString();
         var s3 = MemoryS3.Create();
+        var saves = new S3BlobStore(s3, "fixture-saves", null);
+        ((MemoryS3)s3).DenyHead = key => key.StartsWith("recovery/", StringComparison.Ordinal);
         async Task<WebApplication> Host(bool enabled, bool selected, string mode = "read-only")
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
@@ -70,7 +72,7 @@ internal static class OidcChecks
             });
             builder.Services.AddSingleton<Amazon.S3.IAmazonS3>(s3);
             builder.AddAdminPilot();
-            builder.Services.AddSingleton<IAdminWorlds>(new NoWorlds());
+            builder.Services.AddSingleton<IAdminWorlds>(new TestWorlds(saves));
             var app = builder.Build();
             app.UseAuthentication();
             app.UseAuthorization();
@@ -216,6 +218,54 @@ internal static class OidcChecks
         Check(armedState.Members.Count == 2 && armedState.Members[playerSub] is { Test: true, Admin: false, Version: 0, ResetWorld: "forest" } &&
             (int)(await Send(disposable, HttpMethod.Get, "/api/admin/users")).StatusCode == 403,
             "only the designated verified player joins as test and cannot enter Admin");
+        await using var steady = await Host(true, true, "test-users:" + AdminComposition.SubjectHash(operatorSub));
+        using var steadyClient = Connect(steady);
+        client = steadyClient;
+        var other = Guid.NewGuid().ToString();
+        var otherCookie = await Login(other, "other@example.invalid");
+        var unverified = Guid.NewGuid().ToString();
+        await Login(unverified, "unverified@example.invalid", verified: false);
+        var users = await directory.Read();
+        Check(users.Members[other] is { Test: false, Admin: false } && !users.Members.ContainsKey(unverified) &&
+            (int)(await Send(otherCookie, HttpMethod.Get, "/api/admin/users")).StatusCode == 403,
+            "verified dev login is listed without test or operator privileges");
+        op = await Login(operatorSub, "warden@example.invalid", admin: true);
+        var step = await Send(op, HttpMethod.Post, "/api/admin/passkey/verify", new JsonObject { ["purpose"] = "step-up",
+            ["response"] = phone.Get(await Options(op, "step-up"), AdminComposition.DevOrigin, rpId) }, v => op = v);
+        Check((int)step.StatusCode == 204 && !(await (await Send(op, HttpMethod.Get, "/api/admin/users"))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("readOnly").GetBoolean(),
+            "fresh host uses existing operator and passkey without regrant");
+        foreach (var keyName in new[] { other + "/ridge", other + "/forest", playerSub + "/ridge" })
+            await saves.UploadAsync(keyName, """{"facts":["found-key"],"talked":{}}""",
+                new BlobWriteOptions("application/json", null, BlobWriteCondition.IfNotExists), default);
+        const string root = "/api/admin/users/";
+        Task<HttpResponseMessage> Act(string id, string action, string? world = null, string? ticket = null) =>
+            Send(op, HttpMethod.Post, root + id, new { action, world, ticket, confirm = action.ToUpperInvariant() });
+        async Task<string> Preview(string action, string? world = null)
+        {
+            var preview = await Act(other, action, world);
+            preview.EnsureSuccessStatusCode();
+            return (await preview.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("ticket").GetString()!;
+        }
+        Check((int)(await Act(operatorSub, "mark")).StatusCode == 403 &&
+            (int)(await Act(other, "reset", "ridge")).StatusCode == 403, "self and unmarked targets blocked");
+        Check((int)(await Act(other, "mark", ticket: await Preview("mark"))).StatusCode == 204 &&
+            (int)(await Act(other, "delete")).StatusCode == 403, "confirmed test designation, no deletion");
+        var reset = await Preview("reset", "ridge");
+        Check((int)(await Act(other, "reset", "forest", reset)).StatusCode == 409 &&
+            (int)(await Act(playerSub, "reset", "ridge", reset)).StatusCode == 409,
+            "preview cannot move to another world or test player");
+        var writeStart = ((MemoryS3)s3).Writes.Count;
+        Check((int)(await Act(other, "reset", "ridge", reset)).StatusCode == 204 &&
+            (int)(await Act(other, "reset", "ridge", reset)).StatusCode == 409,
+            "reset succeeds with write-only recovery and cannot replay");
+        var writes = ((MemoryS3)s3).Writes.Skip(writeStart).ToList();
+        Check(writes.Single(x => x.Bucket == "fixture-saves").Key == other + "/ridge" &&
+            writes.Count(x => x.Key.StartsWith("recovery/")) == 1 &&
+            (await directory.Read()).Events.Single(x => x.Action == "reset") is { World: "ridge", Outcome: "ok" } audit &&
+            audit.Target == other, "one recovery, one target save and matching completed audit");
+        Check((int)(await Act(other, "unmark", ticket: await Preview("unmark"))).StatusCode == 204 &&
+            (int)(await Act(other, "reset", "ridge")).StatusCode == 403, "unmark removes reset eligibility");
         client = active;
         Check(await PilotOwner.Apply(directory, "owner", operatorSub, 1, "revoke") &&
             (await Send(copy, HttpMethod.Get, "/admin/")).StatusCode == HttpStatusCode.Forbidden,
@@ -231,10 +281,11 @@ internal static class OidcChecks
         await app.StopAsync();
     }
 
-    private sealed class NoWorlds : IAdminWorlds
+    private sealed class TestWorlds(IBlobStore saves) : IAdminWorlds
     {
-        public Task<IReadOnlyList<AdminWorld>> List(CancellationToken ct) => Task.FromResult<IReadOnlyList<AdminWorld>>([]);
-        public (IBlobStore Store, string Path) Memory(string scope, string world) => throw new InvalidOperationException();
+        public Task<IReadOnlyList<AdminWorld>> List(CancellationToken ct) => Task.FromResult<IReadOnlyList<AdminWorld>>(
+            [new("forest", "Forest", null, "v1"), new("ridge", "Ridge", null, "v1")]);
+        public (IBlobStore Store, string Path) Memory(string scope, string world) => (saves, scope + "/" + world);
     }
 
     private sealed class Provider(SecurityKey key) : HttpMessageHandler

@@ -108,6 +108,21 @@ public sealed class S3BlobStore : IBlobStore
         BlobWriteOptions options,
         CancellationToken cancellationToken)
     {
+        await PutAsync(blobName, content, options, cancellationToken);
+        return await GetPropertiesAsync(blobName, cancellationToken)
+            ?? throw new InvalidOperationException($"Object '{ToKey(blobName)}' was not found right after it was written.");
+    }
+
+    // A successful conditional PUT is the receipt for a write-only prefix. HEAD requires GetObject.
+    internal async Task CreateOnlyAsync(string blobName, byte[] bytes, CancellationToken cancellationToken)
+    {
+        using var stream = new MemoryStream(bytes, writable: false);
+        await PutAsync(blobName, stream, new BlobWriteOptions("application/octet-stream", null,
+            BlobWriteCondition.IfNotExists), cancellationToken);
+    }
+
+    private async Task PutAsync(string blobName, Stream content, BlobWriteOptions options, CancellationToken cancellationToken)
+    {
         var key = ToKey(blobName);
         var existing = options.Condition == BlobWriteCondition.IfNotExists
             ? null
@@ -154,9 +169,6 @@ public sealed class S3BlobStore : IBlobStore
             var status = options.Condition == BlobWriteCondition.IfNotExists ? 409 : 412;
             throw new BlobConditionFailedException(status, ex.Message, ex);
         }
-
-        return await GetPropertiesAsync(blobName, cancellationToken)
-            ?? throw new InvalidOperationException($"Object '{key}' was not found right after it was written.");
     }
 
     public async Task<bool> DeleteIfExistsAsync(string blobName, CancellationToken cancellationToken)

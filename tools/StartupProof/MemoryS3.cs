@@ -14,6 +14,7 @@ public class MemoryS3 : DispatchProxy
     /// <summary>Bucket of every read (get, metadata, list).</summary>
     internal readonly List<string> Reads = new();
     internal Func<string, string, bool, bool>? DenyGet;
+    internal Func<string, bool>? DenyHead;
 
     internal static IAmazonS3 Create() => Create<IAmazonS3, MemoryS3>();
 
@@ -91,6 +92,8 @@ public class MemoryS3 : DispatchProxy
                 case "GetObjectMetadataAsync":
                 {
                     var (bucket, key) = args[0] is GetObjectMetadataRequest g ? (g.BucketName, g.Key) : ((string)args[0]!, (string)args[1]!);
+                    if (DenyHead?.Invoke(key) == true)
+                        throw new AmazonS3Exception("HEAD denied for write-only recovery") { StatusCode = System.Net.HttpStatusCode.Forbidden };
                     Reads.Add(bucket);
                     if (!items.TryGetValue((bucket, key), out var item)) throw Missing();
                     var response = new GetObjectMetadataResponse { ETag = item.ETag, ContentLength = item.Bytes.Length, LastModified = item.Modified };

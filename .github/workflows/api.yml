@@ -45,6 +45,14 @@ jobs:
 
       - name: Build API
         run: dotnet build KingdomStackServer.Api/KingdomStackServer.Api.csproj -c Release
+      - name: Dev Admin regression (in-memory storage and simulated identity provider)
+        if: github.ref == 'refs/heads/dev' || github.base_ref == 'dev'
+        run: |
+          dotnet build tools/AdminOps -c Release
+          dotnet run -c Release --project tools/AdminProof -- --oidc
+          dotnet run -c Release --no-build --project tools/AdminProof -- --durable
+          dotnet run -c Release --no-build --project tools/AdminProof -- --pilot
+          dotnet run -c Release --no-build --project tools/AdminProof -- --passkey
       - name: Restricted creator first read (in-memory S3)
         run: dotnet run -c Release --project tools/PlacementHttp -- --creator-first-read
       - name: World tests (golden chunks, determinism, seams)
@@ -190,6 +198,11 @@ jobs:
           KS_STAGE_B_PAIR_PIN: ${{ secrets.KS_STAGE_B_PAIR_PIN }}
           KS_VERIFY_DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
         run: node infra/aws/verify/dev-verify.mjs postflight
+      - name: Verify anonymous requests cannot read dev Admin records
+        if: github.ref_name == 'dev'
+        run: |
+          status=$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' https://dn2b9xiqserj6.cloudfront.net/api/admin/users)
+          case "$status" in 401|403|404) ;; *) echo "Unexpected anonymous Admin response $status"; exit 1 ;; esac
   # #155 stage 2 (#153 8160452763, PROPOSED): the dev stage 2 operator workflow, run by hand from the dev branch only.
   # stage2-probe: the missing-key probe. stage2-plan: the probe, then the read-only cutover plan (findings redacted to
   # their code: this repository's logs are public). stage2-release: the probe and the curated release's dry run, then,

@@ -23,7 +23,7 @@ try
     var action = args[0];
     var role = action switch {
         "select" or "provision" or "enroll" or "upload-bundle" => "ops",
-        "activate" or "arm-reset" => "activate",
+        "activate" or "enable-test-users" => "activate",
         "revoke" => "revoke",
         _ => throw new InvalidOperationException()
     };
@@ -41,18 +41,16 @@ try
         var subject = Env("OPERATOR_SUB");
         if (!Guid.TryParseExact(subject, "D", out var id) || id.ToString("D") != subject) throw new InvalidOperationException();
         var directory = new AdminDirectory(store, "dev");
-        if (action == "arm-reset")
+        if (action == "enable-test-users")
         {
-            var player = Env("RESET_PLAYER_SUB");
-            var world = Env("RESET_WORLD");
             var state = await directory.Read();
-            if (!Guid.TryParseExact(player, "D", out var playerId) || playerId.ToString("D") != player ||
+            if (state.Events.Any(e => e.Outcome == "started") ||
                 !long.TryParse(Env("EXPECTED_VERSION"), out var version) ||
                 state.Members.GetValueOrDefault(subject) is not { Admin: true, Verified: true, Test: false } op ||
                 op.Version != version || state.Passkeys?.GetValueOrDefault(subject)?.Length is not > 0)
                 throw new InvalidOperationException();
-            var mode = $"reset-one:{AdminComposition.SubjectHash(subject)}:{AdminComposition.SubjectHash(player)}:{world}:{DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1800}";
-            if (!ResetPermit.Parse(mode).CanArm(state, player)) throw new InvalidOperationException();
+            await Bundle.CheckStore(store);
+            var mode = "test-users:" + AdminComposition.SubjectHash(subject);
             File.AppendAllText(Env("GITHUB_OUTPUT"), "mode=" + mode + "\n");
         }
         else if (action == "select")

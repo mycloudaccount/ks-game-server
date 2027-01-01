@@ -44,7 +44,9 @@ builder.Logging.ClearProviders();
 builder.WebHost.ConfigureKestrel(k => k.Listen(System.Net.IPAddress.Loopback, 0));
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<IUserContextProvider, CognitoUserContextProvider>();
-var privateStore = new S3BlobStore(MemoryS3.Create(), "synthetic-private", null);
+var privateS3 = MemoryS3.Create();
+((MemoryS3)privateS3).DenyHead = key => key.StartsWith("recovery/", StringComparison.Ordinal);
+var privateStore = new S3BlobStore(privateS3, "synthetic-private", null);
 // Exercise dev pins with synthetic credentials. Only the Origin header and claims
 // carry deployment strings. The destination remains loopback and storage stays fake.
 var devPins = args[0] is "--durable" or "--pilot" or "--passkey";

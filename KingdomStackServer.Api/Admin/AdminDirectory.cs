@@ -112,8 +112,9 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
             ? new(DateTimeOffset.UtcNow, actor, target, reason, null, "denied", Guid.NewGuid()) : null, ct);
 
     internal Task<bool> Admit(Member actor, AdminSession proof, Member target, string action, string? world, Guid operation,
-        CancellationToken ct, ResetPermit? permit = null) => Update(s =>
+        CancellationToken ct, ResetPermit? permit = null, TestUserAccess? access = null) => Update(s =>
     {
+        if (access != null && (!s.SessionActive(actor.Id, proof.Session) || !access.Allows(actor, target, action, world))) return null;
         if (permit != null && (!s.SessionActive(actor.Id, proof.Session) || !permit.Allows(actor, target, action, world))) return null;
         if (!actor.Admin || !actor.Verified || !proof.ValidFor(Realm, actor) || target.Admin || actor.Id == target.Id ||
             s.Members.GetValueOrDefault(actor.Id) != actor || s.Members.GetValueOrDefault(target.Id) != target ||
@@ -213,7 +214,13 @@ public sealed class AdminDirectory(IBlobStore store, string realm) : IPlayerName
 
     internal async Task Backup(Guid operation, byte[] protectedMemory, CancellationToken ct)
     {
-        await store.UploadAsync($"recovery/{operation:N}", protectedMemory,
+        var path = $"recovery/{operation:N}";
+        if (store is S3BlobStore s3)
+        {
+            await s3.CreateOnlyAsync(path, protectedMemory, ct);
+            return;
+        }
+        await store.UploadAsync(path, protectedMemory,
             new BlobWriteOptions("application/octet-stream", null, BlobWriteCondition.IfNotExists), ct);
     }
 

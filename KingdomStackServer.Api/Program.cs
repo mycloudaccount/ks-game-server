@@ -83,7 +83,7 @@ builder.AddWorlds();
 KingdomStackServer.Api.Publishing.CuratedComposition.AddCuratedMedia(builder);
 KingdomStackServer.Api.Publishing.CatalogComposition.AddPublishingCatalog(builder);
 KingdomStackServer.Api.Publishing.Creator.CreatorComposition.AddCreatorLibrary(builder);
-// #195 KS Admin dev pilot: off unless AdminPilot:Enabled, and then only in dev, read-only, with a step-up verifier.
+// #195 KS Admin dev pilot: off unless AdminPilot:Enabled, and then only in dev with explicit mode and passkey step-up.
 KingdomStackServer.Api.Admin.AdminComposition.AddAdminPilot(builder);
 builder.Services.AddControllers(options =>
 {

@@ -34,6 +34,21 @@ internal sealed class DirectoryFixture : IPlayerNames
     internal readonly HashSet<string> Revoked = [];
     internal readonly Dictionary<string, StoredBlob> Backups = [];
     internal bool IsolatedPool, FailProvider;
+    // A timeout is ambiguous. Only an explicit fixture reconciliation for this exact
+    // operation permits a fresh preview. There is no HTTP route for reconciliation.
+    private readonly HashSet<Guid> reconciled = [];
+    internal void ConfirmProviderStillPresent(Guid operation) => reconciled.Add(operation);
+
+    private static string FenceKey(string subject) => "retired/fixture/" + Guid.ParseExact(subject, "D").ToString("N");
+    internal static async Task<Guid?> Retirement(IBlobStore store, string subject)
+    {
+        var blob = await store.DownloadAsync(FenceKey(subject), default);
+        return blob == null ? null : Guid.ParseExact(blob.Content.ToString(), "D");
+    }
+
+    internal async Task<bool> CanEnter(string subject) =>
+        Active(subject) && await Retirement(Store, subject) == null;
+
     private readonly Dictionary<string, Preview> pending = [];
     private readonly Dictionary<string, string> reservations = [];
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
@@ -121,10 +136,13 @@ internal sealed class DirectoryFixture : IPlayerNames
             Record(actor.Id, target.Id, input, $"denied-{status}");
             return Results.Json(new { message }, statusCode: status);
         }
-        if (!actor.IsAdmin || !Active(actor.Id) || target.IsAdmin || actor.Id == target.Id ||
+        if (!actor.IsAdmin || !actor.Verified || !Active(actor.Id) || !target.Verified || target.IsAdmin || actor.Id == target.Id ||
             (target.Fenced && input.Action != "delete") || (input.Action != "mark" && !target.Test))
             return Deny(403, "Not eligible for this action.");
         if (input.Action == "delete" && Block(target) is { } block) return Deny(409, block);
+        var retirement = await Retirement(Store, target.Id);
+        if (retirement is Guid existing && (input.Action != "delete" || !reconciled.Contains(existing)))
+            return Deny(409, "Reconcile the previous removal first.");
         if (input.Action == "mark" && target.Test) return Deny(409, "Already designated.");
         var path = input.World is null ? null : PathFor(target.Id, input.World);
         var blob = path is null ? null : await Store.DownloadAsync(path, default);
@@ -158,7 +176,11 @@ internal sealed class DirectoryFixture : IPlayerNames
                     await PlayerMemoryEndpoints.ResetProgressAsync(Store, path!, plan.ETag!, default);
                     break;
                 case "delete":
-                    // Simulated revocation only. The product stays fenced on failure.
+                    // Simulated revocation only. Establish the deny record before any side effect.
+                    if (retirement is Guid prior) reconciled.Remove(prior);
+                    else await Store.UploadAsync(FenceKey(target.Id), Guid.NewGuid().ToString("D"),
+                        new BlobWriteOptions("text/plain", null, BlobWriteCondition.IfNotExists), default);
+                    target.Version++; // Invalidate outstanding previews even if the provider fails.
                     target.Fenced = true;
                     Tombstones.Add(target.Id);
                     foreach (var room in Rooms.Where(x => x.Value == target.Id).Select(x => x.Key).ToArray()) Rooms.Remove(room);

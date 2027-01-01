@@ -86,7 +86,7 @@ if (legacy) app.Use(async (context, next) =>
     await directory.Gate.WaitAsync(context.RequestAborted);
     try
     {
-        if (subject == null || !directory.Active(subject))
+        if (subject == null || !await directory.CanEnter(subject))
         {
             if (subject != null) await context.SignOutAsync("fixture");
             context.Response.StatusCode = 401;

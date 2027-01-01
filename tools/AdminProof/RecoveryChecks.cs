@@ -113,14 +113,30 @@ internal static class RecoveryChecks
         var obsolete = await Preview(player, "delete");
         Check(await Save(await tab1.GetAsync(forest), tab1, "both") == 204 &&
             (int)(await Act(player, obsolete)).StatusCode == 409, "save invalidates deletion preview");
+        var concurrent = await Preview(player, "delete");
         db.FailProvider = true;
         var late = await tab1.GetAsync(forest);
         Check((int)(await Act(player, await Preview(player, "delete"))).StatusCode == 503, "simulated provider outage");
         Check(!db.Active(player.Id) && db.Rooms.Count == 0 && db.Accounts.ContainsKey(player.Id) &&
             await db.Store.DownloadAsync(DirectoryFixture.PathFor(player.Id, "ridge"), default) != null, "fail closed with data retained");
         Check((int)(await tab1.GetAsync(forest)).StatusCode == 401 && await Save(late, tab2, "both") == 401, "both signed sessions fenced");
+        var operation = await DirectoryFixture.Retirement(db.Store, player.Id);
+        Check(operation.HasValue && await DirectoryFixture.Retirement(db.Store, creator.Id) == null,
+            "retirement persisted for the selected fixture identity only");
+        // Lose the process-local deny state. The persisted record must still block both clients.
+        player.Fenced = false;
+        db.Tombstones.Clear();
+        Check((int)(await tab1.GetAsync(forest)).StatusCode == 401 && await Save(late, tab2, "both") == 401,
+            "denial survives loss of in-memory flags");
         db.FailProvider = false;
+        db.ConfirmProviderStillPresent(Guid.NewGuid());
+        Check((int)(await Act(player, new("delete"))).StatusCode == 409 &&
+            (int)(await Act(player, new("unmark"))).StatusCode == 409, "ambiguous removal requires exact reconciliation");
+        db.ConfirmProviderStillPresent(operation!.Value);
+        Check((int)(await Act(player, concurrent)).StatusCode == 409, "pre-failure preview stays invalid after reconciliation");
         await Commit(player, "delete");
+        Check(await DirectoryFixture.Retirement(db.Store, player.Id) == operation,
+            "confirmed cleanup preserves the original retirement operation");
         var replacement = db.Register(player.Email);
         using var newUser = client(replacement);
         Check(db.Revoked.Contains(player.Id) && db.Tombstones.Contains(player.Id) && !db.Accounts.ContainsKey(player.Id)

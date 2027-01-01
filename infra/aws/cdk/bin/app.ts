@@ -13,16 +13,15 @@ const app = new cdk.App();
 const shared = {
   env: { account: "897154406373", region: "us-east-1" },
   codePath: path.join(repoRoot, "artifacts", "lambda-api"),
-  // One user pool and app client for both stages; each stage's address is registered as a callback.
+};
+
+new KingdomStackApiStack(app, "KingdomStackApiDev", {
+  ...shared,
   cognito: {
     userPoolId: "us-east-1_1mHZH5Kn6",
     clientId: "4v0ndv46h41s4gojcbfou39njl",
     domain: "https://kingdomstack.auth.us-east-1.amazoncognito.com",
   },
-};
-
-new KingdomStackApiStack(app, "KingdomStackApiDev", {
-  ...shared,
   stage: "dev",
   bucketName: "kingdom-stack-dev-897154406373",
   // The SiteUrl output from the first deploy.
@@ -32,6 +31,11 @@ new KingdomStackApiStack(app, "KingdomStackApiDev", {
 
 new KingdomStackApiStack(app, "KingdomStackApiProd", {
   ...shared,
+  cognito: {
+    userPoolId: cdk.Fn.importValue("KingdomStackIdentityProd-PoolId"),
+    clientId: cdk.Fn.importValue("KingdomStackIdentityProd-ClientId"),
+    domain: "https://kingdomstack-prod-897154406373.auth.us-east-1.amazoncognito.com",
+  },
   stage: "prod",
   bucketName: "kingdom-stack-prod-897154406373",
   // Sign-in only works on this address; the d12ch69blsir6f.cloudfront.net address still serves the site.

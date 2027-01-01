@@ -9,12 +9,32 @@ import create as c
 SHA = "a" * 40
 POOL = "us-east-1_example"
 ARN = c.TARGET[:-1] + "example"
-FILES = [c.WORKFLOW, c.DIR + "create.py", c.DIR + "test_create.py", c.TEMPLATE.as_posix()]
+FILES = [c.DIR + "create.py", c.DIR + "test_create.py"]
 ENV = dict(GITHUB_SHA=SHA, GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="workflow_dispatch",
            GITHUB_RUN_ATTEMPT="1", GITHUB_REPOSITORY=c.REPO, GITHUB_WORKFLOW_SHA=SHA,
            GITHUB_WORKFLOW_REF=f"{c.REPO}/{c.WORKFLOW}@refs/heads/main", GITHUB_RUN_ID="42",
            DEPLOY_ROLE=c.ROLE + "ks-github-api-deploy", GH_TOKEN="fixture")
 BODY = c.TEMPLATE.read_bytes()
+MISSING = {"Code": "ValidationError", "Message": "Stack with id KingdomStackIdentityProd does not exist"}
+ERROR = json.dumps(MISSING)
+PROBES = {
+    "exists": (0, json.dumps({"Stacks": [{"StackName": c.STACK}]}), "", "target stack present"),
+    "empty": (0, '{"Stacks":[]}', "", "malformed response"),
+    "access": (254, "", json.dumps(dict(MISSING, Code="AccessDenied")), "access denied"),
+    "unknown": (254, "", json.dumps(dict(MISSING, Code="Throttling")), "unknown response"),
+    "other": (254, "", ERROR.replace(c.STACK, "KingdomStackApiProd"), "unknown response"),
+    "suffix": (254, "", ERROR.replace("exist", "exist today"), "unknown response"),
+    "exit": (255, "", ERROR, "unknown response"),
+    "mixed": (254, "unexpected", ERROR, "malformed response"),
+    "legacy": (254, "", "An error occurred (ValidationError) when calling the DescribeStacks "
+               "operation: " + MISSING["Message"], "malformed response"),
+    "truncated": (254, "", ERROR[:-1], "malformed response"),
+    "duplicate": (254, "", '{"Code":"AccessDenied",' + ERROR[1:], "malformed response"),
+    "array": (254, "", "[" + ERROR + "]", "malformed response"),
+    "missing_code": (254, "", json.dumps({"Message": MISSING["Message"]}), "malformed response"),
+    "extra": (254, "", json.dumps(dict(MISSING, Error="AccessDenied")), "unknown response"),
+    "type": (254, "", json.dumps(dict(MISSING, Type="Receiver")), "unknown response"),
+}
 
 
 class Offline(unittest.TestCase):
@@ -52,10 +72,11 @@ class Offline(unittest.TestCase):
             elif op == "describe-stacks":
                 name = cmd[4]
                 if name == c.STACK:
-                    error = ("An error occurred (ValidationError) when calling the DescribeStacks "
-                             f"operation: Stack with id {name} does not exist")
-                    return subprocess.CompletedProcess(cmd, 0 if case == "exists" else 254, "",
-                                                       "AccessDenied" if case == "unknown" else error)
+                    self.assertEqual(cmd[5:7], ["--cli-error-format", "json"])
+                    if case in PROBES:
+                        return subprocess.CompletedProcess(cmd, *PROBES[case][:3])
+                    error = json.dumps(dict(MISSING, Type="Sender")) if case == "sender" else ERROR
+                    return subprocess.CompletedProcess(cmd, 254, "", error)
                 if name in c.APIS:
                     data = {"Stacks": [dict(StackName=name, StackStatus="UPDATE_COMPLETE",
                                             Changed=bool(self.writes) and case == "api")]}
@@ -104,16 +125,28 @@ class Offline(unittest.TestCase):
         self.exercise("pass")
         self.assertEqual(len(self.writes), 1)
 
+    def test_sender(self):
+        self.exercise("sender")
+        self.assertEqual(len(self.writes), 1)
+
+    def test_probe_scope(self):
+        with patch.object(subprocess, "run") as run, self.assertRaisesRegex(SystemExit, "Unexpected absence"):
+            c.aws({}, "cloudformation", "describe-stacks", "--stack-name", c.APIS[0], absence=True)
+        run.assert_not_called()
+
 
 def refusal(case, count):
     def test(self):
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit) as stopped:
             self.exercise(case)
+        if case in PROBES:
+            self.assertIn("DescribeStacks: " + PROBES[case][3], str(stopped.exception))
+            self.assertNotIn(c.STACK, str(stopped.exception))
         self.assertEqual(len(self.writes), count)
     return test
 
 
-for name in "parent scope busy race branch rerun hash trust denied exists unknown".split():
+for name in [*"parent scope busy race branch rerun hash trust denied".split(), *PROBES]:
     setattr(Offline, "test_" + name, refusal(name, 0))
 for name in "timeout failed exports stored missing client occupied api".split():
     setattr(Offline, "test_" + name, refusal(name, 1))
